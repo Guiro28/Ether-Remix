@@ -1,9 +1,3 @@
-- **Conversion EPUB en audio facultative** : Piper local installé depuis la WebUI, ou worker externe avec Compose fourni. Voix FR/EN, segments persistants et export M4B ; Kokoro disponible sur le worker externe. [Installation et limites](workers/audiobook-tts/README.md).
-![Piper local prêt à convertir depuis Remix](docs/assets/screenshots/piper-local-fr.png)
-![Conversion EPUB réelle : voix, progression, texte et export M4B](docs/assets/screenshots/audiobook-tts-fr.png)
-
-Piper et Kokoro sont mesurés sur CPU en français et en anglais ; résultats et limites dans le [guide du worker](workers/audiobook-tts/README.md#mesures-cpu-sur-garuda).
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/ether-remix-signature-dark.svg">
@@ -89,9 +83,8 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 
 ### <img src="docs/assets/icons/books.svg" width="24" height="24" alt=""> Écouter des livres audio
 
-- **Lecteur web dédié** : depuis une fiche de livre audio, parties, chapitres M4B reconnus, reprise par livre/utilisateur, marque-pages, vitesse, minuterie et recul intelligent ; suggestions par auteurs, voix, genres et historique. [Fonctionnement et limites](docs/pse/AUDIOBOOKS.fr.md#lecteur-web-natif). Les données suivent la suppression des utilisateurs et leur fusion (la reprise du compte cible est conservée en cas de doublon). Le lecteur des fichiers locaux est aussi accessible depuis la fiche d’une partie et conserve la reprise du livre entier.
-![Lecteur audio mobile : reprise, parties, vitesse et marque-page](docs/assets/screenshots/audiobook-reader-mobile.png)
-
+- **Lecteur web dédié** : chapitres, reprise par utilisateur, marque-pages, vitesse réglable, minuterie et suggestions de livres. [Fonctionnement et limites](docs/pse/AUDIOBOOKS.fr.md#lecteur-web-natif).
+- **Conversion EPUB en audio facultative** : Piper installé depuis la WebUI, ou worker externe avec Piper et Kokoro ; voix françaises et anglaises, export M4B. [Installation et limites](workers/audiobook-tts/README.md).
 - **Suivi audio** : identification des nouvelles lectures dans Activité > En cours et Historique ; compteurs et classement des livres / chapitres dans Écoutes, avec les filtres par période et utilisateur.
 - **Parcours dédiés** : dans Contenus > Livres audio, combinez streaming, demandes de téléchargement et lecture locale ; accès direct aux bibliothèques et contrôle côté serveur des parcours désactivés.
 - **Vos bibliothèques** : plugins dédiés ou fichiers locaux M4B et livres en plusieurs parties, avec partage et reprise d’écoute.
@@ -255,6 +248,23 @@ Captures d’une installation réelle, avec ses sources et bibliothèques config
 **Suivi et synchronisation Nuvio.**
 
 [![Suivi et synchronisation Nuvio](docs/screenshots/console-suivi.png)](docs/screenshots/console-suivi.png)
+
+</details>
+
+<details>
+<summary><strong>Lecteur de livres audio et conversion EPUB</strong></summary>
+
+**Lecteur mobile : reprise, parties, vitesse et marque-pages.**
+
+<img src="docs/assets/screenshots/audiobook-reader-mobile.png" width="360" alt="Lecteur de livres audio sur mobile">
+
+**Piper local installé depuis la WebUI.**
+
+![Piper local prêt à convertir depuis Remix](docs/assets/screenshots/piper-local-fr.png)
+
+**Conversion EPUB : voix, progression, texte et export M4B.**
+
+![Conversion EPUB en audio](docs/assets/screenshots/audiobook-tts-fr.png)
 
 </details>
 
