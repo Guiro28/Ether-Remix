@@ -1,3 +1,4 @@
+import { AudiobookTTS } from "../../pse/AudiobookTTS";
 import { AudiobookSourceGuide } from "../../pse/audiobook/SourceGuide";
 import * as S from "../settings/schema";
 import { useMemo } from "react";
@@ -253,6 +254,7 @@ export default function Playback() {
         )}
       />
       {tab === "subtitles" && subtitlesPart === "timing" ? <SubtitleTiming /> : null}
+      {tab === "audio" && <AudiobookTTS />}
     </DomainPage>
   );
 }

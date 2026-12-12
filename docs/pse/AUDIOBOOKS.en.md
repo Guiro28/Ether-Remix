@@ -102,6 +102,9 @@ Audnexus can be self-hosted with MongoDB; Redis and Audible device credentials s
 
 Console screenshots: [options](../assets/screenshots/audiobook-options.jpg) and [manual correction](../assets/screenshots/audiobook-correction.jpg). The latter uses a synthetic silent file to verify the mechanism; it does not demonstrate identification of actual book content.
 
+## EPUB to audio conversion
+
+Under Sources > Audiobooks, enable local Piper from the console or configure the optional external Docker worker. Conversion is available in Content > Audiobooks, Playback > Audio and Activity > Listening. [Worker guide](../../workers/audiobook-tts/README.en.md): setup, FR/EN voices, resume, export, resources, remote consent and estimated budgets.
 ## Native web player
 
 Open a book in an audiobook library, then choose "Open player". The player runs on demand in the console, with no background task while closed. Plugin libraries and local books grouped into parts share this path. Native browser controls remain available on smartphones.

@@ -104,6 +104,9 @@ Audnexus peut être auto-hébergé avec MongoDB ; Redis et des identifiants de p
 
 Captures de la console : [options](../assets/screenshots/audiobook-options.jpg) et [correction manuelle](../assets/screenshots/audiobook-correction.jpg). Cette dernière utilise un fichier de silence synthétique pour vérifier le mécanisme ; elle ne prouve pas l'identification du contenu réel.
 
+## Conversion EPUB en audio
+
+Dans Sources > Livres audio, activez Piper local depuis la console ou configurez le worker Docker externe facultatif. Le panneau de conversion est accessible dans Contenus > Livres audio, Lecture > Audio et Activité > Écoute. [Guide du worker](../../workers/audiobook-tts/README.md) : installation, voix FR/EN, reprise, export, ressources, consentement distant et budgets estimatifs.
 ## Lecteur web natif
 
 Dans une bibliothèque de livres audio, ouvrez la fiche d'un livre puis "Ouvrir le lecteur". Le lecteur fonctionne à la demande dans la console, sans tâche de fond lorsqu'il est fermé. Les bibliothèques de plugins et les livres locaux groupés en parties partagent ce parcours. Les contrôles natifs du navigateur restent disponibles sur smartphone.

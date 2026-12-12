@@ -1,3 +1,4 @@
+import { AudiobookTTS } from "./AudiobookTTS";
 import { AudiobookSourceGuide } from "./audiobook/SourceGuide";
 import { BookAcquisition } from "./BookAcquisition";
 import { IndexerGroups } from "./IndexerGroups";
@@ -359,6 +360,7 @@ export function RemixSources({
           <>
             <AudiobookSourceGuide />
             <BookAcquisition />
+            <AudiobookTTS settingsOnly />
           </>
         ) : null}
         {category === "local" ? (
