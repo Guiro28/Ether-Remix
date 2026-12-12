@@ -1,4 +1,5 @@
 import { AudiobookTTS } from "./AudiobookTTS";
+import { AudiobookSourceGuide } from "./audiobook/SourceGuide";
 import { BookAcquisition } from "./BookAcquisition";
 import { IndexerGroups } from "./IndexerGroups";
 import { LocalMediaHealth } from "./LocalMediaHealth";
@@ -357,6 +358,7 @@ export function RemixSources({
         {category === "musique" ? <>{music}</> : null}
         {category === "books" ? (
           <>
+            <AudiobookSourceGuide />
             <BookAcquisition />
             <AudiobookTTS settingsOnly />
           </>

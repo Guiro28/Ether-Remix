@@ -1,4 +1,5 @@
 import { AudiobookTTS } from "../../pse/AudiobookTTS";
+import { AudiobookSourceGuide } from "../../pse/audiobook/SourceGuide";
 import * as S from "../settings/schema";
 import { useMemo } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -214,6 +215,7 @@ export default function Playback() {
           ]}
         />
       ) : null}
+      {tab === "audio" ? <AudiobookSourceGuide /> : null}
       {tab === "audio" || tab === "subtitles" ? (
         <HouseholdAudio part={tab} hidden={tab === "subtitles" && subtitlesPart === "timing"} />
       ) : null}

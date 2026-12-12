@@ -38,6 +38,8 @@ Ether-Remix brings remote sources and local files together in an on-demand media
 
 Back up the complete `/config` volume, stop Ether, then reuse its volumes with Remix. Configuration and manually configured IPTV channels are preserved. To return to Ether, restore the pre-migration backup.
 
+Recommendation rows imported from Ether 0.3.32 are adapted automatically to unblock Jukebox creation. Trend lists have a per-source timeout and a failed source is not retried during the same rebuild.
+
 The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mirror. Use HTTPS for remote access. [Migration guide and automatic repairs](docs/pse/DOCKER-MIGRATION.en.md).
 
 <a id="nav-remix-features"></a>
@@ -85,6 +87,9 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 - **Internet radio and Sonic**: persistent Subsonic stations per viewer; OpenSubsonic audio similarity and paths through AudioMuse for accessible, analysed local tracks. [Configuration and limits](docs/pse/SUBSONIC-RADIO-SONIC.en.md).
 
 ### <img src="docs/assets/icons/books.svg" width="24" height="24" alt=""> Listen to audiobooks
+
+- **Dedicated web player**: audiobook entries offer parts, recognized M4B chapters, per-book/viewer resume, bookmarks, speed, sleep timer and smart rewind, plus suggestions from authors, narrators, genres and history. [Behavior and limits](docs/pse/AUDIOBOOKS.en.md#native-web-player). Playback data follows viewer deletion and merging (the target account wins duplicate resume entries). The local-file player also opens from a part entry while retaining whole-book resume.
+![Mobile audiobook player: resume, parts, speed and bookmark](docs/assets/screenshots/audiobook-reader-mobile.png)
 
 - **Audio activity**: new audiobook plays are identified in Now Playing and History; Listening includes separate book / chapter counts and rankings with period and viewer filters.
 - **Dedicated paths**: under Content > Audiobooks, combine streaming, download requests and local playback, with library shortcuts and server enforcement of disabled paths.

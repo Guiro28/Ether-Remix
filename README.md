@@ -39,6 +39,8 @@ Ether-Remix réunit vos sources distantes et vos fichiers locaux dans un serveur
 
 Sauvegardez le volume `/config` complet, arrêtez Ether, puis réutilisez ses volumes avec Remix. La configuration et les chaînes IPTV manuelles sont conservées. Pour revenir à Ether, restaurez la sauvegarde prise avant migration.
 
+Les rangées de recommandations importées depuis Ether 0.3.32 sont adaptées automatiquement pour débloquer le Jukebox. Les listes de tendances disposent d’un délai par source et une source en échec n’est pas réessayée pendant la même reconstruction.
+
 L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un miroir. Utilisez HTTPS pour les accès distants. [Guide de migration et réparations automatiques](docs/pse/DOCKER-MIGRATION.fr.md).
 
 <a id="nav-fonctionnalites-remix"></a>
@@ -86,6 +88,9 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 - **Radio Internet et Sonic** : stations Subsonic persistantes par spectateur ; similarité sonore et chemins OpenSubsonic via AudioMuse, uniquement pour les morceaux locaux analysés et accessibles. [Configuration et limites](docs/pse/SUBSONIC-RADIO-SONIC.fr.md).
 
 ### <img src="docs/assets/icons/books.svg" width="24" height="24" alt=""> Écouter des livres audio
+
+- **Lecteur web dédié** : depuis une fiche de livre audio, parties, chapitres M4B reconnus, reprise par livre/utilisateur, marque-pages, vitesse, minuterie et recul intelligent ; suggestions par auteurs, voix, genres et historique. [Fonctionnement et limites](docs/pse/AUDIOBOOKS.fr.md#lecteur-web-natif). Les données suivent la suppression des utilisateurs et leur fusion (la reprise du compte cible est conservée en cas de doublon). Le lecteur des fichiers locaux est aussi accessible depuis la fiche d’une partie et conserve la reprise du livre entier.
+![Lecteur audio mobile : reprise, parties, vitesse et marque-page](docs/assets/screenshots/audiobook-reader-mobile.png)
 
 - **Suivi audio** : identification des nouvelles lectures dans Activité > En cours et Historique ; compteurs et classement des livres / chapitres dans Écoutes, avec les filtres par période et utilisateur.
 - **Parcours dédiés** : dans Contenus > Livres audio, combinez streaming, demandes de téléchargement et lecture locale ; accès direct aux bibliothèques et contrôle côté serveur des parcours désactivés.
