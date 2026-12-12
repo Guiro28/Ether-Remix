@@ -1,9 +1,3 @@
-- **Optional EPUB to audio conversion**: install local Piper from the WebUI, or connect an external worker using the provided Compose. FR/EN voices, persistent segments and M4B export; Kokoro is available on the external worker. [Setup and limits](workers/audiobook-tts/README.en.md).
-![Install local Piper from Remix](docs/assets/screenshots/piper-local-install-en.png)
-![Actual EPUB conversion: voices, progress, text and M4B export](docs/assets/screenshots/audiobook-tts-en.png)
-
-Piper and Kokoro were benchmarked on CPU in French and English; see the [worker guide](workers/audiobook-tts/README.en.md#cpu-measurements-on-garuda) for results and limits.
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/ether-remix-signature-dark.svg">
@@ -88,9 +82,8 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 
 ### <img src="docs/assets/icons/books.svg" width="24" height="24" alt=""> Listen to audiobooks
 
-- **Dedicated web player**: audiobook entries offer parts, recognized M4B chapters, per-book/viewer resume, bookmarks, speed, sleep timer and smart rewind, plus suggestions from authors, narrators, genres and history. [Behavior and limits](docs/pse/AUDIOBOOKS.en.md#native-web-player). Playback data follows viewer deletion and merging (the target account wins duplicate resume entries). The local-file player also opens from a part entry while retaining whole-book resume.
-![Mobile audiobook player: resume, parts, speed and bookmark](docs/assets/screenshots/audiobook-reader-mobile.png)
-
+- **Dedicated web player**: chapters, per-viewer resume, bookmarks, playback speed, sleep timer and book suggestions. [Behavior and limits](docs/pse/AUDIOBOOKS.en.md#native-web-player).
+- **Optional EPUB to audio conversion**: install Piper from the WebUI, or use an external worker with Piper and Kokoro; French and English voices, M4B export. [Setup and limits](workers/audiobook-tts/README.en.md).
 - **Audio activity**: new audiobook plays are identified in Now Playing and History; Listening includes separate book / chapter counts and rankings with period and viewer filters.
 - **Dedicated paths**: under Content > Audiobooks, combine streaming, download requests and local playback, with library shortcuts and server enforcement of disabled paths.
 - **Your libraries**: dedicated plugins or local M4B and multipart books, with sharing controls and resume support.
@@ -254,6 +247,23 @@ Screenshots from a real installation with its configured sources and libraries.
 **Tracking and Nuvio synchronisation.**
 
 [![Tracking and Nuvio synchronisation](docs/screenshots/console-suivi.png)](docs/screenshots/console-suivi.png)
+
+</details>
+
+<details>
+<summary><strong>Audiobook player and EPUB conversion</strong></summary>
+
+**Mobile player: resume, parts, playback speed and bookmarks.**
+
+<img src="docs/assets/screenshots/audiobook-reader-mobile.png" width="360" alt="Mobile audiobook player">
+
+**Install local Piper from the WebUI.**
+
+![Install local Piper from Remix](docs/assets/screenshots/piper-local-install-en.png)
+
+**EPUB conversion: voices, progress, text and M4B export.**
+
+![EPUB to audio conversion](docs/assets/screenshots/audiobook-tts-en.png)
 
 </details>
 
