@@ -831,6 +831,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	i.mediaSourceDialect(source)
 	if i.protocol == "emby" {
 		i.embyMediaSourceDTO(source, wireID, media)
+		embyNamedMediaSources([]any{source}, "")
 	}
 	if i.protocol == "jellyfin" {
 		i.jellyfinMediaSourceDTO(source, media, channel != "")
@@ -963,6 +964,7 @@ func (i *instance) liveStreamsOpen(w http.ResponseWriter, r *http.Request) {
 	i.mediaSourceDialect(source)
 	if i.protocol == "emby" {
 		i.embyMediaSourceDTO(source, wireID, media)
+		embyNamedMediaSources([]any{source}, "")
 	}
 	if i.protocol == "jellyfin" {
 		i.jellyfinMediaSourceDTO(source, media, true)

@@ -456,7 +456,11 @@ func (i *instance) browseRoutes() error {
 		if folder, ok := i.collectionsFolder(r, v); ok {
 			items = append(items, folder)
 		}
-		items = i.prependPersonalViews(r, v, items)
+		if !i.embyNativeHome(r) {
+			// Emby for Android TV shows the Designer rows on its home
+			// screen (embyNativeHomeSections), not as libraries.
+			items = i.prependPersonalViews(r, v, items)
+		}
 		items = i.discoveryViews(r, v, items)
 		i.replyItems(w, r, i.queryResult(items, len(items), 0))
 	}

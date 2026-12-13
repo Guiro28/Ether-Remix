@@ -71,6 +71,7 @@ func embyETag(id string) string {
 // embyItemDetailDTO only describes the selected source when it is known.
 func (i *instance) embyItemDetailDTO(m map[string]any, d frontend.ItemDetail) {
 	m["SupportsSync"] = false
+	embyNamedMediaSources(m["MediaSources"], d.Title.Title)
 	trailers := 0
 	for _, extra := range d.Extras {
 		if extra.Key != 0 && isTrailerExtra(extra) {

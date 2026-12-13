@@ -1,0 +1,66 @@
+# Fork personnel : suit Remix-Media/Ether-Remix (et non Ether directement),
+# garde les correctifs du fork, puis reconstruit l'image du fork.
+# Ne tourne jamais dans le dépôt Remix-Media lui-même.
+name: Fork · Suivre Ether-Remix
+
+on:
+  schedule:
+    - cron: "47 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  packages: write
+
+concurrency:
+  group: fork-sync-remix
+  cancel-in-progress: false
+
+env:
+  REMIX_URL: https://github.com/Remix-Media/Ether-Remix.git
+
+jobs:
+  merge:
+    if: github.repository != 'Remix-Media/Ether-Remix'
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.merge.outputs.updated }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Fusionner Remix-Media/main
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add remix "$REMIX_URL"
+          git fetch --no-tags remix main
+          if git merge-base --is-ancestor remix/main HEAD; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit remix/main; then
+            files=$(git diff --name-only --diff-filter=U)
+            git merge --abort
+            title="Suivi d'Ether-Remix bloqué par un conflit"
+            body=$(printf "La fusion de Remix-Media/main (%s) entre en conflit avec les correctifs du fork. Rien n'a été modifié.\n\nFichiers :\n\`\`\`\n%s\n\`\`\`\n\nExécution : %s" "$(git rev-parse --short remix/main)" "$files" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+            issue=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+            if [ -n "$issue" ]; then gh issue comment "$issue" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
+            exit 1
+          fi
+          git push origin HEAD:main
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: merge
+    if: needs.merge.outputs.updated == 'true'
+    uses: ./.github/workflows/pse-docker.yml
+    with:
+      ref: main
+    secrets: inherit

@@ -71,6 +71,7 @@ func (i *instance) clientCompatibilityRoutes() error {
 		{"/Genres/{name}", i.facetByName("genre")},
 		{"/MusicGenres/{name}", i.facetByName("musicgenre")},
 		{"/Studios/{name}", i.facetByName("studio")},
+		{"/Users/{userId}/Sections/{sectionId}/Items", i.embySectionItems},
 	} {
 		if err := i.router.Handle(http.MethodGet, entry.path, entry.handler); err != nil {
 			return err
@@ -470,6 +471,10 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 	}
 	if i.host.Experience == nil {
 		http.Error(w, "Unavailable", 503)
+		return
+	}
+	if i.embyNativeHome(r) {
+		i.embyNativeHomeSections(w, r, v)
 		return
 	}
 	items := []any{}

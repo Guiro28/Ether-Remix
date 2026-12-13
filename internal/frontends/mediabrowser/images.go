@@ -66,7 +66,7 @@ func previewRowArtwork(r *http.Request, item map[string]any) {
 type rankedRowKey struct{}
 
 func withRankedRow(r *http.Request, enabled bool, titles []frontend.Title, offset int) *http.Request {
-	if !enabled {
+	if !enabled || plainRowArtwork(r) {
 		return r
 	}
 	ranks := map[frontend.RatingKey]int{}

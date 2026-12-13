@@ -63,7 +63,8 @@ jobs:
         env:
           TMDB_KEY: ${{ secrets.ETHER_TMDB_BUNDLED_KEY }}
         run: |
-          img=ghcr.io/remix-media/ether-remix
+          # Le dépôt qui construit publie sous son propre compte (forks compris).
+          img=ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/ether-remix
           tags="-t $img:latest -t $img:${{ steps.v.outputs.version }} -t $img:sha-${{ steps.v.outputs.commit }}"
           docker buildx build \
             --platform "${{ steps.v.outputs.platforms }}" \
