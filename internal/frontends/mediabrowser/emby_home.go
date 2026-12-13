@@ -28,9 +28,11 @@ import (
 // Jellyfin client, keeps the generic answers.
 
 // embyNativeHomeClient reports whether the request comes from Emby for
-// Android TV. Emby Web and Emby Theater read the generic answers.
+// Android TV, which names itself "AndroidTv" (2.1.x). Emby Web and Emby
+// Theater read the generic answers.
 func embyNativeHomeClient(dev frontend.Device) bool {
-	return strings.Contains(strings.ToLower(dev.Client), "android tv")
+	client := strings.ToLower(strings.ReplaceAll(dev.Client, " ", ""))
+	return strings.Contains(client, "androidtv")
 }
 
 func (i *instance) embyNativeHome(r *http.Request) bool {

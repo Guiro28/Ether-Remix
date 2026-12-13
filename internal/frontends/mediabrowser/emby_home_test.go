@@ -47,7 +47,7 @@ func TestEmbyAndroidTVHomeSections(t *testing.T) {
 	movies, _ := ids.GUID(ids.View, 1)
 	shows, _ := ids.GUID(ids.View, 2)
 
-	w := call("/Users/"+uid+"/HomeSections", "valid", "Emby for Android TV")
+	w := call("/Users/"+uid+"/HomeSections", "valid", "AndroidTv")
 	if w.Code != http.StatusOK {
 		t.Fatalf("HomeSections: %d %s", w.Code, w.Body)
 	}
@@ -93,6 +93,17 @@ func TestEmbyAndroidTVHomeSections(t *testing.T) {
 	}
 	if w := call("/Users/"+uid+"/Sections/"+movies+"/Items", "valid", "Emby for Android TV"); w.Code == http.StatusNotFound || w.Code == http.StatusMethodNotAllowed {
 		t.Fatalf("section items: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestEmbyNativeHomeClient(t *testing.T) {
+	for client, want := range map[string]bool{
+		"AndroidTv": true, "Emby for Android TV": true, "Android TV": true,
+		"Emby Theater": false, "Emby Web": false, "Infuse-Direct": false, "": false,
+	} {
+		if got := embyNativeHomeClient(frontend.Device{Client: client}); got != want {
+			t.Errorf("embyNativeHomeClient(%q) = %v, want %v", client, got, want)
+		}
 	}
 }
 
