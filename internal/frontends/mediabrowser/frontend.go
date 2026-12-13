@@ -30,8 +30,15 @@ func (f Jellyfin) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 // Emby shares the MediaBrowser engine but has a separate identity and surface.
 type Emby struct{ MachineID string }
 
+// embyServerVersion is the Emby Server version Ether reports. Emby for
+// Android TV builds its home screen itself from a server older than 4.10,
+// as the Jellyfin apps do: one row per user view, in the order and with the
+// exclusions of the user configuration, so it shows the Home Designer layout.
+// From 4.10 it asks the server for that layout (/HomeSections) instead.
+const embyServerVersion = "4.9.1.80"
+
 func (Emby) Describe() frontend.Descriptor {
-	return frontend.Descriptor{ID: "emby", Name: "Emby", Version: "4.10.2.0", DefaultPort: 8097, SettingsSchema: frontend.MediaBrowserSchema(false)}
+	return frontend.Descriptor{ID: "emby", Name: "Emby", Version: embyServerVersion, DefaultPort: 8097, SettingsSchema: frontend.MediaBrowserSchema(false)}
 }
 func (Emby) ValidateSettings(s frontend.Settings) error { return validatePersonalSettings(s) }
 func (f Emby) Mount(ctx context.Context, host frontend.Host) (frontend.Instance, error) {
@@ -44,7 +51,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 	sum := sha256.Sum256([]byte("ether:" + string(protocol) + ":" + machineID))
 	info := PublicInfo{ID: hex.EncodeToString(sum[:16]), ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server"}
 	if protocol == "emby" {
-		info.Version = "4.10.2.0"
+		info.Version = embyServerVersion
 		info.ProductName = "Emby Server"
 	}
 	r := &route.Router{}

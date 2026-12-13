@@ -69,7 +69,7 @@ func TestEmbySurfaceAndAuthentication(t *testing.T) {
 	}
 	e := info(h, "/emby/System/Info/Public")
 	jf := info(j, "/jellyfin/System/Info/Public")
-	if e["Version"] != "4.10.2.0" || e["Id"] == jf["Id"] {
+	if e["Version"] != embyServerVersion || e["Id"] == jf["Id"] {
 		t.Fatal(e, jf)
 	}
 	w := httptest.NewRecorder()
