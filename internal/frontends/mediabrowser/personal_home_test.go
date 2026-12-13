@@ -673,25 +673,6 @@ func TestSavedDesignerHomeProjectsActivityInOrder(t *testing.T) {
 				if !slices.Equal(latestIDs, order[:len(order)-1]) {
 					t.Errorf("Emby HomeSections = %v, want %v", latestIDs, order[:len(order)-1])
 				}
-				// Emby for Android TV shows the same Designer home as
-				// Jellyfin: every row in order, then My Media, no library row.
-				var native []struct{ CollectionId, SectionType, Name string }
-				get("/Users/"+userID+"/HomeSections", "AndroidTv", &native)
-				var nativeIDs, nativeNames []string
-				for _, section := range native {
-					if section.SectionType == "latestmedia" {
-						nativeIDs = append(nativeIDs, section.CollectionId)
-						nativeNames = append(nativeNames, section.Name)
-					}
-				}
-				if !slices.Equal(nativeIDs, order[:len(order)-1]) || !slices.Equal(nativeNames, want[:len(want)-1]) || native[len(native)-1].SectionType != "smalllibrarytiles" {
-					t.Errorf("Android TV HomeSections = %+v, want rows %v then smalllibrarytiles", native, want[:len(want)-1])
-				}
-				var rowItems struct{ Items []struct{ Name string } }
-				get("/Users/"+userID+"/Sections/"+order[0]+"/Items", "AndroidTv", &rowItems)
-				if len(rowItems.Items) != 1 || rowItems.Items[0].Name != movie.Title {
-					t.Errorf("Android TV Designer row items = %+v, want %s", rowItems.Items, movie.Title)
-				}
 			}
 		})
 	}

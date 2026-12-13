@@ -21,12 +21,11 @@ import (
 //   - a latestmedia or resume row is filled from
 //     GET /Users/{userId}/Sections/{sectionId}/Items.
 //
-// Emby for Android TV gets that layout here, the same home Jellyfin shows:
-// every Home Designer row, in the Designer's order, then the library tiles.
-// Without a Designer home it gets Continue Watching, Up Next and one row per
-// library. Its library list leaves out the Designer rows, which it already
-// shows on the home screen. Every other Emby client, and every Jellyfin
-// client, keeps the generic answers.
+// Emby for Android TV gets that layout here: the Designer's Continue
+// Watching, Up Next and ranked Top 10 rows, then one row per library, then
+// the library tiles. Its library list leaves out the Designer rows, which it
+// already shows on the home screen. Every other Emby client, and every
+// Jellyfin client, keeps the generic answers.
 
 // embyNativeHomeClient reports whether the request comes from Emby for
 // Android TV, which names itself "AndroidTv" (2.1.x). Emby Web and Emby
@@ -84,6 +83,16 @@ func embyHomeTitle(language, title string) string {
 	return title
 }
 
+// embyHomeShelf reports whether a Designer row belongs on the native Emby
+// home screen: activity rows and the ranked Top 10.
+func embyHomeShelf(shelf personalShelf) bool {
+	switch shelf.row.Purpose {
+	case frontend.RowContinue, frontend.RowNextUp:
+		return true
+	}
+	return shelf.row.RankedTop10
+}
+
 func (i *instance) embyNativeHomeSections(w http.ResponseWriter, r *http.Request, v *frontend.Viewer) {
 	lang := i.embyHomeLanguage(r)
 	sections := []any{}
@@ -102,20 +111,19 @@ func (i *instance) embyNativeHomeSections(w http.ResponseWriter, r *http.Request
 		}
 		sections = append(sections, section)
 	}
+	designer := false
 	if i.hasDesignerHome() {
-		// The Home Designer owns this home, as it does on Jellyfin
-		// (applyHomeSectionDefaults): its rows in order, then My Media.
-		if shelves := i.loadedPersonalShelves(r.Context(), v, device(r)); len(shelves) > 0 {
-			for _, shelf := range shelves {
+		for _, shelf := range i.loadedPersonalShelves(r.Context(), v, device(r)) {
+			if embyHomeShelf(shelf) {
+				designer = true
 				add("latestmedia", shelf.wireID, embyHomeTitle(lang, shelf.name), "")
 			}
-			add("smalllibrarytiles", "", embyHomeTitle(lang, "My Media"), "")
-			jsonReply(w, sections)
-			return
 		}
 	}
-	add("resume", "", embyHomeTitle(lang, "Continue Watching"), "")
-	add("nextup", "", embyHomeTitle(lang, "Up Next"), "")
+	if !designer {
+		add("resume", "", embyHomeTitle(lang, "Continue Watching"), "")
+		add("nextup", "", embyHomeTitle(lang, "Up Next"), "")
+	}
 	views, err := i.host.Experience.Views(r.Context(), v)
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
