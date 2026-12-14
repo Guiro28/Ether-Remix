@@ -129,7 +129,7 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 
 - A catalogue entry does not guarantee playback. "Playable only" uses known releases and your criteria; search, watchlists and resume keep their own rules.
 - **Sources per library**: each Ether library can follow that setting, stick to Alkodiques or show all sources, in its grid and recommended rows. "All languages" option with confirmation, limited to 20,000 titles, with priority and search controls in the Indexing tab. Indexing: bulk actions on ticked rows.
-- **Alkodiques metadata** — Under Sources → Alkodiques, enable [Import missing titles](docs/pse/ALKODIQUES.fr.md#import) to fetch missing movies and shows without hiding other sources. Remix also checks season years and recognises French episode labels.
+- **Alkodiques metadata** — Under Sources → Alkodiques, enable [Import missing titles](docs/pse/ALKODIQUES.fr.md#import) to fetch missing movies and shows without hiding other sources. Remix also checks season years and recognises French episode labels. Importing a film with the same title triggers a new check of adjacent release years.
 - **Alkodiques at first setup**: dedicated choice on the Sources step, testing AllDebrid and StreamFusion, with no indexer, then a summary and first-sync progress.
 - **Alkodiques-only movies and shows**: optional per-type setting for libraries, Home, recommendations and search, with import of missing metadata.
 - **Full Alkodiques catalogue**: separates Remix library content from optional recommendations, without a 5,000-title library cap. Covers locally recognized titles, with existing filters and permissions.

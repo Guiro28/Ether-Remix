@@ -16,7 +16,7 @@ Le [README principal](README.md) présente Ether-Remix, ses fonctionnalités et 
 
 ## Configurer les services
 
-- [Importer les fiches Alkodiques et comprendre les rejets](docs/pse/ALKODIQUES.fr.md#import)
+- [Importer les fiches Alkodiques et vérifier les homonymes](docs/pse/ALKODIQUES.fr.md#import)
 - [Plexamp et ses limites](docs/pse/MUSIC-FLOWS.fr.md#plexamp) · [Radio Internet et Sonic avec AudioMuse](docs/pse/SUBSONIC-RADIO-SONIC.fr.md)
 - [Libnup avec Prowlarr, Jackett ou NZBHydra2](docs/pse/LIBNUP.fr.md)
 - [SubSense pour les sous-titres existants](docs/pse/SUBSENSE.fr.md) ([instance publique](https://subsense.nepiraw.com/) ou [auto-hébergement](https://github.com/NepiRaw/Stremio-SubSense)) · [SubMaker pour la traduction](docs/pse/SUBMAKER.fr.md)

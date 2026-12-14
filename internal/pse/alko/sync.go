@@ -859,6 +859,9 @@ func (s *Service) catchUp(ctx context.Context) error {
 		return nil
 	}
 	s.setPhase("publish", 0)
+	if err := s.st().retryMovieConflicts(ctx); err != nil {
+		return err
+	}
 	sig := s.publishSignature()
 	var spent time.Duration
 	checked, saved := 0, 0

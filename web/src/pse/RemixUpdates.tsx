@@ -26,8 +26,20 @@ export function compareUpdateVersions(a: string, b: string): number | null {
 // Ajouter les nouveautés ici à chaque livraison, de la plus récente à la plus ancienne.
 export const REMIX_UPDATES = [
   {
-    id: "2026-12-14-alkodiques",
+    id: "2026-12-14-alkodiques-homonymes",
     version: "current",
+    date: "2026-12-14",
+    title: ["Films homonymes dans Alkodiques", "Alkodiques movies with the same title"],
+    items: [
+      [
+        "Après un import, Remix vérifie à nouveau les films qui portent le même titre à un an d’intervalle et écarte les fichiers ambigus.",
+        "After an import, Remix rechecks movies that share a title one year apart and excludes ambiguous files.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-alkodiques",
+    version: "0.2.37-remix.219.1",
     date: "2026-12-14",
     title: ["Fiches et épisodes Alkodiques", "Alkodiques titles and episodes"],
     items: [
