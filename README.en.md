@@ -9,6 +9,8 @@
 
 **Movies, shows, anime, music and audiobooks in the applications you already use.**
 
+**Plexamp** — Queue items use 32-bit IDs. With only OpenDeezer or Audius enabled, remote tracks are advertised as MP3. OpenDeezer now retains the last audio block. The waveform stays flat.
+
 **Upgrading to Ether 0.4.0** — Add local movie, TV or personal video folders under Libraries. Matched files appear in your usual apps. If a drive goes offline, its titles stay in the catalogue. Each console account can mark favourite collections.
 
 **Profiles and libraries** — Viewers can resume movies and shows from their custom libraries without access to the main sections. Publish each library to the apps they use, including Vela and Stremio for Nuvio. Filters and age restrictions still apply. A separately published local folder requires its own permission. An unpublished folder can supply matched movies and episodes to authorised libraries.

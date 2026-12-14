@@ -26,8 +26,24 @@ export function compareUpdateVersions(a: string, b: string): number | null {
 // Ajouter les nouveautés ici à chaque livraison, de la plus récente à la plus ancienne.
 export const REMIX_UPDATES = [
   {
-    id: "2026-12-14-ether-040-local",
+    id: "2026-12-14-plexamp",
     version: "current",
+    date: "2026-12-14",
+    title: ["Files de lecture Plexamp", "Plexamp play queues"],
+    items: [
+      [
+        "Les files utilisent des identifiants compatibles avec Plexamp. La forme d’onde reste plate faute de mesures audio.",
+        "Queue items now use Plexamp-compatible IDs. The waveform stays flat because audio measurements are unavailable.",
+      ],
+      [
+        "Avec OpenDeezer ou Audius seuls, les pistes distantes sont annoncées en MP3. OpenDeezer conserve aussi le dernier bloc du flux.",
+        "Remote tracks are marked as MP3 when only OpenDeezer or Audius is enabled. OpenDeezer also keeps the final stream block.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-ether-040-local",
+    version: "0.2.37-remix.217.1",
     date: "2026-12-14",
     title: ["Dossiers locaux et collections favorites", "Local folders and favourite collections"],
     items: [

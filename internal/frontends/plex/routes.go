@@ -359,6 +359,7 @@ func (s *Server) routesWithWildcardObserver(observe func(string)) chi.Router {
 		get("/library/parts/{part}", s.handlePart)
 		r.Put("/library/parts/{part}", s.handlePartSelect)
 		r.Post("/library/parts/{part}", s.handlePartSelect)
+		get("/library/streams/{stream}/levels", s.handleUnknown)
 		get("/library/streams/{stream}", s.handleStream)
 		r.Put("/library/streams/{stream}", s.handleStream)
 		r.Delete("/library/streams/{stream}", s.ownerOnly(s.handleStream))

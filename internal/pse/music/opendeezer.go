@@ -357,11 +357,15 @@ func (r *odReader) Read(p []byte) (int, error) {
 		}
 		buf := make([]byte, 32<<10)
 		n, err := r.body.Read(buf)
+		var out []byte
 		if n > 0 {
-			out := r.dec.Feed(buf[:n], nil)
-			if err == io.EOF {
-				out = r.dec.Finish(out)
-			}
+			out = r.dec.Feed(buf[:n], nil)
+		}
+		// Le corps HTTP peut signaler sa fin dans une lecture vide séparée.
+		if err == io.EOF {
+			out = r.dec.Finish(out)
+		}
+		if len(out) > 0 {
 			if r.skip > 0 {
 				d := min(r.skip, int64(len(out)))
 				out, r.skip = out[d:], r.skip-d

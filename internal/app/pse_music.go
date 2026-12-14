@@ -72,6 +72,7 @@ func (a *App) newPSEMusic(cfg music.Settings) *music.Server {
 		},
 		TokenAuth: a.pseMusicTokenAuth,
 		Quality:   cfg.Quality,
+		LossyOnly: cfg.LossyOnly(),
 		Logger:    a.log.With("component", "pse-music"),
 	})
 }

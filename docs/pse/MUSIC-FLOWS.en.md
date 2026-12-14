@@ -33,3 +33,9 @@ Contract reference: [AudioMuse similarity API](https://github.com/NeptuneHub/Aud
 For artist and album recommendations from an external service, see the [Digarr connector](DIGARR.en.md).
 
 [Internet radio and Sonic extension for Subsonic clients](SUBSONIC-RADIO-SONIC.en.md).
+
+## Plexamp
+
+Queue items use signed 32-bit IDs. Each queue supports up to one million tracks. Larger requests return HTTP 413. For music tracks, `levels` returns constant values of −20 without analysing the signal. The default `subsample` is 128 and the maximum is 4,096.
+
+With only OpenDeezer and/or Audius enabled, remote tracks default to MP3 (`audio/mpeg`). Local files keep their known format. Mixed configurations retain the selected quality.

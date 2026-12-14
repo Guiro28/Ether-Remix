@@ -9,6 +9,8 @@
 
 **Films, séries, animés, musique et livres audio dans vos applications habituelles.**
 
+**Plexamp** — Les éléments des files utilisent des identifiants sur 32 bits. Quand seuls OpenDeezer ou Audius sont actifs, les pistes distantes sont annoncées en MP3. OpenDeezer conserve le dernier bloc audio. La forme d’onde reste plate.
+
 **Passage à Ether 0.4.0** — Dans Bibliothèques, ajoutez des dossiers locaux de films, séries ou vidéos personnelles. Les fichiers reconnus apparaissent dans les applications habituelles. Si un disque est hors ligne, ses titres restent au catalogue. Chaque compte de la console peut marquer ses collections favorites.
 
 **Profils et bibliothèques** — Un profil peut reprendre les films et séries de ses bibliothèques personnalisées sans accès aux sections générales. Publiez chaque bibliothèque dans les applications utilisées, notamment Vela et Stremio pour Nuvio. Les filtres et les limites d’âge restent actifs. Un dossier local publié séparément exige sa propre autorisation. Un dossier sans publication peut alimenter les bibliothèques autorisées pour leurs films et épisodes reconnus.
