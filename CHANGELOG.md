@@ -2,6 +2,7 @@
 
 ## Ether-Remix — 2026-12-14
 
+- Après un import de fiches, Alkodiques réexamine les correspondances à un an près si un film homonyme apparaît ou disparaît (#279).
 - Alkodiques (#279) permet d’importer les fiches manquantes sans filtrer les autres sources. La console indique combien de fichiers portent une méthode d’identification. Le rapprochement tient compte du titre des films à un an près, des années de saison et des numéros explicites en français.
 - Plexamp (#312) utilise des identifiants d’éléments compatibles avec les entiers signés sur 32 bits. Les niveaux audio de substitution sont constants. Le serveur annonce le MP3 quand les seules sources sont OpenDeezer ou Audius et restitue le dernier bloc OpenDeezer même si la fin du flux arrive séparément.
 - Intégration d’Ether 0.4.0, dossiers vidéo locaux, collections favorites par compte et migration des deux variantes de la base Plex (#283).

@@ -756,3 +756,37 @@ func TestAlkoRetryConflictsMigration(t *testing.T) {
 		t.Fatalf("rattrapage %+v", st)
 	}
 }
+
+func TestAlkoHomonymAfterImport(t *testing.T) {
+	e := newEnv(t)
+	key := e.catalog("movie", 42, "Clair de lune")
+	e.f.put(movie(1, 42, "Clair.de.lune.2019.mkv"), "I")
+	e.f.put(movie(2, 42, "Clair.de.lune.2020.mkv"), "I")
+	e.mustSync()
+	if e.releases(key) != 2 {
+		t.Fatal("les deux fichiers sont attendus avant import")
+	}
+	calls := e.f.calls["/api/alko/v1/catalogue"]
+	other := e.catalog("movie", 43, "Autre")
+	if _, err := e.db.Exec("UPDATE catalog_titles SET original_title='CLAIR DE LUNE',year=2019 WHERE key=?", other); err != nil {
+		t.Fatal(err)
+	}
+	e.mustSync()
+	if st := e.svc.Status(t.Context()); st.Published != 1 || st.Reasons["year_conflict"] != 1 || e.releases(key) != 1 {
+		t.Fatalf("homonyme après import: %+v", st)
+	}
+	if _, err := e.db.Exec("UPDATE pse_alko_checked SET checked_at=checked_at-60 WHERE title_key=?", key); err != nil {
+		t.Fatal(err)
+	}
+	e.mustSync()
+	if e.count("SELECT COUNT(*) FROM pse_alko_checked WHERE title_key=? AND checked_at=?", key, e.now.Unix()-60) != 1 {
+		t.Fatal("retraitement inutile")
+	}
+	if _, err := e.db.Exec("DELETE FROM catalog_titles WHERE key=?", other); err != nil {
+		t.Fatal(err)
+	}
+	e.mustSync()
+	if e.releases(key) != 2 || e.f.calls["/api/alko/v1/catalogue"] != calls {
+		t.Fatal("reprise locale après disparition de l’homonyme")
+	}
+}

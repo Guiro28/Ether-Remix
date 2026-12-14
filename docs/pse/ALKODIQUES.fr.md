@@ -131,7 +131,7 @@ Choisissez Films, Séries ou Films & séries, puis ajoutez éventuellement des c
 
 Ces règles concernent uniquement les fichiers vérifiés de l’API Alkodiques dont l’identifiant TMDB concorde avec la fiche.
 
-- **Film.** Un décalage d’un an est admis si le nom analysé correspond exactement au titre local ou original après normalisation et si le catalogue ne contient aucun film homonyme pour l’année du fichier.
+- **Film.** Un décalage d’un an est admis si le nom analysé correspond exactement au titre local ou original après normalisation et si le catalogue ne contient aucun film homonyme pour l’année du fichier. Après un import, la synchronisation locale réexamine les films dont un homonyme vient d’apparaître ou de disparaître dans une année voisine. Si le doute persiste, le fichier concerné est écarté.
 - **Série.** L’année de la saison est acceptée si la fiche de cette saison la confirme et si le fichier désigne précisément la saison et l’épisode attendus. Remix reconnaît aussi les formes comme "Saison 2 Épisode 6". Un nombre seul ou une plage ambiguë ne suffit pas.
 - **Méthode StreamFusion.** Le compteur du miroir indique combien de fichiers comportent une valeur `verified_by`. La vue de lecture v5 ne fournit pas ce champ. Lorsque l’API le transmet, seules les méthodes `unified_tmdb_episode_title` et `unified_tmdb_alternate_relative_group` permettent de privilégier le numéro fourni sur un nom contradictoire. Le fichier reste lié à cet épisode. Après un changement de version de StreamFusion, vérifiez que les anciennes entrées ont également été actualisées.
 
