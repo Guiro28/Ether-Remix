@@ -80,7 +80,8 @@ type adMagnet struct {
 	} `json:"error"`
 }
 
-func (p *allDebrid) do(ctx context.Context, r apiRequest) (json.RawMessage, error) {
+func (p *allDebrid) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retErr error) {
+	defer scrubProviderError(&retErr, p.key)
 	return pacedCall(ctx, p.pace, r, r.path == "/v4/magnet/upload", func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
 		return p.request(ctx, r)
 	})
@@ -106,7 +107,7 @@ func (p *allDebrid) request(ctx context.Context, r apiRequest) (json.RawMessage,
 	}
 	var env adEnvelope
 	derr := decodeJSON("alldebrid", body, &env)
-	if derr == nil && env.Status == "success" {
+	if status >= 200 && status < 300 && derr == nil && env.Status == "success" {
 		if r.path == "/v4/magnet/upload" {
 			if ms := adMagnets(env.Data); len(ms) > 0 && ms[0].Error != nil {
 				e := ms[0].Error
@@ -266,19 +267,33 @@ func (p *allDebrid) Find(ctx context.Context, hash string) (string, error) {
 	if lowPriority(ctx) {
 		return p.list.known(p.opts.Now(), hash), nil
 	}
-	return p.list.find(ctx, p.opts.Now(), hash, func(ctx context.Context) (map[string]string, error) {
-		data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status"})
-		if err != nil {
-			return nil, err
+	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
+}
+
+func (p *allDebrid) findBackground(ctx context.Context, hash string) string {
+	return p.list.background(ctx, p.opts.Now(), hash, p.loadList)
+}
+
+func (p *allDebrid) loadList(ctx context.Context) (map[string]string, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status"})
+	if err != nil {
+		return nil, err
+	}
+	magnets, err := adMagnetList(data)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]string)
+	for _, mg := range magnets {
+		if mg.ID == "" || mg.StatusCode == nil || *mg.StatusCode > adStatusReady {
+			continue
 		}
-		m := map[string]string{}
-		for _, mg := range adMagnets(data) {
-			if mg.StatusCode == adStatusReady {
-				m[strings.ToLower(mg.Hash)] = mg.ID.String()
-			}
+		hash := strings.ToLower(mg.Hash)
+		if m[hash] == "" || *mg.StatusCode == adStatusReady {
+			m[hash] = mg.ID.String()
 		}
-		return m, nil
-	})
+	}
+	return m, nil
 }
 
 // findHeld looks the hash up on the account in any state, bypassing the
@@ -425,19 +440,13 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			added = !slices.Contains(failed, id)
 		}
 	}
-	cleanup := func() bool {
-		if added && req.RemoveUncached {
-			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if req.mayRemove(rctx, id) {
-				return p.Remove(rctx, id) == nil
-			}
-		}
-		return false
-	}
+	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
 	for polls := 0; !ready && polls < p.opts.ReadyPolls; polls++ {
 		st, err := p.status(ctx, id)
 		if err != nil {
+			if errors.Is(err, ErrGone) {
+				p.list.forget(id)
+			}
 			return nil, err
 		}
 		if st.StatusCode == adStatusReady {
@@ -446,6 +455,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 		if st.StatusCode > adStatusReady { // 5+ are errors
 			logProviderResponse(ctx, p.key, http.StatusOK, strconv.Itoa(st.StatusCode), "magnet failed")
+			p.list.forget(id)
 			cleanup()
 			var verdict error
 			switch st.StatusCode {
@@ -477,6 +487,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	}
 	files, err := p.files(ctx, id)
 	if err != nil {
+		if errors.Is(err, ErrGone) {
+			p.list.forget(id)
+		}
 		return nil, err
 	}
 	chosen, err := req.Choose(files)
@@ -503,6 +516,9 @@ func (p *allDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 		}
 		files, err := p.files(ctx, h.TorrentID)
 		if err != nil {
+			if errors.Is(err, ErrGone) {
+				p.list.forget(h.TorrentID)
+			}
 			return DirectLink{}, err
 		}
 		f, err := sameFile(Payload{Path: h.Path, Size: h.Size})(files)

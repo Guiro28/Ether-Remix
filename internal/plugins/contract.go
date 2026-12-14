@@ -32,6 +32,10 @@ import (
 // Protocol is the Ether Plugin Protocol major this host speaks (EPP/1).
 const Protocol = 1
 
+// HostedAPIVersion tracks additive hosted APIs within EPP/1. An absent value
+// indicates the original API. Revision 2 adds Usenet wait controls and search purpose.
+const HostedAPIVersion = 2
+
 // Kind decides where the owner meets a plugin (SPEC §5.1.1).
 type Kind string
 
@@ -103,6 +107,7 @@ var ReservedCapabilities = map[Capability]bool{
 type Manifest struct {
 	ID            string                `json:"id"`
 	Version       string                `json:"version"`
+	MinEther      string                `json:"minEther,omitempty"`
 	Name          string                `json:"name"`
 	Description   string                `json:"description,omitempty"`
 	Logo          string                `json:"logo,omitempty"`
@@ -339,6 +344,9 @@ type Contributes struct {
 	// Surfaces are documents drawn in host slots: player overlays, toasts,
 	// Home rows and title panels (docs/plugin-screens.md, Surfaces).
 	Surfaces []SurfaceMeta `json:"surfaces,omitempty"`
+	// Seasons names the plugin route Ether reads seasonal occasions from
+	// (decoration CSS, accent and greeting; see seasons.go).
+	Seasons *SeasonsMeta `json:"seasons,omitempty"`
 }
 
 // MinLiveFeedIntervalSec is the lowest polling interval (in seconds) a plugin
@@ -689,6 +697,12 @@ type KindLibraryDecl struct {
 	Experience     string             `json:"experience,omitempty"`     // watch|listen|read|gallery|live or another id; defaults by media class
 	Tabs           []KindLibraryTab   `json:"tabs,omitempty"`           // up to 50; defaults to Recommended + Library
 	Shelves        []KindLibraryShelf `json:"shelves,omitempty"`        // up to 40; default Recommended shelves
+	// When limits the library to a schedule (days, months, yearly or
+	// one-off dates, holidays) in server local time, like a Home row's
+	// schedule. Outside it the library is hidden from every app and does not
+	// play; the console still lists it and sync keeps it up to date. Nil or
+	// empty means always.
+	When *core.Schedule `json:"when,omitempty"`
 }
 
 // KindLibraryTab declares one sub-tab shown inside a plugin library.
@@ -758,7 +772,13 @@ func (t KindLibraryTab) EffectiveCard() string {
 
 // IsZero reports whether every field of the library declaration is empty.
 func (d KindLibraryDecl) IsZero() bool {
-	return d.Name == "" && d.Icon == "" && d.Card == "" && d.DateDisplay == "" && d.Experience == "" && len(d.Tabs) == 0 && len(d.Shelves) == 0
+	return d.Name == "" && d.Icon == "" && d.Card == "" && d.DateDisplay == "" && d.Experience == "" && len(d.Tabs) == 0 && len(d.Shelves) == 0 && d.When.IsZero()
+}
+
+// OpenAt reports whether the library's schedule (When) lets apps show it at
+// now, in server local time. A library without a schedule is always open.
+func (d KindLibraryDecl) OpenAt(now time.Time) bool {
+	return d.When.Allows(now)
 }
 
 // EffectiveCard returns the library's card aspect ("poster" by default).
@@ -1292,12 +1312,17 @@ type FrontendAdapterMeta struct {
 	// and may call ai.complete when permissions.ai is "complete+search" (#702).
 	// When omitted, conventional search subpaths (ending in /search, /search2,
 	// or /search3, with optional .json/.xml/.view suffix) are recognized.
-	SearchPaths []string `json:"searchPaths,omitempty"`
+	SearchPaths  []string `json:"searchPaths,omitempty"`
+	PairingPaths []string `json:"pairingPaths,omitempty"`
 	// UploadPaths opt in to disk staging for selected adapter subpaths.
 	UploadPaths []FrontendUploadPath `json:"uploadPaths,omitempty"`
 	// Icon is the adapter's own mark on the Apps page: a path to an SVG or
 	// PNG inside the package. Without one the plugin's icon stands in.
 	Icon string `json:"icon,omitempty"`
+}
+
+func (a FrontendAdapterMeta) SupportsPairing() bool {
+	return len(a.PairingPaths) > 0 && (a.Auth == "" || a.Auth == "ether_token" || a.Auth == "basic")
 }
 
 // FrontendUploadPath declares a glob and the maximum wire body size in bytes.
@@ -1321,12 +1346,26 @@ type SetupMeta struct {
 // fields is the whole step; otherwise Ether posts the step's saved
 // field values to Test, conventionally /ether/v1/setup/<key>/test.
 type SetupStep struct {
-	Key      string   `json:"key"`
-	Label    string   `json:"label"`
-	Hint     string   `json:"hint,omitempty"`
-	Fields   []string `json:"fields"` // settings field keys this step collects
-	Test     string   `json:"test"`   // plugin route, or "" for no test
-	Required bool     `json:"required"`
+	Key           string            `json:"key"`
+	Label         string            `json:"label,omitempty"`
+	Hint          string            `json:"hint,omitempty"`
+	Fields        []string          `json:"fields"` // settings field keys this step collects
+	Test          string            `json:"test"`   // plugin route, or "" for no test
+	Required      bool              `json:"required"`
+	Title         string            `json:"title,omitempty"`
+	Body          string            `json:"body,omitempty"`
+	FieldHelp     map[string]string `json:"fieldHelp,omitempty"`
+	TestLabel     string            `json:"testLabel,omitempty"`
+	ContinueLabel string            `json:"continueLabel,omitempty"`
+	SkipLabel     string            `json:"skipLabel,omitempty"`
+	Action        string            `json:"action,omitempty"`
+	ActionLabel   string            `json:"actionLabel,omitempty"`
+	WaitFor       bool              `json:"waitFor,omitempty"`
+	Optional      bool              `json:"optional,omitempty"`
+	Grant         string            `json:"grant,omitempty"`
+	AppToken      string            `json:"appToken,omitempty"`
+	Link          string            `json:"link,omitempty"`
+	LinkLabel     string            `json:"linkLabel,omitempty"`
 }
 
 // Request is one HTTP-shaped call from Ether to a plugin (SPEC §5.1.2).
@@ -1338,6 +1377,8 @@ type Request struct {
 	Method   string            `json:"method"`
 	Path     string            `json:"path"`
 	Query    map[string]string `json:"query,omitempty"`
+	// SearchPurpose is Ether-owned metadata for hosted source searches.
+	SearchPurpose string `json:"-"`
 	// RepeatedQuery holds every value of query keys that appeared more than
 	// once on a frontend adapter request (Subsonic sends id=1&id=2). Hosted
 	// runtimes deliver those keys as arrays; the remote wire keeps Query's
@@ -1885,6 +1926,7 @@ type ClientCaps struct {
 
 // CatalogueArtifact is a resolved version from the signed plugin catalogue (WS12).
 type CatalogueArtifact struct {
+	MinEther     string
 	ID           string
 	Version      string
 	URL          string
@@ -1994,12 +2036,20 @@ func (e *ValidationError) Error() string {
 	return fmt.Sprintf("plugins: invalid: %s: %s", e.Fields[0].Field, e.Fields[0].Message)
 }
 
-// MetadataMeta declares a provider of canonical catalogue records. Resolution
-// happens during explicit materialization, never as part of ordinary browsing.
-// Ether-native providers implement POST /ether/metadata/resolve using
-// core.MetadataRequest and a {"title": core.Title} response.
+// MetadataMeta declares a metadata provider. By default (Source == false) it
+// resolves external list items during explicit materialization via
+// POST /ether/metadata/resolve using core.MetadataRequest and {"title": core.Title}.
+// When Source is true, the plugin also registers as a full core.MetadataSource
+// selectable as a library's "Details from" source alongside TMDB and TheTVDB,
+// serving /ether/metadata/{lookup,find,seasons,episodes,episode-orders,images,person,search,lists}.
 type MetadataMeta struct {
-	Types []string `json:"types"`
+	Types         []string `json:"types"`
+	Source        bool     `json:"source,omitempty"`
+	EpisodeOrders []string `json:"episodeOrders,omitempty"`
+	People        bool     `json:"people,omitempty"`
+	Images        bool     `json:"images,omitempty"`
+	Search        bool     `json:"search,omitempty"`
+	Lists         bool     `json:"lists,omitempty"`
 }
 
 // DirectoryMeta declares a protocol-neutral plugin discovery source.

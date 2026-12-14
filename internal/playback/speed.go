@@ -186,6 +186,60 @@ func mediaBps(info core.MediaInfo, size int64) float64 {
 	return 0
 }
 
+// SourceRateBudget returns an output budget when recent measured source
+// delivery is below the selected file's bitrate.
+func (m *Manager) SourceRateBudget(ps *core.PlaySession) (sourceKbps, outputKbps int) {
+	need := remoteSourceBitrate(ps)
+	measured, ok := m.deps.Resolver.(interface{ RecentPlaybackSourceRate(core.Release) float64 })
+	if need == 0 || !ok {
+		return 0, 0
+	}
+	rate := measured.RecentPlaybackSourceRate(ps.Resolution.Release)
+	if rate <= 0 || rate >= need {
+		return 0, 0
+	}
+	// Leave room for segmented output peaks.
+	return int(need * 8 / 1000), int(rate * 8 * .75 / 1000)
+}
+
+// ColdCopyRateBudget bounds delivery for a remote UHD remux when no useful
+// rate has been measured. Encoding still reads the original source.
+func (m *Manager) ColdCopyRateBudget(ps *core.PlaySession) (sourceKbps, outputKbps int) {
+	need := remoteSourceBitrate(ps)
+	if need == 0 {
+		return 0, 0
+	}
+	if measured, ok := m.deps.Resolver.(interface{ RecentPlaybackSourceRate(core.Release) float64 }); ok &&
+		measured.RecentPlaybackSourceRate(ps.Resolution.Release) > 0 {
+		return 0, 0
+	}
+	const highRateUHDKbps = 80_000
+	const coldOutputCapKbps = 30_000
+	sourceKbps = int(need * 8 / 1000)
+	video := ps.Info.Video()
+	if (video.Width >= 3800 || video.Height >= 2000) && sourceKbps >= highRateUHDKbps {
+		return sourceKbps, coldOutputCapKbps
+	}
+	return 0, 0
+}
+
+func remoteSourceBitrate(ps *core.PlaySession) float64 {
+	if ps == nil || ps.Resolution == nil || ps.Info.Video() == nil || ps.Info.Estimated {
+		return 0
+	}
+	protocol := ps.Resolution.Release.Protocol
+	if protocol != core.ProtocolUsenet && protocol != core.ProtocolTorrent && protocol != core.ProtocolHTTP {
+		return 0
+	}
+	need := mediaBps(ps.Info, ps.Info.Size)
+	// Container metadata can report a stream bitrate instead of the
+	// file's rate. A copy still needs to read the entire file.
+	if ps.Info.Duration > 0 {
+		need = max(need, float64(ps.Info.Size)/ps.Info.Duration.Seconds())
+	}
+	return need
+}
+
 // noteFetch records post-warmup source reads. Dropping fast reads biases
 // delivery downward by discarding the bytes that read-ahead supplied.
 func (s *session) noteFetch(n int, elapsed time.Duration, now time.Time) {
@@ -416,8 +470,9 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		!firstStall.IsZero() && now.Sub(firstStall) <= 2*time.Minute &&
 		(recovery.SeekAt.IsZero() || firstStall.After(recovery.SeekAt))
 	viewerPosition := s.viewerPosition
+	container, name := s.container, s.name
 	s.mu.Unlock()
-	if repeated && (hasHLS || decision == core.DecisionDirectPlay) {
+	if repeated && (hasHLS || (decision == core.DecisionDirectPlay && s.canRestartDirectPlay())) {
 		stillNeeded := func() bool {
 			s.mu.Lock()
 			active := !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"
@@ -437,6 +492,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		// Byte-range players do not renegotiate when delivery slows. Keep
 		// their representation intact; bitrate adaptation belongs to an
 		// actual HLS/DASH session, where SwapInput can restart the muxer.
+		return
+	}
+	if !hasHLS && decision == core.DecisionDirectPlay && !spliceable(container, name) && !s.canRestartDirectPlay() {
+		// Non-restartable byte-range surfaces cannot follow a 409 remux
+		// switch, and non-spliceable containers cannot swap bytes in place.
 		return
 	}
 	// Safe swap paths only: an HLS/DASH session restarts ffmpeg at the
@@ -562,8 +622,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	if bufferKnown && bufferRunway(buffer, ratio) > 25*time.Second {
 		return
 	}
-	urgent := hasHLS && bufferKnown && slow >= 2 &&
-		((!grace && ratio < 1 && bufferRunway(buffer, ratio) <= 25*time.Second) ||
+	// The first segment can still be pending at position zero, before
+	// recoveryHorizon has an end timestamp to measure.
+	emptyBuffer := tracksSeeks && buffer == 0
+	urgent := hasHLS && slow >= 2 &&
+		((!grace && ratio < 1 && (emptyBuffer || (bufferKnown && bufferRunway(buffer, ratio) <= 25*time.Second))) ||
 			(grace && drainingBuiltBuffer && ratio < m.opts.SpeedThreshold && bufferRunway(buffer, ratio) <= 5*time.Second))
 	if !urgent && (grace || ratio >= m.opts.SpeedThreshold || slow < m.opts.SpeedSlowChecks) {
 		return
@@ -598,14 +661,27 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 			"pipelineDepth", srcDelivery.PipelineDepth,
 		)
 	}
-	m.log.Warn("source slower than playback; down-failing over", attrs...)
+	m.log.Warn("source slower than playback", attrs...)
 	var stillNeeded func() bool
 	if tracksSeeks {
-		stillNeeded = func() bool { return seekSource.RecoveryBuffer().SeekAt == recovery.SeekAt }
+		stillNeeded = func() bool {
+			b := seekSource.RecoveryBuffer()
+			if b.SeekAt != recovery.SeekAt {
+				return false
+			}
+			if !emptyBuffer {
+				return true
+			}
+			_, remaining, _ := m.recoveryHorizon(g, core.RepairEvent{Offset: -1}, b)
+			s.mu.Lock()
+			active := !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"
+			s.mu.Unlock()
+			return active && bufferRunway(remaining, ratio) <= 25*time.Second
+		}
 	}
 	m.startDownFailover(s, g, at, failoverOpts{
 		reason: "source slower than playback", down: true, sourceBps: sourceBps, sourceMeasured: sourceMeasured,
-		followPlayer: true, preserveBuffer: true, stillNeeded: stillNeeded,
+		followPlayer: true, preserveBuffer: true, stillNeeded: stillNeeded, sourceStarved: emptyBuffer,
 	})
 }
 
@@ -657,7 +733,8 @@ func (m *Manager) startDownFailover(s *session, g *generation, at time.Duration,
 			stop := context.AfterFunc(s.stopCtx, cancel)
 			defer stop()
 		}
-		if _, err := m.failoverWith(ctx, s, g, at, opts); err != nil && ctx.Err() == nil && !errors.Is(err, errRequireRemux) {
+		if _, err := m.failoverWith(ctx, s, g, at, opts); err != nil && ctx.Err() == nil &&
+			!errors.Is(err, errRequireRemux) && !errors.Is(err, errChosenSourceTooSlow) {
 			m.log.Error("down-failover failed", "session", s.id, "err", err)
 		}
 	}()

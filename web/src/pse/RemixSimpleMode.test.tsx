@@ -34,7 +34,10 @@ vi.mock("../i18n", async (original) => ({
   getLocale: () => "fr",
 }));
 
-vi.mock("../pages/sources/Indexers", () => ({ IndexerList: () => null }));
+vi.mock("../pages/sources/Indexers", () => ({
+  AddonStreamsSection: () => null,
+  IndexerList: () => null,
+}));
 vi.mock("./IndexerGroups", () => ({ IndexerGroups: () => null }));
 vi.mock("../pages/sources/Debrid", () => ({ DebridSources: () => null }));
 vi.mock("../pages/sources/Usenet", () => ({ UsenetProviders: () => null }));

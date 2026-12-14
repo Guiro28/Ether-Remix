@@ -14,6 +14,8 @@ type Policy = {
   userId: number;
   disabled: boolean;
   transcode?: boolean;
+  /** May schedule Live TV recordings from their apps. */
+  record?: boolean;
   /** Only `channels` (none when empty); otherwise every channel, new ones too. */
   restricted: boolean;
   channels?: string[];
@@ -69,7 +71,7 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
           title={
             <label htmlFor={`livetv-off-${viewerId}`}>{t("Disable Live TV for this viewer")}</label>
           }
-          description={t("Hides Live TV and the guide in their apps.")}
+
           control={
             <Switch
               id={`livetv-off-${viewerId}`}
@@ -88,6 +90,20 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
               disabled={draft.disabled}
               checked={draft.transcode ?? false}
               onChange={(e) => setDraft({ ...draft, transcode: e.currentTarget.checked })}
+            />
+          }
+        />
+        <SettingsRow
+          title={t("Can record")}
+          description={t(
+            "Schedule recordings from the guide in their apps. Recordings use this viewer's channels and stream limit.",
+          )}
+          control={
+            <Switch
+              aria-label={t("Can record")}
+              disabled={draft.disabled}
+              checked={draft.record ?? false}
+              onChange={(e) => setDraft({ ...draft, record: e.currentTarget.checked })}
             />
           }
         />
@@ -136,7 +152,7 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
                 {t("Different limit for Live TV")}
               </label>
             }
-            description={t("A stricter rating limit for Live TV only.")}
+
             control={
               <Select
                 id={`livetv-rating-${viewerId}`}

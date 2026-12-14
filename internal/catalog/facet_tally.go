@@ -146,6 +146,10 @@ var tallyFacets = map[string]struct {
 // as tallyTotal reasons for a total, summed and ordered in one statement
 // in the database's own collation, as the direct count orders them.
 func (c *Catalog) facetFromTally(ctx context.Context, f core.Filter, facet, where string, args []any) ([]core.FacetValue, bool, error) {
+	return c.facetFromTallyMatching(ctx, f, facet, where, args, "", nil)
+}
+
+func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, facet, where string, args []any, valuesSQL string, valuesArgs []any) ([]core.FacetValue, bool, error) {
 	tf, known := tallyFacets[facet]
 	if !known {
 		return nil, false, nil
@@ -162,6 +166,7 @@ func (c *Catalog) facetFromTally(ctx context.Context, f core.Filter, facet, wher
 			if err != nil {
 				return nil, false, err
 			}
+			extra = extra.ForDialect(store.DialectOf(c.db))
 			keySQL, keyArgs, ok := extra.SQLHiddenKeys(f.Type)
 			if !ok {
 				return nil, false, nil
@@ -183,10 +188,10 @@ func (c *Catalog) facetFromTally(ctx context.Context, f core.Filter, facet, wher
 		}
 	}
 	s, ok := c.tallyShape(baseFilter)
-	if !ok || s.genre != "" || s.country != "" || s.years || s.yearSet != nil || s.first != nil {
+	if !ok || s.genre != "" || s.country != "" || s.studioNames != "" || s.years || s.yearSet != nil || s.first != nil {
 		return nil, false, nil
 	}
-	if facet == "studio" && extraKeySQL == "" {
+	if facet == "studio" && extraKeySQL == "" && valuesSQL == "" {
 		// The most-counted studios from the presence's count index, not a
 		// sum over every studio (facet_presence.go).
 		if out, ok, err := c.topFromPresence(ctx, s, baseFilter, tf.facet, where, args, 200); err != nil || ok {
@@ -215,17 +220,25 @@ func (c *Catalog) facetFromTally(ctx context.Context, f core.Filter, facet, wher
 	if facet == "firstCharacter" && store.DialectOf(c.db) == store.Postgres {
 		order = `ORDER BY value COLLATE "C" ASC`
 	}
+	cte := ""
+	tallyMatch, titleMatch := "", ""
+	if valuesSQL != "" {
+		cte = "WITH matched(v) AS (" + valuesSQL + ") "
+		tallyMatch = " AND " + tf.value + " IN (SELECT v FROM matched)"
+		titleMatch = " AND " + tf.titleValue + " IN (SELECT v FROM matched)"
+	}
 	extraArm := ""
 	if extraKeySQL != "" {
 		extraArm = `
- UNION ALL SELECT ` + tf.titleValue + `, -1 FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + extraKeySQL + `) AND (` + where + `) AND (` + extraHiddenSQL + `)`
+ UNION ALL SELECT ` + tf.titleValue + `, -1 FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + extraKeySQL + `) AND (` + where + `) AND (` + extraHiddenSQL + `)` + titleMatch
 	}
-	q := `SELECT value, CAST(SUM(n) AS BIGINT) FROM (
- SELECT ` + tf.value + ` AS value, n FROM ` + tf.table + ` WHERE ` + dims + `
- UNION ALL SELECT ` + tf.value + `, d FROM ` + tf.table + `_delta WHERE ` + dims + `
- UNION ALL SELECT ` + tf.titleValue + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END) FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + unsettled + `)` + extraArm + `
+	q := cte + `SELECT value, CAST(SUM(n) AS BIGINT) FROM (
+ SELECT ` + tf.value + ` AS value, n FROM ` + tf.table + ` WHERE ` + dims + tallyMatch + `
+ UNION ALL SELECT ` + tf.value + `, d FROM ` + tf.table + `_delta WHERE ` + dims + tallyMatch + `
+ UNION ALL SELECT ` + tf.titleValue + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END) FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + unsettled + `)` + titleMatch + extraArm + `
 ) s GROUP BY value HAVING SUM(n)>0 ` + order
-	all := append(append(append(append(append([]any{}, dimArgs...), dimArgs...), args...), memberArgs...), unsettledArgs...)
+	all := append([]any{}, valuesArgs...)
+	all = append(append(append(append(append(all, dimArgs...), dimArgs...), args...), memberArgs...), unsettledArgs...)
 	if extraKeySQL != "" {
 		all = append(append(append(all, extraKeyArgs...), args...), extraHiddenArgs...)
 	}

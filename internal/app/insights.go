@@ -5,9 +5,11 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/problems"
 	"github.com/braedonsaunders/ether/internal/stats"
 )
 
@@ -74,6 +76,7 @@ func (a *App) buildInsights() {
 		return stats.StreamSample{MemoryHits: e.MemoryHits, DiskHits: e.DiskHits, BlocksFetched: e.BlocksFetched, BytesFetched: e.BytesFetched, Hedges: e.Hedges, HedgeWins: e.HedgeWins, LinkRefreshes: e.LinkRefreshes, Errors: e.Errors}, true
 	}, Newsletter: func(ctx context.Context, html string) error {
 		now := time.Now().UTC()
+		html = problems.AppendWeekly(html, a.problemsService().WeeklySection(ctx, now.Add(-7*24*time.Hour)))
 		a.emitDigestScheduled("weekly", now.Add(-7*24*time.Hour), now, 0, 0)
 		return a.notifications.Emit(ctx, notify.Event{Kind: "newsletter.weekly", Title: "Your week on Ether", Message: "Weekly viewing summary", HTML: html})
 	}})
@@ -89,15 +92,40 @@ func (a *App) buildInsights() {
 		}
 		a.stats.WaitForShutdown()
 	})
-	notifyPlayback := a.notifications.ObservePlayback
+	activityFailures := a.eventBus.SubscribeFunc(context.Background(), events.SubscriptionOptions{
+		Name: "activity playback attempts", Patterns: []string{events.EventPlaybackSessionFailed},
+	}, func(ctx context.Context, ev events.Envelope) {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		a.stats.ObservePlaybackFailure(ctx, ev)
+	})
+	a.closers = append(a.closers, func() {
+		activityFailures.Unsubscribe()
+		activityFailures.Wait()
+	})
+	failureBridge, err := a.startNotifyEventsBridge(context.Background(), a.eventBus, notify.BridgeOptions{
+		EventTypes: []string{events.EventPlaybackSessionFailed},
+	})
+	if err != nil {
+		a.log.Warn("notifications: could not subscribe to playback failures", "err", err)
+	}
+	if failureBridge != nil {
+		a.closers = append(a.closers, failureBridge.Close)
+	}
+	notifyPlayback := func(ev playback.Event) {
+		if ev.Kind != "error" || failureBridge == nil {
+			a.notifications.ObservePlayback(ev)
+		}
+	}
 	if a.clustered() {
 		// Playback events fire on the stream's own path (start, failover,
 		// stop); queueing a notification in the shared database must not
 		// stall a failover while the database is unreachable.
+		observe := notifyPlayback
 		notifyPlayback = func(ev playback.Event) {
 			// Accepted notifications keep their existing enqueue deadline and
 			// finish before the store closes.
-			a.background.start(func(context.Context) { a.notifications.ObservePlayback(ev) })
+			a.background.Start(func(context.Context) { observe(ev) })
 		}
 	}
 	a.closers = append(a.closers, a.playback.Subscribe(a.stats.ObservePlayback), a.playback.Subscribe(notifyPlayback), a.state.Subscribe(a.stats.ObserveState), a.indexers.Subscribe(a.stats.ObserveIndexer), a.indexers.Subscribe(a.notifications.ObserveIndexer))

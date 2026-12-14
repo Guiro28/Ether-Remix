@@ -1,3 +1,4 @@
+import type { AdminsRole, AdminsState } from "./admins";
 import type {
   ActivityDay,
   AddonCatalogImportList,
@@ -6,6 +7,7 @@ import type {
   AddonCatalogPreview,
   CollectionPreview,
   CollectionSpec,
+  CollectionOrder,
   CollectionTemplate,
   CollectionTemplateBundle,
   CollectionTemplateBundleApplyResult,
@@ -68,6 +70,7 @@ import type {
   LLMModel,
   LLMProvider,
   LogEntry,
+  AuditLogPage,
   QualityAnswer,
   QualityDevices,
   QualityQuestion,
@@ -98,6 +101,8 @@ export interface SupportDevice {
 }
 
 export interface SupportCapture {
+  /** The owner-recorded problem a finished recording became. */
+  problemId?: string;
   id: string;
   state: string;
   deviceConfirmed: boolean;
@@ -228,8 +233,8 @@ export const API_BASE = "/ether/api";
 /** True for URLs on this console's own API, the only place the session goes. */
 export function isConsoleApiUrl(url: string): boolean {
   try {
-    const u = new URL(url, window.location.href);
-    return u.origin === window.location.origin && u.pathname.startsWith(API_BASE + "/");
+    const u = new URL(url, globalThis.location.href);
+    return u.origin === globalThis.location.origin && u.pathname.startsWith(API_BASE + "/");
   } catch {
     return false;
   }
@@ -241,10 +246,33 @@ export function sessionXhrSetup(xhr: XMLHttpRequest, url: string): void {
   if (token && isConsoleApiUrl(url)) xhr.setRequestHeader(SESSION_HEADER, token);
 }
 
+/**
+ * Marks a console request as an API call. An auth proxy in front of the
+ * console (oauth2-proxy, Authelia) then answers an expired session with 401
+ * instead of redirecting to its sign-in page; a polled redirect would start a
+ * new proxy sign-in on every tick.
+ */
+export const API_CALL_HEADERS = {
+  Accept: "application/json",
+  "X-Requested-With": "XMLHttpRequest",
+} as const;
+
+function isProxyRedirect(response: Response): boolean {
+  // A manual redirect hides the destination from JavaScript. Console JSON
+  // endpoints don't redirect to sign-in, so let the browser navigate instead.
+  return (
+    response.type === "opaqueredirect" ||
+    (response.redirected && new URL(response.url).origin !== window.location.origin)
+  );
+}
+
 function authHeaders(init: RequestInit, withSession = true): Headers {
   const headers = new Headers(init.headers);
   const token = getToken();
-  if (token && withSession) headers.set(SESSION_HEADER, token);
+  if (withSession) {
+    headers.set("X-Requested-With", API_CALL_HEADERS["X-Requested-With"]);
+    if (token) headers.set(SESSION_HEADER, token);
+  }
   const method = (init.method ?? "GET").toUpperCase();
   if (method !== "GET" && method !== "HEAD") {
     headers.set("X-Ether-Request", "1");
@@ -257,7 +285,9 @@ function authHeaders(init: RequestInit, withSession = true): Headers {
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(API_BASE + path, { ...init, headers: authHeaders(init) });
+    const headers = authHeaders(init);
+    if (!headers.has("Accept")) headers.set("Accept", API_CALL_HEADERS.Accept);
+    res = await fetch(API_BASE + path, { redirect: "manual", ...init, headers });
   } catch (e) {
     if (isAbort(e)) throw e;
     throw new ApiError(
@@ -266,6 +296,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       t("Could not reach the Ether server: {error}", { error: (e as Error).message }),
     );
   }
+  if (isProxyRedirect(res)) throw new ApiError(401, "proxy_redirect", res.statusText);
   const text = await res.text();
   let data: unknown = null;
   if (text) {
@@ -278,7 +309,15 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (!res.ok) {
     const body = data as {
       code?: string;
-      error?: string | { code?: string; message?: string; fields?: FieldError[]; phase?: string };
+      error?:
+        | string
+        | {
+            code?: string;
+            message?: string;
+            fields?: FieldError[];
+            phase?: string;
+            minEther?: string;
+          };
       fields?: unknown;
     } | null;
     const rawErr = body?.error;
@@ -288,17 +327,27 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
         ? Object.values(body.fields).find((v): v is string => typeof v === "string")
         : undefined;
     const errMsg =
-      typeof rawErr === "string"
-        ? (flat ?? rawErr)
-        : (errObj?.message ?? t("Request failed ({status})", { status: res.status }));
+      errObj?.code === "plugin_needs_newer_ether" && typeof errObj.minEther === "string"
+        ? t("This plugin needs Ether {version} or later. Update Ether and try again.", {
+            version: errObj.minEther,
+          })
+        : typeof rawErr === "string"
+          ? (flat ?? rawErr)
+          : (errObj?.message ?? t("Request failed ({status})", { status: res.status }));
     const errCode = errObj?.code ?? body?.code ?? "http";
     const fields = errObj?.fields?.map((field) =>
       field.field === "server.trustedProxyCIDRs"
         ? { ...field, message: t("Enter a specific proxy IP address, subnet, or host name.") }
-        : field.field === "server.homeNetworks"
+        : field.field === "server.homeNetworks" &&
+            (field.message ===
+              "enter a specific IP address, subnet, or fully qualified host name" ||
+              field.message ===
+                "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.")
           ? {
               ...field,
-              message: t("Enter a specific IP address, subnet, or fully qualified host name."),
+              message: t(
+                "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.",
+              ),
             }
           : field,
     );
@@ -322,7 +371,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
  * session and CSRF headers as apiFetch. The caller owns the Response body.
  */
 export async function apiStream(path: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(API_BASE + path, { ...init, headers: authHeaders(init) });
+  const headers = authHeaders(init);
+  if (!headers.has("Accept")) headers.set("Accept", "text/event-stream, application/json");
+  return fetch(API_BASE + path, { ...init, headers });
 }
 
 let routeImagesThroughFetch = false;
@@ -342,6 +393,54 @@ export function imageNeedsFetch(src: string | null | undefined): boolean {
 /** Fetch an authenticated console image, keeping the response headers. */
 export async function apiImage(url: string, signal?: AbortSignal): Promise<Response> {
   const res = await fetch(url, { headers: authHeaders({}, isConsoleApiUrl(url)), signal });
+  if (!res.ok)
+    throw new ApiError(
+      res.status,
+      "http",
+      t("Image request failed ({status})", { status: res.status }),
+    );
+  return res;
+}
+
+// TMDB is the only external image origin the console loads directly.
+function remoteArtworkSource(src: string, includeTMDB = false): string | undefined {
+  if (!globalThis.location) return;
+  try {
+    const url = new URL(src, globalThis.location.href);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    if (
+      url.origin === globalThis.location.origin ||
+      (!includeTMDB && url.origin === "https://image.tmdb.org")
+    )
+      return;
+    return url.href;
+  } catch {
+    return;
+  }
+}
+
+export function consoleImageNeedsFetch(src: string | null | undefined): boolean {
+  return Boolean(src && (remoteArtworkSource(src) || imageNeedsFetch(src)));
+}
+
+/** Load remote artwork through Ether, with the same session and CSRF headers as JSON calls. */
+export async function consoleImage(
+  src: string,
+  signal?: AbortSignal,
+  resourceToken?: string,
+): Promise<Response> {
+  const remote = remoteArtworkSource(src, resourceToken !== undefined);
+  if (!remote && !resourceToken) return apiImage(src, signal);
+  const withSession = Boolean(remote) || isConsoleApiUrl(src);
+  const headers = resourceToken && withSession ? { [SESSION_HEADER]: resourceToken } : undefined;
+  const request: RequestInit = remote
+    ? { method: "POST", body: JSON.stringify({ url: remote }), headers, signal }
+    : { headers, signal };
+  const res = await fetch(remote ? API_BASE + "/image/remote" : src, {
+    ...request,
+    redirect: "error",
+    headers: authHeaders(request, withSession),
+  });
   if (!res.ok)
     throw new ApiError(
       res.status,
@@ -586,9 +685,33 @@ export const api = {
     (await apiFetch<{ value: { startup: SourceStartup[] } | null }>("/status/sources")).value
       ?.startup ?? [],
   disk: (path: string) => apiFetch<DiskInfo>(`/disk${qs({ path })}`),
-  logs: (params: { limit?: number; level?: string; q?: string }) =>
-    apiFetch<{ entries: LogEntry[]; total: number }>(`/logs${qs(params)}`),
+  logs: (params: {
+    limit?: number;
+    level?: string;
+    q?: string;
+    category?: string;
+    component?: string;
+  }) =>
+    apiFetch<{ entries: LogEntry[]; total: number; components?: string[] }>(`/logs${qs(params)}`),
   clearLogs: () => apiFetch<{ ok: boolean }>("/logs", { method: "DELETE" }),
+  admins: () => apiFetch<AdminsState>("/admins"),
+  saveAdminsRole: (role: Partial<AdminsRole>) =>
+    role.id
+      ? put<AdminsRole>(`/admins/roles/${role.id}`, role)
+      : post<AdminsRole>("/admins/roles", role),
+  deleteAdminsRole: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/admins/roles/${id}`, { method: "DELETE" }),
+  setAdminsMember: (userId: number, roleId: number) =>
+    put<{ ok: boolean }>(`/admins/members/${userId}`, { roleId }),
+  removeAdminsMember: (userId: number) =>
+    apiFetch<{ ok: boolean }>(`/admins/members/${userId}`, { method: "DELETE" }),
+  auditlog: (params: {
+    q?: string;
+    /** Comma-separated categories; empty keeps all. */
+    category?: string;
+    before?: number;
+    limit?: number;
+  }) => apiFetch<AuditLogPage>(`/audit-log${qs(params)}`),
   supportDevices: () => apiFetch<{ devices: SupportDevice[] }>("/support/devices"),
   supportStart: (body: SupportStart) => post<SupportCapture>("/support/captures", body),
   supportGet: (id: string) =>
@@ -662,25 +785,37 @@ export const api = {
         method: "POST",
       })
     )?.collections ?? [],
+  collectionOrder: () => apiFetch<{ mode: CollectionOrder }>("/collections/order"),
+  setCollectionOrder: (mode: CollectionOrder, ids?: string[]) =>
+    put<{ mode: CollectionOrder }>("/collections/order", { mode, ids }),
   collection: (id: string) => apiFetch<CollectionSpec>(`/collections/${encodeURIComponent(id)}`),
   createCollection: (spec: CollectionSpec) => post<CollectionSpec>("/collections", spec),
   updateCollection: (id: string, spec: CollectionSpec) =>
     put<CollectionSpec>(`/collections/${encodeURIComponent(id)}`, spec),
+  setCollectionFavorite: (id: string, favorite: boolean) =>
+    put<null>(`/collections/${encodeURIComponent(id)}/favorite`, { favorite }),
   resetEtherCollection: (id: string) =>
     post<CollectionSpec>(`/collections/${encodeURIComponent(id)}/reset`),
   deleteCollection: (id: string) =>
     apiFetch<null>(`/collections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   bulkCollections: (ids: string[], action: CollectionBulkAction) =>
     post<{ results: CollectionBulkResult[] }>("/collections/bulk", { ids, action }),
-  previewCollection: (spec: CollectionSpec, signal?: AbortSignal, n?: number) =>
-    post<CollectionPreview>(`/collections/preview${qs({ n })}`, spec, signal),
+  previewCollection: (
+    spec: CollectionSpec,
+    signal?: AbortSignal,
+    n?: number,
+    compareBuild?: "true",
+  ) => post<CollectionPreview>(`/collections/preview${qs({ n, compareBuild })}`, spec, signal),
+  savedCollectionBuild: (id: string, signal?: AbortSignal) =>
+    apiFetch<{ items: TitleCard[]; lastBuiltAt?: string }>(
+      `/collections/${encodeURIComponent(id)}/saved-build`,
+      { signal },
+    ),
   /** The Recommendations pages and rows that show this collection ("Used on"). */
   collectionUsage: async (id: string, signal?: AbortSignal) =>
-    (
-      await apiFetch<CollectionUsage | null>(`/collections/${encodeURIComponent(id)}/usage`, {
-        signal,
-      })
-    )?.uses ?? [],
+    (await api.collectionUsageDetails(id, signal))?.uses ?? [],
+  collectionUsageDetails: (id: string, signal?: AbortSignal) =>
+    apiFetch<CollectionUsage | null>(`/collections/${encodeURIComponent(id)}/usage`, { signal }),
   rebuildCollection: async (id: string) => {
     const job = await post<{ job: string; id: string }>(
       `/collections/${encodeURIComponent(id)}/rebuild`,
@@ -902,6 +1037,18 @@ export function newId(prefix: string): string {
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 401) return t("Your session has expired. Sign in again.");
+    if (err.code === "collection_favorite_sign_in") return t("Sign in to save favorites.");
+    if (err.code === "invalid_favorite")
+      return t("Choose whether to save this collection as a favorite.");
+    if (err.code === "cache_file_retained")
+      return t("This file contains saved data and cannot be cleared from the cache.");
+    if (err.code === "cache_file_in_use")
+      return t("This file is being played or cached right now. Try again when it is finished.");
+    if (err.code === "cache_resume_warming_disabled") return t("Enable resume warming first.");
+    if (err.code === "playback_active") return t("Stop playback before clearing the cache.");
+    if (err.code === "self_library_rule") return t("A library cannot use itself in a rule.");
+    if (err.code === "plugin_review_changed")
+      return t("Review this plugin again before installing it.");
     if (err.code === "operator_policy") return t("Disabled by operator policy");
     if (err.code === "plex_required")
       return t("Create an owner account, or connect Plex, before finishing.");

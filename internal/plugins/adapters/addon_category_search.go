@@ -57,7 +57,7 @@ func (b *addonBackend) categorySearch(ctx context.Context, mgr *plugins.Manager,
 	if err := b.s.spendSearch(ctx, rec); err != nil {
 		return nil, err
 	}
-	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: sourceSearchRoute, Query: sourceSearchQuery(ctx, req, cats, decl)})
+	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: sourceSearchRoute, Query: sourceSearchQuery(ctx, req, cats, decl), SearchPurpose: hostedSearchPurpose(ctx, rec)})
 	if err != nil {
 		b.s.noteFailure(rec.ID)
 		return nil, err
@@ -70,12 +70,14 @@ func (b *addonBackend) categorySearch(ctx context.Context, mgr *plugins.Manager,
 		}
 		return nil, he
 	}
-	var answer struct {
-		Streams []stremio.Stream `json:"streams"`
-	}
+	var answer streamAnswer
 	if err := json.Unmarshal(resp.Body, &answer); err != nil {
 		b.s.noteFailure(rec.ID)
 		return nil, errors.New("the source plugin answered its search with invalid JSON")
+	}
+	if answer.incomplete() {
+		core.NoteSearchIncomplete(ctx)
+		core.NoteSourcePartial(ctx)
 	}
 	return b.convertCategory(ctx, rec, req, cats[0], answer.Streams), nil
 }

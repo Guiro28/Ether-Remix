@@ -300,8 +300,14 @@ func payloadLock(ctx context.Context, db *sql.DB, tx *sql.Tx, domain, hash strin
 // reserve commits protection before any file creation/backend Open. A failed
 // commit is uncertain: its witness stays held until process death/reconciliation.
 func (p *payloadStore) reserve(ctx context.Context, user int64, surface, device, lifetime, hash, purpose string) (payloadOwner, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+	// A bounded source open already has a budget for acquiring ownership
+	// and opening the backend. Give it that budget so a busy SQLite writer
+	// at startup does not time out the selected release before it is opened.
+	if _, bounded := ctx.Deadline(); purpose != "source-open" || !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
 	if user <= 0 || !validPayloadID(hash) || lifetime == "" || purpose == "" {
 		return payloadOwner{}, core.ErrNotAvailable
 	}
@@ -345,7 +351,7 @@ func (p *payloadStore) reserve(ctx context.Context, user int64, surface, device,
 		return payloadOwner{}, err
 	}
 	defer tx.Rollback()
-	if err := capability.AdmitHeadersInTx(ctx, p.db, tx, []capability.Header{h}, capability.Limits{PerScope: 256, PerShard: 4096}); err != nil {
+	if err := tagPayloadCapacity(capability.AdmitHeadersInTx(ctx, p.db, tx, []capability.Header{h}, capability.Limits{PerScope: 256, PerShard: 4096})); err != nil {
 		return payloadOwner{}, err
 	}
 	if err := payloadLock(ctx, p.db, tx, p.domain, hash); err != nil {
@@ -1013,4 +1019,17 @@ func (p *payloadStore) pendingError() error {
 		return fmt.Errorf("playback: %d payload ownership operations remain protected", p.active)
 	}
 	return nil
+}
+
+// tagPayloadCapacity names the payload quota that refused an admission, so a
+// log line no longer reads as a ticket refusal. Other errors, and nil, pass
+// through unchanged.
+func tagPayloadCapacity(err error) error {
+	var capacity *capability.CapacityError
+	if errors.As(err, &capacity) && capacity.Domain == "" {
+		tagged := *capacity
+		tagged.Domain = "payload-ownership"
+		return &tagged
+	}
+	return err
 }

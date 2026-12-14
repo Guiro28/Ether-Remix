@@ -12,10 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func init() {
-	store.Register("collections", 5, `CREATE TABLE collections_defaults (name TEXT PRIMARY KEY, spec_id INTEGER NOT NULL);`)
-}
-
 // Ether no longer creates genre and network collections on install; they are
 // templates (templates_library.go). Collections earlier versions created stay
 // exactly as the owner left them, and are re-pointed once at their template so
@@ -85,7 +81,7 @@ func localFacetSpec(sp core.CollectionSpec) (string, bool) {
 	if sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" {
 		return "", false
 	}
-	if !sp.LocalOnly || sp.Match != MatchAll || len(sp.Sources) != 1 || sp.Sources[0].Kind != "catalog" || len(sp.Rules) != 1 || len(sp.Exclude) != 0 || sp.Sort != "popularity" || !sp.SortDesc || sp.MediaType == MediaMixed {
+	if sp.HasLibraryScope() || !sp.LocalOnly || sp.Match != MatchAll || len(sp.Sources) != 1 || sp.Sources[0].Kind != "catalog" || len(sp.Rules) != 1 || len(sp.Exclude) != 0 || sp.Sort != "popularity" || !sp.SortDesc || sp.MediaType == MediaMixed {
 		return "", false
 	}
 	r := sp.Rules[0]

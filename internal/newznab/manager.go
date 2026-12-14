@@ -169,8 +169,12 @@ func (m *Manager) reloadLocked(cfgs []config.Indexer) {
 	})
 	m.clients = next
 	keep := make(map[string]struct{}, len(next))
+	keepPace := make(map[string]struct{}, len(next))
 	for _, cl := range next {
 		keep[cl.indexerID()] = struct{}{}
+		if pk := cl.paceKey(cl.Config().URL); pk != "" {
+			keepPace[pk] = struct{}{}
+		}
 	}
 	m.searchTimingMu.Lock()
 	for id := range m.timingHistory {
@@ -179,6 +183,9 @@ func (m *Manager) reloadLocked(cfgs []config.Indexer) {
 		}
 	}
 	m.searchTimingMu.Unlock()
+	if m.hosts != nil {
+		m.hosts.prunePacers(keepPace)
+	}
 }
 
 // ApplyConfig reloads indexers and the search-cache TTL from a full
@@ -305,7 +312,7 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 	var wg sync.WaitGroup
 	for i, cl := range clients {
 		cfg := cl.Config()
-		if !cfg.Enabled || !core.QuickIndexerAllowed(ctx, cfg.ID) || core.IndexerSkipped(ctx, cl.indexerID()) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) {
+		if !cfg.Enabled || !core.QuickIndexerAllowed(ctx, cfg.ID) || skipIndexerForRequest(ctx, req, cfg, cl.indexerID()) {
 			continue
 		}
 		wg.Add(1)
@@ -321,6 +328,9 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 			res, err := cl.SearchRescue(ctx, req)
 			if admission != nil {
 				res = admission(ctx, req, res)
+			}
+			if !cl.Config().Enabled {
+				return
 			}
 			slots[i].results, slots[i].err = res, err
 			if arrived != nil && err == nil && len(res) > 0 {
@@ -338,10 +348,12 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 	}
 	seen := map[string]int{}
 	var merged []core.Release
-	slots = append([]slot{{results: fresh}}, slots...)
-	for _, s := range slots {
+	for i, s := range append([]slot{{results: fresh}}, slots...) {
+		if i > 0 && !clients[i-1].Config().Enabled {
+			continue
+		}
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -382,15 +394,17 @@ type searchOutcome struct {
 	results []core.Release
 	err     error
 	skipped bool
+	name    string
 }
 
 // fleetSearchFailures classifies empty results from a completed fan-out.
 type fleetSearchFailures struct {
 	eligible, budgetErrors int
 	firstNonBudgetErr      error
+	budgetCauses           []error
 }
 
-func (f *fleetSearchFailures) add(err error) {
+func (f *fleetSearchFailures) add(err error, name string) {
 	// Category capability skips are ineligible for the fleet's budget and
 	// error totals. The raw outcome still feeds coverage tracking.
 	if errors.Is(err, ErrCategoryUnsupported) {
@@ -399,6 +413,7 @@ func (f *fleetSearchFailures) add(err error) {
 	f.eligible++
 	if errors.Is(err, core.ErrBudgetExhausted) {
 		f.budgetErrors++
+		f.budgetCauses = append(f.budgetCauses, namedBudgetError(err, name))
 	} else if err != nil && f.firstNonBudgetErr == nil {
 		f.firstNonBudgetErr = err
 	}
@@ -407,7 +422,7 @@ func (f *fleetSearchFailures) add(err error) {
 func (f fleetSearchFailures) err() error {
 	switch {
 	case f.eligible > 0 && f.budgetErrors == f.eligible:
-		return fmt.Errorf("all indexers: %w", core.ErrBudgetExhausted)
+		return core.PublicIndexerBudget(errors.Join(f.budgetCauses...))
 	case f.firstNonBudgetErr != nil:
 		return f.firstNonBudgetErr
 	case f.budgetErrors > 0:
@@ -425,9 +440,9 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 		if s.skipped {
 			continue
 		}
-		failures.add(s.err)
+		failures.add(s.err, s.name)
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -443,6 +458,11 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 		return nil, failures.err()
 	}
 	return merged, nil
+}
+
+func skipIndexerForRequest(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) bool {
+	return core.IndexerSkipped(ctx, id) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) ||
+		(req.UsenetOnly && cfg.IsTorrent() && !cfg.IsAddon() && !cfg.IsStremio())
 }
 
 // SearchWith is Search, also handing each indexer's results to arrived as
@@ -497,7 +517,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		}
 		id := cl.indexerID()
 		name := cl.Name()
-		if core.IndexerSkipped(ctx, id) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) {
+		if skipIndexerForRequest(ctx, req, cfg, id) {
 			slots[i].skipped = true
 			core.ObserveIndexerStatus(ctx, core.IndexerSearchStatus{
 				IndexerID: id,
@@ -522,22 +542,71 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 				return
 			}
 			started := time.Now()
-			deliver := arrived
-			if admission != nil && arrived != nil {
-				deliver = func(rs []core.Release) {
-					if verified := admission(ctx, req, rs); len(verified) > 0 {
-						arrived(verified)
+			var res []core.Release
+			var err error
+			ctx, partial := core.WithSourcePartial(ctx)
+			var slotArrived func([]core.Release)
+			flush := func() {}
+			if arrived != nil {
+				slotArrived = func(batch []core.Release) {
+					if cl.Config().Enabled {
+						if admission != nil {
+							batch = admission(ctx, req, batch)
+						}
+						if len(batch) > 0 {
+							arrived(batch)
+						}
 					}
 				}
 			}
-			res, err := m.searchClientCoalescedWith(ctx, cl, req, deliver)
+			if arrived != nil && cfg.IsAddon() && core.HasIndexerStatusObserver(ctx) {
+				// An add-on answers in one piece. Its rows follow its status,
+				// so a caller that stops on the first rows already knows
+				// whether the source called its answer partial.
+				var held [][]core.Release
+				var heldMu sync.Mutex
+				publish := slotArrived
+				slotArrived = func(batch []core.Release) {
+					heldMu.Lock()
+					held = append(held, batch)
+					heldMu.Unlock()
+				}
+				flush = func() {
+					heldMu.Lock()
+					defer heldMu.Unlock()
+					for _, batch := range held {
+						publish(batch)
+					}
+				}
+			}
+			fallbacks, _ := ctx.Value(searchFallbackKey{}).(searchFallbacks)
+			if fallbacks.appliesTo(cl) {
+				// A request with a private fallback cutoff must not lead or
+				// join a full source search. Exact wire queries still coalesce.
+				res, err = cl.SearchWith(ctx, req, slotArrived)
+				if errors.Is(err, context.Canceled) && ctx.Err() == nil && fallbacks.stop.Err() != nil {
+					core.SearchGatherFrom(ctx).MarkIncomplete()
+				}
+			} else {
+				res, err = m.searchClientCoalescedWith(ctx, cl, req, slotArrived)
+			}
+			if !cl.Config().Enabled {
+				slots[i].skipped = true
+				return
+			}
 			if admission != nil {
 				res = admission(ctx, req, res)
+			}
+			if fallbacks.stop != nil && err == nil {
+				fallbacks.answered(res)
 			}
 			dur := time.Since(started)
 			slots[i].duration = dur
 			slots[i].results, slots[i].err = res, err
-			core.ObserveIndexerStatus(ctx, buildIndexerStatus(ctx, id, name, cfg.Name, res, err, dur))
+			st := buildIndexerStatus(ctx, id, name, cfg.Name, res, err, dur)
+			st.SourcePartial = err == nil && partial.Load()
+			core.ObserveIndexerStatus(ctx, st)
+			flush()
 			m.recordIndexerTiming(id, dur, err)
 		}(i, cl, id, name)
 	}
@@ -551,7 +620,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	}
 	timings := make([]SearchTiming, 0, len(clients))
 	for i, s := range slots {
-		if !s.skipped {
+		if !s.skipped && clients[i].Config().Enabled {
 			label := clients[i].Name()
 			e := ""
 			if s.err != nil {
@@ -568,7 +637,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	day := time.Now().UTC().Format("2006-01-02")
 	for i, s := range slots {
 		shareKey := clients[i].Name() + "|" + purpose
-		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped}
+		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped || !clients[i].Config().Enabled, name: clients[i].Config().Name}
 		if s.err != nil {
 			if !errors.Is(s.err, errSpeculativeShare) || m.shouldLogSpeculativeShare(shareKey, day) {
 				m.logSearchFailure(ctx, clients[i], req, s.err)
@@ -632,6 +701,42 @@ func mergeDedupeKey(r core.Release) string {
 	return key
 }
 
+// RefreshAddonStream bypasses the search cache and reselects only the
+// original stream from its originating add-on.
+func (m *Manager) RefreshAddonStream(ctx context.Context, ref core.AddonStreamRef) (core.Release, error) {
+	cl, err := m.releaseClient(core.Release{IndexerID: ref.IndexerID})
+	if err != nil {
+		return core.Release{}, err
+	}
+	if cfg := cl.Config(); !cfg.IsStremio() && !cfg.IsAddon() {
+		return core.Release{}, core.ErrSourceUnavailable
+	}
+	req := ref.Search
+	req.Fresh = true
+	results, err := cl.Search(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), req)
+	if err != nil {
+		return core.Release{}, err
+	}
+	var match core.Release
+	matches := 0
+	for _, rel := range results {
+		if rel.StreamURL == "" || rel.AddonStream == nil {
+			continue
+		}
+		if rel.AddonStream.GUIDHash == ref.GUIDHash {
+			return rel, nil
+		}
+		if ref.Identity != "" && rel.AddonStream.Identity == ref.Identity {
+			match = rel
+			matches++
+		}
+	}
+	if matches == 1 {
+		return match, nil
+	}
+	return core.Release{}, fmt.Errorf("the add-on did not provide a matching stream: %w", core.ErrSourceUnavailable)
+}
+
 // FetchNZB implements core.Indexer by routing to the originating client.
 // Events are emitted by the client at the point of cache hit, budget refusal
 // or HTTP download.
@@ -648,7 +753,7 @@ func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		if rec.Kind != vault.KindUsenet || len(rec.XML) == 0 {
 			return nil, vault.ErrPayloadMissing
 		}
-		_ = m.opts.Vault.Touch(ctx, key, true)
+		touchVaultForRead(ctx, m.opts.Vault, key)
 		return rec.XML, nil
 	}
 	cl, err := m.releaseClient(r)
@@ -674,7 +779,21 @@ func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		return out.TorrentData, nil
 	}
 	b, _, err := cl.fetchNZBReporting(ctx, r)
-	return b, err
+	return b, namedBudgetError(err, cl.Config().Name)
+}
+
+func namedBudgetError(err error, name string) error {
+	var existing *core.IndexerBudgetError
+	if errors.Is(err, core.ErrBudgetExhausted) && !errors.As(err, &existing) {
+		var api *APIError
+		var rateLimit *RateLimitError
+		waiting := errors.As(err, &rateLimit)
+		if errors.As(err, &api) {
+			waiting = !quotaDescription(api.Description) && api.Code != 500 && api.Code != 501
+		}
+		return &core.IndexerBudgetError{Names: []string{name}, Waiting: waiting, Cause: err}
+	}
+	return err
 }
 
 // missingAnswer reports an indexer whose answer a fleet search lacks because

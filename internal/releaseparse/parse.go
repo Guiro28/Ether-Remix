@@ -26,7 +26,7 @@ var (
 	reSeasonWord           = regexp.MustCompile(`(?i)\b(?:Seasons?|Saison|Stagione|Temporada)\s*(\d{1,4})(?:\s*(?:-|to)\s*(?:Seasons?|S)?\s*(\d{1,4}))?\b`)
 	reOrdinalSeasonWord    = regexp.MustCompile(`(?i)\b([1-9]\d?)(?:st|nd|rd|th)\s+Season(?:\s*(?:-|to)\s*([1-9]\d?)(?:st|nd|rd|th)\s+Season)?\b`)
 	rePrecedingOrdinal     = regexp.MustCompile(`(?i)\b([1-9]\d?)(?:st|nd|rd|th)\s+Season[\s-]*$`)
-	reXEpisode             = regexp.MustCompile(`(?i)\b(\d{1,2})x(\d{1,3})(?:\s*-\s*(?:\d{1,2}x)?(\d{1,3}))?(?:\s+(?:из|of)\s+(\d{1,3}))?\b`)
+	reXEpisode             = regexp.MustCompile(`(?i)\b(\d{1,2})x(\d{1,3})(?:\s*-\s*(?:(\d{1,2})x)?(\d{1,3}))?(?:\s+(?:из|of)\s+(\d{1,3}))?\b`)
 	reBareEpisode          = regexp.MustCompile(`(?i)\b(?:Episodes?\s*(\d{1,4})|Ep\s*(\d{1,4})|E(\d{2,4}))(?:\s*(?:-|~|to)\s*(?:Episodes?\s*|Ep\s*|E)?(\d{1,4}))?\b`)
 	reKoreanSeason         = regexp.MustCompile(`(?:^|\s)시즌\s*(\d{1,2})(?:$|\s|-)`)
 	reKoreanEpisode        = regexp.MustCompile(`(?:^|\s)(\d{1,4})\s*[회화](?:$|\s|-)`)
@@ -35,6 +35,7 @@ var (
 	// Anime absolute numbering and "Season N - EE" / "Nth Season - EE"
 	// (parseAbsoluteEpisode, parseSeasonDashEpisode).
 	reAbsoluteBracket     = regexp.MustCompile(`(?i)(?:^|\s)-\s+(\d{1,4})(?:\s*v\d{1,2})?(?:\s*[\[(]|\s*$|\s+(?:END|FINAL)\b)`)
+	reAbsoluteTitled      = regexp.MustCompile(`(?i)\s-\s+(\d{1,4})(?:\s*v\d{1,2})?\s+-\s+\p{L}`)
 	reAbsoluteTag         = regexp.MustCompile(`(?i)\s-\s(\d{1,4})(?:\s*v\d{1,2})?`)
 	reDashNumber          = regexp.MustCompile(`\s-\s(\d{1,4})(?:\s*v\d{1,2})?\b`)
 	reSeasonShortDashEp   = regexp.MustCompile(`(?i)\bS(\d{1,4})\s+-\s+(\d{1,4})(?:v\d{1,4})?\b`)
@@ -114,8 +115,8 @@ func normalizeSpanishCapRange(s string) string {
 	return reSpanishCapUnderscore.ReplaceAllString(s, "${1}-${2}")
 }
 
-// Parse extracts structured info from a release name.
-func Parse(name string) core.ReleaseInfo {
+// parseName is Parse without the memo.
+func parseName(name string) core.ReleaseInfo {
 	var info core.ReleaseInfo
 	raw := strings.TrimSpace(name)
 	if raw == "" {
@@ -138,7 +139,7 @@ func Parse(name string) core.ReleaseInfo {
 	upper := " " + strings.ToUpper(spaced) + " "
 
 	// Season / episode.
-	absolute, absoluteAt := parseAbsoluteEpisode(normStem, spaced)
+	absolute, absoluteAt := parseAbsoluteEpisode(normStem, spaced, group != "" && strings.HasPrefix(raw, "["))
 	var markerAt int
 	if absolute > 0 {
 		// Explicit anime numbering must not be reinterpreted as packed chapters.
@@ -509,27 +510,25 @@ func firstMetadataAt(stem, spaced string) int {
 			consider(tokenIndex(spaced, kw))
 		}
 	}
-	if strings.IndexByte(stem, '[') >= 0 {
-		for _, m := range reBracket.FindAllStringSubmatchIndex(stem, -1) {
-			if m[0] == 0 {
-				continue
-			}
-			// Require at least one non-bracket title word before this bracket
-			// so leading "[Group] Title [WEB]" skips "[Group]" and stops at "[WEB]".
-			beforeNoBrackets := spacify(reBracket.ReplaceAllString(stem[:m[0]], " "))
-			if beforeNoBrackets == "" {
-				continue
-			}
-			innerRaw := stem[m[2]:m[3]]
-			innerSpaced := spacify(innerRaw)
-			if innerSpaced == "" || !isMetadataBracket(innerRaw, innerSpaced) {
-				continue
-			}
-			prefix := spacify(stem[:m[0]])
-			if prefix != "" && len(prefix)+1 < len(spaced) {
-				consider(len(prefix) + 1)
-			}
+	// Accumulate whether the bracket-stripped prefix contains a title word.
+	// Only the gap since the previous bracket needs to be examined.
+	hasTitle, previousEnd := false, 0
+	for _, m := range reBracket.FindAllStringSubmatchIndex(stem, -1) {
+		hasTitle = hasTitle || spacify(stem[previousEnd:m[0]]) != ""
+		previousEnd = m[1]
+		if !hasTitle {
+			continue
 		}
+		innerRaw := stem[m[2]:m[3]]
+		innerSpaced := spacify(innerRaw)
+		if innerSpaced == "" || !isMetadataBracket(innerRaw, innerSpaced) {
+			continue
+		}
+		prefix := spacify(stem[:m[0]])
+		if len(prefix)+1 < len(spaced) {
+			consider(len(prefix) + 1)
+		}
+		break
 	}
 	return contextualMetadataAt(spaced, cut)
 }
@@ -995,14 +994,20 @@ func parseXEpisode(spaced string) (season int, episodes []int, fullPack bool, at
 	if s < 1 || s > 50 || first < 1 {
 		return 0, nil, false, -1, false
 	}
-	last := first
 	if m[3] != "" {
-		if n, err := strconv.Atoi(m[3]); err == nil && n >= first && n-first <= 200 {
+		endSeason, _ := strconv.Atoi(m[3])
+		if endSeason != s {
+			return s, []int{first}, false, loc[0], true
+		}
+	}
+	last := first
+	if m[4] != "" {
+		if n, err := strconv.Atoi(m[4]); err == nil && n >= first && n-first <= 200 {
 			last = n
 		}
 	}
-	if m[4] != "" {
-		if total, err := strconv.Atoi(m[4]); err == nil && last > total {
+	if m[5] != "" {
+		if total, err := strconv.Atoi(m[5]); err == nil && last > total {
 			return 0, nil, false, -1, false
 		}
 	}
@@ -1012,7 +1017,7 @@ func parseXEpisode(spaced string) (season int, episodes []int, fullPack bool, at
 	}
 	// Multi-file tracker packs ("[02x01-12 из 16]", "1x01-12") need file
 	// selection; plain two-part single files ("1x01-02") stay non-packs.
-	isPack := last > first && (m[4] != "" || last-first >= 2)
+	isPack := last > first && (m[5] != "" || last-first >= 2)
 	return s, eps, isPack, loc[0], true
 }
 
@@ -1125,11 +1130,16 @@ func parseSeasonDashEpisode(spaced string) (season, episode, at int, ok bool) {
 // "Show - 12 END". stem keeps the name's brackets, which mark the number's
 // end; at is the dash's offset in spaced. Batch ranges ("01-12") and
 // years ("Godzilla - 1954 (1080p)") are not episodes.
-func parseAbsoluteEpisode(stem, spaced string) (episode, at int) {
+func parseAbsoluteEpisode(stem, spaced string, leadingGroup bool) (episode, at int) {
 	if reSeasonCourDashEp.MatchString(spaced) {
 		return 0, -1
 	}
 	m := reAbsoluteBracket.FindStringSubmatch(stem)
+	// A leading release group and a second spaced dash identify the titled
+	// anime form: "[Group] Show - 090 - Episode Title".
+	if m == nil && leadingGroup {
+		m = reAbsoluteTitled.FindStringSubmatch(stem)
+	}
 	if m == nil {
 		if m = reAbsoluteTag.FindStringSubmatch(spaced); m == nil || !releaseTagFollows(spaced[strings.Index(spaced, m[0])+len(m[0]):]) {
 			return 0, -1

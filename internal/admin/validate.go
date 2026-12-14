@@ -246,6 +246,7 @@ var configChecks = []struct {
 	{"updates", (*validator).checkUpdates},
 	{"clients", (*validator).checkClients},
 	{"remuxdb", (*validator).checkRemuxDB},
+	{"telemetry", (*validator).checkTelemetry},
 }
 
 func (v *validator) checkReleaseHealth(cfg config.Config) {
@@ -316,6 +317,15 @@ func (v *validator) checkLiveTV(cfg config.Config) {
 	if !config.ValidLiveTVStability(cfg.LiveTV.Stability) {
 		v.add("liveTV.stability", "must be fastest, balanced or rocksolid")
 	}
+	if dvr := cfg.LiveTV.DVR; dvr.Path != "" && !filepath.IsAbs(dvr.Path) {
+		v.add("liveTV.dvr.path", "must be an absolute folder path")
+	}
+	if dvr := cfg.LiveTV.DVR; dvr.PrePadSeconds < 0 || dvr.PrePadSeconds > 10800 || dvr.PostPadSeconds < 0 || dvr.PostPadSeconds > 10800 {
+		v.add("liveTV.dvr", "padding must be between 0 and 10800 seconds")
+	}
+	if dvr := cfg.LiveTV.DVR; dvr.MaxGB < 0 || dvr.MinFreeGB < -1 || int64(dvr.MaxGB) >= 1<<33 || int64(dvr.MinFreeGB) >= 1<<33 {
+		v.add("liveTV.dvr", "storage limits are out of range")
+	}
 }
 
 func (v *validator) checkPosters(cfg config.Config) {
@@ -376,6 +386,9 @@ func (v *validator) checkSharedCache(cfg config.Config) {
 }
 
 func (v *validator) checkServer(cfg config.Config) {
+	for _, problem := range config.ValidateOwner(cfg.Server.Contact) {
+		v.add("server.contact."+problem.Field, "%s", problem.Message)
+	}
 	v.port("server.port", cfg.Server.Port, false)
 	v.port("server.consolePort", cfg.Server.ConsolePort, true)
 	if cfg.Server.ConsolePort > 0 && cfg.Server.ConsolePort == cfg.Server.Port {
@@ -437,7 +450,7 @@ func (v *validator) checkPlex(cfg config.Config) {
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if _, err := remote.ParseCustomURL(raw); err != nil {
+		if err := remote.ValidateSavedCustomURL(raw); err != nil {
 			v.add("plex.customUrls", "Enter full http:// or https:// server URLs, separated by commas.")
 			break
 		}
@@ -600,6 +613,9 @@ func (v *validator) checkDebrid(cfg config.Config) {
 	if cfg.Debrid.ReadAheadChunks > 32 {
 		v.add("debrid.readAheadChunks", "must be at most 32")
 	}
+	if problem := cfg.Debrid.RealDebridSkipAddNamesProblem(); problem != "" {
+		v.add("debrid.realDebridSkipAddNames", "%s", problem)
+	}
 }
 
 func (v *validator) checkCache(cfg config.Config) {
@@ -711,6 +727,9 @@ func (v *validator) checkQuality(cfg config.Config) {
 		if p.AudioLanguageMode != "" {
 			v.oneOf(f+".audioLanguageMode", p.AudioLanguageMode, core.AudioLanguageModeRequired, core.AudioLanguageModePreferred)
 		}
+		if p.ThreeDMode != "" {
+			v.oneOf(f+".threeDMode", p.ThreeDMode, core.ThreeDOff, core.ThreeDPrefer, core.ThreeDRequire)
+		}
 		if p.EpisodeMinSizeMBPerMin < 0 || p.EpisodeMaxSizeMBPerMin < 0 ||
 			(p.EpisodeMaxSizeMBPerMin > 0 && p.EpisodeMinSizeMBPerMin > p.EpisodeMaxSizeMBPerMin) {
 			v.add(f+".episodeMinSizeMbPerMin", "must be <= episodeMaxSizeMbPerMin")
@@ -817,6 +836,9 @@ func (v *validator) checkDownloads(cfg config.Config) {
 }
 
 func (v *validator) checkStreamRetention(cfg config.Config) {
+	if cfg.Server.MediaDelivery != "" {
+		v.oneOf("server.mediaDelivery", cfg.Server.MediaDelivery, config.DeliveryRelay, config.DeliveryAuto, config.DeliveryRedirect)
+	}
 	if n := cfg.Server.PausedStreamMinutes; n != 0 && (n < 2 || n > 1440) {
 		v.add("server.pausedStreamMinutes", "must be 0 (default) or between 2 and 1440")
 	}
@@ -890,6 +912,12 @@ func (v *validator) checkRemuxDB(cfg config.Config) {
 	v.httpURL("remuxdb.baseUrl", raw, false)
 	if u, err := url.Parse(raw); err == nil && u.User != nil {
 		v.add("remuxdb.baseUrl", "must not include credentials")
+	}
+}
+
+func (v *validator) checkTelemetry(cfg config.Config) {
+	if raw := strings.TrimSpace(cfg.Telemetry.Endpoint); raw != "" && !config.TelemetryEndpointValid(raw) {
+		v.add("telemetry.endpoint", "must be an http(s) URL without credentials")
 	}
 }
 
@@ -1020,6 +1048,9 @@ func (v *validator) cache(section string, c config.Cache) {
 	}
 	if strings.TrimSpace(c.Dir) == "" {
 		v.add(section+".dir", "is required")
+	}
+	if c.MemoryBytes < 0 {
+		v.add(section+".memoryBytes", "must be >= 0")
 	}
 	if c.BudgetBytes < 0 {
 		v.add(section+".budgetBytes", "must be >= 0")

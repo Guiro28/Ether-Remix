@@ -1,4 +1,5 @@
 import { installStaleConfig } from "./config-warnings";
+import { installLiveHardwareMock } from "./hwaccel";
 import { routeApiImagesThroughFetch } from "../lib/api";
 import { fetchUpload, setUploadTransport } from "../pages/playback/prerolls-api";
 import { setMockAgentEnabled, setMockAgentPace } from "./extend/agent";
@@ -17,8 +18,12 @@ export function installMockBackend(): void {
   // `?agentPace=` sets milliseconds between streamed agent words (default 70).
   setMockAgentEnabled(params.get("model") !== "off");
   setMockAgentPace(Number(params.get("agentPace") ?? 70));
+  const llmHealth = params.get("llmHealth");
   const fake = createFakeServer({
+    llmHealth: llmHealth === "healthy" || llmHealth === "failing" ? llmHealth : undefined,
     latencyMs: 120,
+    arrDemo: params.has("arrDemo"),
+    ownerContact: params.has("ownerContact"),
     bootstrap: params.has("ownerSignIn")
       ? {
           authenticated: false,
@@ -29,6 +34,7 @@ export function installMockBackend(): void {
     manualTitles: params.has("manualTitles"),
     collectionRowsDemo: params.get("collections") === "rows",
     collectionBulkDemo: params.get("collections") === "bulk",
+    collectionBuildDemo: params.get("collections") === "build",
     fastUsenetSpeed: params.get("usenetSpeed") === "fast",
     whatsNew: params.has("whatsNew"),
     updateState:
@@ -92,6 +98,8 @@ export function installMockBackend(): void {
           },
         }
       : undefined,
+    ...(params.has("problemsEmpty") ? { problemsEmpty: true } : {}),
+    ...(params.has("problemsConsolidated") ? { problemsConsolidated: true } : {}),
     ...(params.has("hostedHealth")
       ? {
           hostedHealth: true,
@@ -108,6 +116,24 @@ export function installMockBackend(): void {
       : {}),
     envBuiltInAI: params.get("ai") === "builtin",
   });
+  installLiveHardwareMock(fake, params);
+  // `?telemetry=on|locked` previews the saved diagnostics settings.
+  const telemetry = params.get("telemetry");
+  if (telemetry === "on" || telemetry === "locked") {
+    fake.state.config.telemetry = { enabled: true, endpoint: "https://collector.example:4318" };
+    if (telemetry === "locked") {
+      fake.state.boot.locked = [
+        ...(fake.state.boot.locked ?? []),
+        "telemetry.enabled",
+        "telemetry.endpoint",
+      ];
+      fake.state.boot.environmentLocks = {
+        ...fake.state.boot.environmentLocks,
+        "telemetry.enabled": "ETHER_OTEL",
+        "telemetry.endpoint": "OTEL_EXPORTER_OTLP_ENDPOINT",
+      };
+    }
+  }
   // `?outbound=plextv|locked` previews the selective Plex account route.
   if (
     params.get("outbound") === "plextv" ||
@@ -475,6 +501,18 @@ export function installMockBackend(): void {
         return json(body);
       }
       return response;
+    };
+  }
+  if (params.has("limitedAdmin")) {
+    fake.state.boot.admins = {
+      id: 2,
+      name: "Sam Rivera",
+      role: {
+        id: 1,
+        name: "Activity viewer",
+        permissions: ["activity.view", "logs.view"],
+        members: 1,
+      },
     };
   }
   const real = window.fetch.bind(window);

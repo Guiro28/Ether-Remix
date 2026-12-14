@@ -10,7 +10,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { ExternalLink } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ConfigSection, MoreOptions } from "../../components/ConfigSection";
 import { RemoteDiagnostics } from "../../components/RemoteDiagnostics";
@@ -376,9 +376,12 @@ export function PlexApp({
     const cfg = config.data;
     if (!cfg) return null;
     return {
-      plex: Object.fromEntries(
-        PLEX_TAB_KEYS.map((key) => [key, cfg.plex[key as keyof typeof cfg.plex]]),
-      ),
+      plex: {
+        ...Object.fromEntries(
+          PLEX_TAB_KEYS.map((key) => [key, cfg.plex[key as keyof typeof cfg.plex]]),
+        ),
+        showUnwatchedEpisodeCounts: cfg.plex.showUnwatchedEpisodeCounts !== false,
+      },
     };
   }, [config.data]);
   const { draft, setDraft, dirty, reset } = useDraft(saved);
@@ -541,6 +544,12 @@ export function PlexApp({
       />
       {active === "account" ? (
         <>
+          <OptionGroup
+            group={plexGroup("posters")}
+            value={draft.plex}
+            errors={activeErrors}
+            onChange={setPlex}
+          />
           <PlexLANSignIn lock={boot?.environmentLocks?.["plex.lanViewerId"]} />
           <PlexMetadata claimed={plexAccountClaimed(plex)} />
           <PlexWebhooks plex={plex} onSaved={config.reload} />
@@ -555,16 +564,6 @@ export function PlexApp({
       {active === "remote" ? (
         <>
           <PlexStatus remote={dashboard?.sections?.remote} />
-          <SettingsSection title={t("Network")}>
-            <SettingsRow
-              title={t("Addresses for every app")}
-              description={
-                <Link className="underline" to="/apps/overview">
-                  {t("Away from home")}
-                </Link>
-              }
-            />
-          </SettingsSection>
           {publicUrlEnv.data ? (
             <SettingsSection title={remote.title} description={remote.description}>
               <PublicUrlEnvironmentNote env={publicUrlEnv.data} />

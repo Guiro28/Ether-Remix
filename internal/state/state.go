@@ -29,6 +29,8 @@ import (
 )
 
 func init() {
+	store.Register("state_watch_completed_key", 1, `CREATE INDEX state_watch_completed_key ON state_watch(user_id, rating_key) WHERE view_count>0;`)
+	store.RegisterAfter("state_watch_completed_key", "state")
 	store.Register("state", 1, `
 CREATE TABLE state_watch (
   user_id INTEGER NOT NULL,
@@ -91,18 +93,18 @@ CREATE UNIQUE INDEX state_history_imported ON state_history(user_id, rating_key,
 // which an item counts as watched / meaningfully started.
 const (
 	WatchedThreshold = core.WatchedThreshold
-	StartedThreshold = 0.05
+	StartedThreshold = core.StartedThreshold
 )
 
 // ReachedWatchedThreshold reports whether a playhead completed the item.
 func ReachedWatchedThreshold(offset, duration time.Duration) bool {
-	return duration > 0 && float64(offset) >= WatchedThreshold*float64(duration)
+	return core.ReachedWatchedThreshold(offset, duration)
 }
 
 // ContinueFinished also catches imported or legacy resume positions that
 // reached the watched threshold without clearing their saved offset.
 func ContinueFinished(ws core.WatchStatus) bool {
-	return IsWatched(ws) || ReachedWatchedThreshold(ws.ViewOffset, ws.Duration)
+	return ws.ContinueFinished()
 }
 
 // NotStarted reports whether a play position is too early to keep as a resume
@@ -115,10 +117,7 @@ func NotStarted(offset, dur, resumeAfter time.Duration) bool {
 // notStartedWith reports whether offset is too early in a title of length dur
 // to keep as a resume point. When resumeAfter > 0, it replaces StartedThreshold.
 func notStartedWith(offset, dur, resumeAfter time.Duration) bool {
-	if resumeAfter > 0 {
-		return offset < resumeAfter
-	}
-	return dur > 0 && float64(offset) < StartedThreshold*float64(dur)
+	return !core.ResumeEligible(offset, dur, resumeAfter, false)
 }
 
 // EventKind identifies a state change subscribers may react to.
@@ -214,7 +213,9 @@ type State struct {
 	wmu chan struct{}
 
 	mu          sync.RWMutex
-	subs        map[int]func(Event)
+	subs        map[int]*subscription
+	draining    map[*subscription]struct{}
+	closed      bool
 	next        int
 	skipResume  func(context.Context, core.RatingKey) bool
 	ancestry    func(context.Context, []core.RatingKey) (map[core.RatingKey]Ancestry, error)
@@ -283,7 +284,7 @@ func New(db *sql.DB, opts Options) *State {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]func(Event){}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry}
+	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry}
 	s.SetResumeAfter(opts.ResumeAfterSeconds)
 	if opts.PendingSQLite {
 		s.pending = newPendingWrites(s)
@@ -301,17 +302,73 @@ func New(db *sql.DB, opts Options) *State {
 }
 
 // Close writes progress still held from a database outage (bounded by
-// ctx). It is a no-op on a standalone server.
+// ctx) and drains queued subscriber notifications.
 func (s *State) Close(ctx context.Context) error {
+	var closeErr error
 	if s.pending != nil {
 		if err := s.pending.close(ctx); err != nil {
-			return err
+			closeErr = err
 		}
 	}
-	if s.progress == nil {
+	if s.progress != nil {
+		if err := s.progress.Close(ctx); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
+	if err := s.closeSubscribers(ctx); err != nil && closeErr == nil {
+		closeErr = err
+	}
+	return closeErr
+}
+
+// Flush waits until every event already emitted to active subscribers has been
+// delivered, or ctx expires. Subscriptions remain active.
+func (s *State) Flush(ctx context.Context) error {
+	if s == nil {
 		return nil
 	}
-	return s.progress.Close(ctx)
+	s.mu.Lock()
+	barriers := make([]chan struct{}, 0, len(s.subs))
+	for _, sub := range s.subs {
+		if b := sub.enqueueBarrier(); b != nil {
+			barriers = append(barriers, b)
+		}
+	}
+	s.mu.Unlock()
+	for _, b := range barriers {
+		select {
+		case <-b:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (s *State) closeSubscribers(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	subs := make([]*subscription, 0, len(s.subs)+len(s.draining))
+	for _, sub := range s.subs {
+		sub.closeQueue()
+		subs = append(subs, sub)
+	}
+	s.subs = nil
+	for sub := range s.draining {
+		subs = append(subs, sub)
+	}
+	s.mu.Unlock()
+	for _, sub := range subs {
+		select {
+		case <-sub.done:
+		case <-ctx.Done():
+			for _, rem := range subs {
+				rem.abort()
+			}
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // OutboxStatus reports timeline writes held through a database outage;
@@ -404,39 +461,246 @@ func mergeProgress(old, w progressWrite) progressWrite {
 	return w
 }
 
-// Subscribe registers fn for state events (scrobbles, progress, ratings) so
-// Trakt sync, recommendations, prefetch etc. can react. It returns an
-// unsubscribe function. Handlers run synchronously after the change is
-// committed; a panicking handler is recovered and logged.
+const (
+	// subscriberProgressLimit caps noisy mid-playback progress heartbeats per
+	// subscriber so timeline floods never crowd out stops or completions.
+	subscriberProgressLimit = 128
+	// subscriberQueueSoftLimit caps non-durable progress updates (including
+	// pauses) before evicting or shedding disposable progress.
+	subscriberQueueSoftLimit = 256
+	// subscriberDurableLimit bounds durable/lifecycle events queued per
+	// subscriber (large enough for bulk history imports, bounded against leaks).
+	subscriberDurableLimit = 65536
+)
+
+type subItem struct {
+	ev      Event
+	barrier chan struct{}
+}
+
+type subscription struct {
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      []subItem
+	head       int
+	disposable int
+	closed     bool
+	aborted    bool
+	done       chan struct{}
+	dropped    uint64
+}
+
+func newSubscription() *subscription {
+	sub := &subscription{done: make(chan struct{})}
+	sub.cond = sync.NewCond(&sub.mu)
+	return sub
+}
+
+// isDisposableProgress reports whether ev is a mid-playback progress heartbeat
+// that may be shed under subscriber backpressure without losing completions,
+// stops, account syncs, imports, or durable state mutations.
+func isDisposableProgress(ev Event) bool {
+	return ev.Kind == EventProgress && !ev.Completed && !ev.Account && !ev.Imported && ev.State != "stopped"
+}
+
+func (sub *subscription) evictOldestDisposableLocked(onlyNoisy bool) bool {
+	if sub.disposable == 0 {
+		return false
+	}
+	idx := -1
+	for i := sub.head; i < len(sub.queue); i++ {
+		item := sub.queue[i]
+		if item.barrier != nil || !isDisposableProgress(item.ev) {
+			continue
+		}
+		if item.ev.State != "paused" {
+			idx = i
+			break
+		}
+		if !onlyNoisy && idx < 0 {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	copy(sub.queue[idx:], sub.queue[idx+1:])
+	sub.queue[len(sub.queue)-1] = subItem{}
+	sub.queue = sub.queue[:len(sub.queue)-1]
+	sub.disposable--
+	sub.dropped++
+	return true
+}
+
+func (sub *subscription) enqueue(ev Event) (dropped uint64, evictedOrRejected bool) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed || sub.aborted {
+		return 0, false
+	}
+	qlen := len(sub.queue) - sub.head
+	if isDisposableProgress(ev) {
+		if ev.State != "paused" {
+			if qlen >= subscriberProgressLimit {
+				sub.dropped++
+				return sub.dropped, true
+			}
+		} else if qlen >= subscriberQueueSoftLimit {
+			if !sub.evictOldestDisposableLocked(true) {
+				sub.dropped++
+				return sub.dropped, true
+			}
+			evictedOrRejected = true
+			dropped = sub.dropped
+		}
+		sub.queue = append(sub.queue, subItem{ev: ev})
+		sub.disposable++
+		sub.cond.Signal()
+		return dropped, evictedOrRejected
+	}
+	// Durable and lifecycle-critical events (completions, stops, scrobbles,
+	// ratings, account/imported events) evict disposable progress first and
+	// expand up to subscriberDurableLimit for bulk imports.
+	if qlen >= subscriberQueueSoftLimit {
+		if sub.evictOldestDisposableLocked(false) {
+			evictedOrRejected = true
+			dropped = sub.dropped
+			qlen = len(sub.queue) - sub.head
+		}
+	}
+	if qlen >= subscriberDurableLimit {
+		sub.dropped++
+		return sub.dropped, true
+	}
+	sub.queue = append(sub.queue, subItem{ev: ev})
+	sub.cond.Signal()
+	return dropped, evictedOrRejected
+}
+
+func (sub *subscription) enqueueBarrier() chan struct{} {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed || sub.aborted {
+		return nil
+	}
+	b := make(chan struct{})
+	sub.queue = append(sub.queue, subItem{barrier: b})
+	sub.cond.Signal()
+	return b
+}
+
+func (sub *subscription) closeQueue() {
+	sub.mu.Lock()
+	sub.closed = true
+	sub.cond.Broadcast()
+	sub.mu.Unlock()
+}
+
+func (sub *subscription) abort() {
+	sub.mu.Lock()
+	sub.aborted = true
+	sub.cond.Broadcast()
+	sub.mu.Unlock()
+}
+
+func (sub *subscription) next() (subItem, bool) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	for sub.head == len(sub.queue) && !sub.closed && !sub.aborted {
+		sub.cond.Wait()
+	}
+	if sub.aborted {
+		for i := sub.head; i < len(sub.queue); i++ {
+			if sub.queue[i].barrier != nil {
+				close(sub.queue[i].barrier)
+			}
+		}
+		sub.queue = nil
+		sub.head = 0
+		sub.disposable = 0
+		return subItem{}, false
+	}
+	if sub.head == len(sub.queue) && sub.closed {
+		sub.queue = nil
+		sub.head = 0
+		sub.disposable = 0
+		return subItem{}, false
+	}
+	item := sub.queue[sub.head]
+	sub.queue[sub.head] = subItem{}
+	sub.head++
+	if item.barrier == nil && isDisposableProgress(item.ev) {
+		sub.disposable--
+	}
+	if sub.head == len(sub.queue) {
+		sub.queue = nil
+		sub.head = 0
+	} else if sub.head >= 64 && sub.head*2 >= len(sub.queue) {
+		remaining := copy(sub.queue, sub.queue[sub.head:])
+		clear(sub.queue[remaining:])
+		sub.queue = sub.queue[:remaining]
+		sub.head = 0
+	}
+	return item, true
+}
+
+// Subscribe delivers committed state events asynchronously, in enqueue order
+// for each subscriber. Under backpressure, disposable mid-playback progress
+// updates are shed before durable and lifecycle events.
 func (s *State) Subscribe(fn func(Event)) func() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return func() {}
+	}
 	id := s.next
 	s.next++
-	s.subs[id] = fn
-	s.mu.Unlock()
+	sub := newSubscription()
+	s.subs[id] = sub
+	go func() {
+		defer func() {
+			close(sub.done)
+			s.mu.Lock()
+			delete(s.draining, sub)
+			s.mu.Unlock()
+		}()
+		for {
+			item, ok := sub.next()
+			if !ok {
+				return
+			}
+			if item.barrier != nil {
+				close(item.barrier)
+				continue
+			}
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						s.log.Warn("state subscriber panicked", "recover", r, "kind", item.ev.Kind)
+					}
+				}()
+				fn(item.ev)
+			}()
+		}
+	}()
 	return func() {
 		s.mu.Lock()
-		delete(s.subs, id)
+		if cur, ok := s.subs[id]; ok && cur == sub {
+			delete(s.subs, id)
+			s.draining[sub] = struct{}{}
+			sub.closeQueue()
+		}
 		s.mu.Unlock()
 	}
 }
 
 func (s *State) emit(ev Event) {
-	s.mu.RLock()
-	fns := make([]func(Event), 0, len(s.subs))
-	for _, f := range s.subs {
-		fns = append(fns, f)
-	}
-	s.mu.RUnlock()
-	for _, f := range fns {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					s.log.Warn("state subscriber panicked", "recover", r, "kind", ev.Kind)
-				}
-			}()
-			f(ev)
-		}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, sub := range s.subs {
+		if dropped, pressured := sub.enqueue(ev); pressured && (dropped == 1 || dropped%1024 == 0) {
+			s.log.Warn("state subscriber queue under pressure", "subscriber", id, "dropped", dropped, "kind", ev.Kind)
+		}
 	}
 }
 
@@ -958,7 +1222,7 @@ func (s *State) progressAt(ctx context.Context, userID int64, key core.RatingKey
 		before := cur.ws.ViewOffset
 		if state == "progress" {
 			resumeAfter := s.ResumeAfter()
-			if (resumeAfter > 0 && offset < resumeAfter) || (resumeAfter == 0 && offset <= time.Minute) {
+			if !core.ResumeEligible(offset, 0, resumeAfter, true) {
 				return false, false, nil
 			}
 			if skipResume {
@@ -1192,7 +1456,7 @@ func resumableStatus(ws core.WatchStatus, resumeAfter time.Duration) bool {
 	if resumeAfter > 0 {
 		return ws.ViewOffset >= resumeAfter
 	}
-	return ws.ViewOffset > time.Minute || (ws.Duration > 0 && ws.ViewOffset*20 >= ws.Duration)
+	return core.ResumeEligible(ws.ViewOffset, ws.Duration, 0, true) || (ws.Duration > 0 && core.ResumeEligible(ws.ViewOffset, ws.Duration, 0, false))
 }
 
 // InProgress returns items with a resume point, most recently viewed first.

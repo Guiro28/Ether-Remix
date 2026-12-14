@@ -2,16 +2,22 @@ package resolver
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-const failedHealthTTL = 2 * time.Minute
+const (
+	failedHealthTTL   = 2 * time.Minute
+	failedUncachedTTL = 30 * time.Minute
+)
 
 // Failed sources are skipped briefly, so retries reach lower-ranked releases
 // instead of probing the same DMCA'd articles again. This is not MarkBad: a new
@@ -44,6 +50,105 @@ func (s *Service) recentlyFailedHealth(releaseID string) bool {
 	at, ok := s.failedHealth[releaseID]
 	s.mu.RUnlock()
 	return ok && s.now().Sub(at) < failedHealthTTL
+}
+
+func uncachedTorrentKeys(rel core.Release) []string {
+	var keys []string
+	if rel.ID != "" {
+		keys = append(keys, rel.ID)
+	}
+	if h := strings.ToLower(strings.TrimSpace(rel.InfoHash)); h != "" {
+		keys = append(keys, "bt:"+h)
+	}
+	return keys
+}
+
+// noteUncachedTorrent remembers a confirmed debrid cache miss briefly so
+// repeated Plays with an already-prepared fallback do not re-run provider
+// trial adds for the same higher-ranked uncached release on every start.
+func (s *Service) noteUncachedTorrent(rel core.Release) {
+	if s == nil || protocolOf(rel) != core.ProtocolTorrent || rel.OpensOnDemand() {
+		return
+	}
+	keys := uncachedTorrentKeys(rel)
+	if len(keys) == 0 {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failedUncached == nil {
+		s.failedUncached = make(map[string]time.Time)
+	}
+	if len(s.failedUncached) >= 10_000 {
+		for k, at := range s.failedUncached {
+			if now.Sub(at) >= failedUncachedTTL {
+				delete(s.failedUncached, k)
+			}
+		}
+		if len(s.failedUncached) >= 10_000 {
+			clear(s.failedUncached)
+		}
+	}
+	for _, k := range keys {
+		s.failedUncached[k] = now
+	}
+}
+
+func (s *Service) recentlyUncachedTorrent(rel core.Release) bool {
+	if s == nil || protocolOf(rel) != core.ProtocolTorrent || rel.OpensOnDemand() {
+		return false
+	}
+	s.cfgMu.RLock()
+	hasLocal := s.localCacheHas
+	s.cfgMu.RUnlock()
+	if hasLocal != nil && rel.ID != "" && hasLocal(rel.ID) {
+		return false
+	}
+	now := s.now()
+	s.mu.RLock()
+	for _, k := range uncachedTorrentKeys(rel) {
+		if at, ok := s.failedUncached[k]; ok && now.Sub(at) < failedUncachedTTL {
+			s.mu.RUnlock()
+			return true
+		}
+	}
+	s.mu.RUnlock()
+	if rel.InfoHash != "" {
+		s.route.mu.Lock()
+		signals, ok := s.route.signals.(interface{ KnownUncached(string) bool })
+		s.route.mu.Unlock()
+		if ok && signals.KnownUncached(rel.InfoHash) {
+			return true
+		}
+	}
+	return false
+}
+
+func titleSourceKeys(titleKey core.RatingKey, rel core.Release) []string {
+	if !titleKey.Valid() {
+		return nil
+	}
+	var keys []string
+	if rel.ID != "" {
+		keys = append(keys, versionSourceKey(titleKey, rel.ID))
+	}
+	if h := strings.ToLower(strings.TrimSpace(rel.InfoHash)); h != "" {
+		keys = appendUniqueKey(keys, versionSourceKey(titleKey, "bt:"+h))
+	}
+	return keys
+}
+
+func (s *Service) recentlyFailedForTitle(titleKey core.RatingKey, rel core.Release) bool {
+	if s == nil || !titleKey.Valid() {
+		return false
+	}
+	for _, k := range titleSourceKeys(titleKey, rel) {
+		if s.recentlyFailedHealth(k) || s.recentlyFailedGrabKey(k) {
+			return true
+		}
+	}
+	return false
 }
 
 func init() {
@@ -82,11 +187,80 @@ func (s *Service) checkHealthCachedKeys(ctx context.Context, releaseID string, v
 	if s.recentlyVerifiedKeys(ctx, verifyKeys) {
 		return true, true, nil
 	}
-	ok, err = core.CheckReleaseHealth(ctx, s.health, releaseID, nzb)
+	ok, err = s.runHealthCheck(ctx, releaseID, nzb)
 	if ok && err == nil && ctx.Value(speculativeHealthKey{}) == nil {
 		s.markVerifiedKeys(ctx, verifyKeys)
+		if key := exactPlaybackHealthKey(releaseID, nzb); !slices.Contains(verifyKeys, key) {
+			s.markVerified(ctx, key)
+		}
 	}
 	return ok, false, err
+}
+
+func exactPlaybackHealthKey(releaseID string, payload []byte) string {
+	return fmt.Sprintf("playback-payload:%s:%x", releaseID, sha256.Sum256(payload))
+}
+
+type playbackHealthKey struct {
+	releaseID string
+	payload   [sha256.Size]byte
+	pinned    bool
+}
+
+// runHealthCheck shares overlapping foreground checks of the exact payload.
+// A canceled leading check hands ownership back to a caller still waiting.
+func (s *Service) runHealthCheck(ctx context.Context, releaseID string, payload []byte) (bool, error) {
+	check := func(ctx context.Context) (bool, error) {
+		return core.CheckReleaseHealth(ctx, s.health, releaseID, payload)
+	}
+	if !playbackSearch(ctx) || releaseID == "" {
+		return check(ctx)
+	}
+	key := playbackHealthKey{releaseID, sha256.Sum256(payload), core.IsOwnerPinnedRelease(ctx, releaseID)}
+	return s.healthFlights.Do(ctx, key, check)
+}
+
+// VerifyPlaybackResolution admits payloads acquired outside normal ranked
+// validation, including optimistic starts and direct failover alternates.
+func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolution) error {
+	if res.HealthVerified || s.health == nil {
+		return nil
+	}
+	id := res.Release.ID
+	bad := s.isBadRelease(res.Release) || s.recentlyFailedRelease(res.Release)
+	if !core.IsOwnerPinnedRelease(ctx, id) {
+		if bad {
+			return core.ErrArticleMissing
+		}
+		if err := s.checkReleaseChoice(ctx, res.Release, res.NZB); err != nil {
+			return err
+		}
+	}
+	if bad {
+		// A manual retry after a known failure needs a fresh verdict.
+		ok, err := s.runHealthCheck(ctx, id, res.NZB)
+		if !ok && err == nil {
+			err = core.ErrArticleMissing
+		}
+		return err
+	}
+	keys := []string{exactPlaybackHealthKey(id, res.NZB)}
+	ok, _, err := s.checkHealthCachedKeys(ctx, id, keys, res.NZB)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return core.ErrArticleMissing
+	}
+	return nil
+}
+
+// CheckDeferredPlaybackHealth queues a full verdict after a successful
+// opening read, using the existing post-start budget and provider priority.
+func (s *Service) CheckDeferredPlaybackHealth(res *core.Resolution) {
+	if res != nil && res.DeferredPlaybackHealth && !res.HealthVerified {
+		s.optimisticCheck(res.Release, res.NZB)
+	}
 }
 
 // markVerified records a passed health check for the verified cache.
@@ -100,6 +274,7 @@ func (s *Service) markVerified(ctx context.Context, releaseID string) {
 	s.verified[releaseID] = now
 	delete(s.verifiedMiss, releaseID)
 	delete(s.failedHealth, releaseID)
+	delete(s.failedUncached, releaseID)
 	delete(s.failedGrabs, releaseID)
 	s.mu.Unlock()
 	s.persistBookkeeping(ctx, func(ctx context.Context) {
@@ -139,11 +314,9 @@ func (s *Service) recentlyVerified(ctx context.Context, releaseID string) bool {
 			// request. markVerified clears it on this node; a check
 			// passed on another node is seen once the miss expires.
 			s.mu.Lock()
-			if s.verifiedMiss == nil {
-				s.verifiedMiss = map[string]time.Time{}
+			if ctx.Err() == nil {
+				s.cacheVerifiedMissLocked(releaseID, now)
 			}
-			boundMap(s.verifiedMiss, maxVerifiedEntries, func(at time.Time) bool { return now.Sub(at) >= verifiedMissTTL })
-			s.verifiedMiss[releaseID] = now
 			s.mu.Unlock()
 		}
 	}
@@ -184,6 +357,7 @@ func (s *Service) verifiedAmong(ctx context.Context, ids []string) map[string]bo
 	slices.Sort(missing)
 	missing = slices.Compact(missing)
 	found := map[string]time.Time{}
+	var read []string
 	for start := 0; start < len(missing); start += 500 {
 		batch := missing[start:min(start+500, len(missing))]
 		args := make([]any, len(batch))
@@ -197,34 +371,46 @@ func (s *Service) verifiedAmong(ctx context.Context, ids []string) map[string]bo
 		for rows.Next() {
 			var id string
 			var unix int64
-			if rows.Scan(&id, &unix) == nil {
-				found[id] = time.Unix(unix, 0)
+			if err = rows.Scan(&id, &unix); err != nil {
+				break
 			}
+			found[id] = time.Unix(unix, 0)
 		}
-		rows.Close()
+		closeErr := rows.Close()
+		if err == nil && closeErr == nil && rows.Err() == nil {
+			read = append(read, batch...)
+		}
 	}
 	s.mu.Lock()
 	if len(found) > 0 {
 		s.boundVerifiedLocked(now)
 	}
-	for _, id := range missing {
-		if at, ok := found[id]; ok && now.Sub(at) < s.healthTTL {
-			s.verified[id] = at
-			delete(s.verifiedMiss, id)
-			continue
-		}
-		// Absent or expired: remember the miss as recentlyVerified does.
-		if s.verifiedMiss == nil {
-			s.verifiedMiss = map[string]time.Time{}
-		}
-		boundMap(s.verifiedMiss, maxVerifiedEntries, func(at time.Time) bool { return now.Sub(at) >= verifiedMissTTL })
-		s.verifiedMiss[id] = now
-	}
-	s.mu.Unlock()
 	for id, at := range found {
 		out[id] = now.Sub(at) < s.healthTTL
+		if out[id] {
+			s.verified[id] = at
+			delete(s.verifiedMiss, id)
+		}
 	}
+	if ctx.Err() != nil {
+		read = nil
+	}
+	for _, id := range read {
+		s.cacheVerifiedMissLocked(id, now)
+	}
+	s.mu.Unlock()
 	return out
+}
+
+func (s *Service) cacheVerifiedMissLocked(id string, now time.Time) {
+	if at, ok := s.verified[id]; ok && now.Sub(at) < s.healthTTL {
+		return
+	}
+	if s.verifiedMiss == nil {
+		s.verifiedMiss = map[string]time.Time{}
+	}
+	boundMap(s.verifiedMiss, maxVerifiedEntries, func(at time.Time) bool { return now.Sub(at) >= verifiedMissTTL })
+	s.verifiedMiss[id] = now
 }
 
 func (s *Service) forgetVerified(ctx context.Context, releaseID string) {

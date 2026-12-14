@@ -46,7 +46,7 @@ func TestCancelledRelinkDoesNotReserveFutureSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &remoteFile{e: r.eng, pl: p, size: p.Size}
+	f := &remoteFile{e: r.eng, pl: p, size: p.Size, expiredGen: -1}
 	due := time.Now().Add(time.Minute)
 	f.relinkAt = due
 	before := totalProviderCalls(r)

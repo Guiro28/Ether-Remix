@@ -21,6 +21,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func isNonCatalogArtworkKey(k core.RatingKey) bool {
+	return k.IsPluginKey() || k.IsLocalPersonalKey()
+}
+
 func init() {
 	store.Register("artwork_metadata", 1, `CREATE TABLE artwork_image_metadata (image_key TEXT PRIMARY KEY, width INTEGER NOT NULL, height INTEGER NOT NULL, blurhash TEXT NOT NULL);
 CREATE TABLE artwork_image_metadata_claims (image_key TEXT PRIMARY KEY, token TEXT NOT NULL, expires_at INTEGER NOT NULL);`)
@@ -32,16 +36,17 @@ CREATE TABLE artwork_image_metadata_claims (image_key TEXT PRIMARY KEY, token TE
 // deadline may wait for a hash already in flight, and never longer than
 // artworkInflightWait.
 type MetadataQueue struct {
-	ctx     context.Context
-	workers sync.WaitGroup
-	db      *sql.DB
-	active  func(context.Context, int64) (*core.User, error)
-	read    func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error)
-	jobs    chan artworkMetadataJob
-	mu      sync.Mutex
-	cache   map[string]artworkMetadata
-	pending map[string]bool
-	retry   map[string]time.Time
+	RememberHashes func(context.Context, []byte, string, string)
+	ctx            context.Context
+	workers        sync.WaitGroup
+	db             *sql.DB
+	active         func(context.Context, int64) (*core.User, error)
+	read           func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error)
+	jobs           chan artworkMetadataJob
+	mu             sync.Mutex
+	cache          map[string]artworkMetadata
+	pending        map[string]bool
+	retry          map[string]time.Time
 	// touches carries keys whose used_at is a day old (see touch).
 	touches chan string
 	// persist reports whether an item's metadata may be written; nil
@@ -176,7 +181,7 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 
 	var pluginKeys []core.RatingKey
 	for _, m := range misses {
-		if m.req.Item.IsPluginKey() {
+		if isNonCatalogArtworkKey(m.req.Item) {
 			pluginKeys = append(pluginKeys, m.req.Item)
 		}
 	}
@@ -190,7 +195,7 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 
 	var dbMisses []missEntry
 	for _, m := range misses {
-		if m.req.Item.IsPluginKey() {
+		if isNonCatalogArtworkKey(m.req.Item) {
 			if p, known := persistMap[m.req.Item]; known && !p {
 				checkedMisses[m.key] = true
 				continue
@@ -450,7 +455,7 @@ func (q *MetadataQueue) stored(ctx context.Context, req frontend.ArtworkRequest,
 			return m, true
 		}
 	}
-	if req.Item.IsPluginKey() && !q.persistable(ctx, req) {
+	if isNonCatalogArtworkKey(req.Item) && !q.persistable(ctx, req) {
 		return artworkMetadata{}, false
 	}
 	// A free lookup is a cheap join. A locked database must not hold the page.
@@ -686,7 +691,11 @@ func (q *MetadataQueue) hashImage(ctx context.Context, job artworkMetadataJob) (
 	if err != nil {
 		return artworkMetadata{}, err
 	}
-	return artworkMetadata{width: cfg.Width, height: cfg.Height, blurhash: hash, thumbhash: base64.StdEncoding.EncodeToString(thumb)}, nil
+	thumbhash := base64.StdEncoding.EncodeToString(thumb)
+	if q.RememberHashes != nil {
+		q.RememberHashes(ctx, data, hash, thumbhash)
+	}
+	return artworkMetadata{width: cfg.Width, height: cfg.Height, blurhash: hash, thumbhash: thumbhash}, nil
 }
 
 // Wait joins workers after the owning context is cancelled.

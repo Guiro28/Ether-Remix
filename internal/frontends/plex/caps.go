@@ -331,6 +331,9 @@ func splitList(s string) []string {
 
 // normalizeCodec maps Plex/legacy codec names to Ether's core names.
 func normalizeCodec(c string) string {
+	if frontend.IsEAC3(c) {
+		return "eac3"
+	}
 	c = strings.ToLower(c)
 	if c == "av01" || strings.HasPrefix(c, "av01.") {
 		return "av1"
@@ -344,8 +347,6 @@ func normalizeCodec(c string) string {
 		return "dts"
 	case "dca-ma", "dts-hd", "dtshd_ma":
 		return "dtshd"
-	case "e-ac3", "ec3":
-		return "eac3"
 	case "ts", "mpegts", "m2ts":
 		return "mpegts"
 	case "matroska":
@@ -441,6 +442,10 @@ func applyProfileExtra(c *frontend.ClientCaps, extra string, decoders []string) 
 	for _, d := range ParseProfileExtra(extra) {
 		a := d.Args
 		switch d.Verb {
+		case "add-transcode-target-audio-codec", "append-transcode-target-audio-codec":
+			if t := a["type"]; t == "" || t == "videoProfile" {
+				c.AudioCodecs = addUnique(c.AudioCodecs, splitList(a["audioCodec"])...)
+			}
 		case "add-transcode-target", "add-transcode-target-codec", "append-transcode-target-codec":
 			if t := a["type"]; t != "" && t != "videoProfile" {
 				continue
@@ -718,7 +723,7 @@ func streamingAudioTarget(extra, protocol string) []string {
 	var codecs []string
 	for _, d := range ParseProfileExtra(extra) {
 		switch d.Verb {
-		case "add-transcode-target", "add-transcode-target-codec", "append-transcode-target-codec":
+		case "add-transcode-target", "add-transcode-target-codec", "append-transcode-target-codec", "add-transcode-target-audio-codec", "append-transcode-target-audio-codec":
 		default:
 			continue
 		}
@@ -878,24 +883,6 @@ func streamingMusicTarget(extra, protocol string) (containers, codecs []string) 
 	return containers, codecs
 }
 
-// h264LevelMaxHeight maps an H.264 level*10 upper bound (e.g. 40, 41, 42) to
-// the tallest standard frame height that level's macroblock ceiling supports.
-// Levels >= 5.0 support 4K and return 0 (unbounded).
-func h264LevelMaxHeight(level int) int {
-	switch {
-	case level <= 0:
-		return 0
-	case level <= 30:
-		return 480
-	case level <= 32:
-		return 720
-	case level <= 42:
-		return 1080
-	default:
-		return 0
-	}
-}
-
 func androidDecoderLevel(codec string, n int) int {
 	if normalizeCodec(codec) == "hevc" {
 		switch n {
@@ -930,7 +917,7 @@ func applyLimitation(c *frontend.ClientCaps, a map[string]string) string {
 				c.VideoLevels[sn] = n
 			}
 			if sn == "h264" {
-				if h := h264LevelMaxHeight(n); h > 0 {
+				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
 					if c.VideoMaxHeights == nil {
 						c.VideoMaxHeights = map[string]int{}
 					}
@@ -1089,6 +1076,9 @@ func applyDecisionQuery(c *frontend.ClientCaps, q url.Values) {
 		var codecs []string
 		for _, part := range strings.Split(raw, ",") {
 			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
+				if frontend.IsEAC3(p) {
+					p = "eac3"
+				}
 				codecs = append(codecs, p)
 			}
 		}

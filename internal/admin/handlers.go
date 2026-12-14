@@ -976,9 +976,11 @@ func (h *Handler) handleTraces(w http.ResponseWriter, r *http.Request) {
 // ---- Disk ----
 
 func (h *Handler) handleDisk(w http.ResponseWriter, r *http.Request) {
+	cfg := h.deps.Config.Get()
+	access, _ := RequestAccess(r.Context())
 	path := r.URL.Query().Get("path")
-	if path == "" {
-		path = h.deps.Config.Get().Cache.Dir
+	if path == "" || !access.Owner {
+		path = cfg.Cache.Dir
 	}
 	// Statfs needs an existing path: walk up to the nearest existing parent.
 	probe := path
@@ -1004,7 +1006,7 @@ func (h *Handler) handleDisk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path": path, "probedPath": probe,
 		"totalBytes": total, "freeBytes": free, "usedBytes": total - free,
-		"cacheBudgetBytes": h.deps.Config.Get().Cache.BudgetBytes,
+		"cacheBudgetBytes": cfg.Cache.BudgetBytes,
 	})
 }
 
@@ -1089,11 +1091,11 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	entries := h.logs.Entries(limit, r.URL.Query().Get("level"), r.URL.Query().Get("q"))
+	entries := h.logs.query(limit, logFilterFromQuery(r.URL.Query()))
 	if entries == nil {
 		entries = []LogEntry{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "total": h.logs.Len()})
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "total": h.logs.Len(), "components": h.logs.componentNames()})
 }
 
 func (h *Handler) handleClearLogs(w http.ResponseWriter, r *http.Request) {

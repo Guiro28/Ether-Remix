@@ -47,6 +47,15 @@ const (
 // IsDirect reports a direct HTTP stream payload.
 func (p Payload) IsDirect() bool { return p.Kind == KindHTTP }
 
+// redirectedFromAddon reports whether an add-on link can be asked for a new target.
+func (p Payload) redirectedFromAddon() bool {
+	return p.hasAddonLink() && p.Link != p.URL
+}
+
+func (p Payload) hasAddonLink() bool {
+	return p.IsDirect() && !p.MediaLink && p.StreamProvider == "" && p.Link != ""
+}
+
 // directClients are the guarded clients for direct streams: a primary
 // and a hedge pool, like the engine's debrid clients.
 type directClients struct {
@@ -99,6 +108,13 @@ func dropHeadersAcrossOrigins(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
 	}
+	if st, _ := req.Context().Value(directHopStateKey{}).(*directHopState); st != nil {
+		if req.URL.Scheme != "https" {
+			st.unsafe = true
+		} else if proxy, _, perr := egress.Current().Connection(egress.CapStremio, req.URL, false); perr != nil || proxy != "" {
+			st.unsafe = true
+		}
+	}
 	if len(via) > 0 && !safefetch.SameOrigin(via[0].URL.String(), req.URL.String()) {
 		for k := range req.Header {
 			if k != "Range" && k != "User-Agent" {
@@ -111,6 +127,12 @@ func dropHeadersAcrossOrigins(req *http.Request, via []*http.Request) error {
 
 type directKey struct{}
 
+type directHopState struct {
+	unsafe bool
+}
+
+type directHopStateKey struct{}
+
 // withDirect marks a media request as a direct stream request for p.
 func withDirect(ctx context.Context, p Payload) context.Context {
 	return context.WithValue(ctx, directKey{}, p)
@@ -119,7 +141,9 @@ func withDirect(ctx context.Context, p Payload) context.Context {
 // prepareDirect applies a direct payload's policy to a media request:
 // the trusted origin and, on the link's own origin, the addon's headers.
 func prepareDirect(req *http.Request, p Payload) *http.Request {
-	ctx := safefetch.WithTrustedOriginFor(withDirect(req.Context(), p), p.Origin, req.URL.String())
+	st := &directHopState{unsafe: req.URL.Scheme != "https"}
+	ctx := context.WithValue(req.Context(), directHopStateKey{}, st)
+	ctx = withMediaOrigin(withDirect(ctx, p), p.Origin, req.URL.String())
 	if p.MediaLink {
 		ctx = safefetch.WithMediaURLPolicy(ctx)
 	}
@@ -175,7 +199,7 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 		return nil, fmt.Errorf("debrid: add-on stream %q opens only for Play: %w", rel.Name, core.ErrForegroundOnly)
 	}
 	base := Payload{AllDebridStream: adStream(rel), AddonID: rel.IndexerID, Key: payloadKey(rel), ReleaseID: rel.ID, Kind: KindHTTP, MediaLink: mediaLink, Link: rel.StreamURL, URL: rel.StreamURL,
-		PluginStream: rel.PluginStream, StreamProvider: rel.StreamProvider, Headers: rel.StreamHeaders, Origin: rel.StreamOrigin, Release: rel.Name, Target: rel.Target}
+		PlainAddonStream: rel.PlainAddonStream, AddonStream: rel.AddonStream, PluginStream: rel.PluginStream, StreamProvider: rel.StreamProvider, Headers: rel.StreamHeaders, Origin: rel.StreamOrigin, DisplayOrigin: rel.PlaybackPluginName, Release: rel.Name, Target: rel.Target}
 	if err := s.checkMediaPaused("", base.URL); err != nil {
 		return nil, err
 	}
@@ -203,10 +227,18 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 	if rel.OpensOnDemand() {
 		client = *s.direct.open
 	}
+	if link.Scheme != "https" {
+		base.DirectRedirectUnsafe = true
+	}
 	previous := client.CheckRedirect
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if rel.OpensOnDemand() && strings.EqualFold(next.URL.Host, link.Host) && next.URL.Path == link.Path {
 			return http.ErrUseLastResponse
+		}
+		if next.URL.Scheme != "https" {
+			base.DirectRedirectUnsafe = true
+		} else if proxy, _, perr := egress.Current().Connection(egress.CapStremio, next.URL, false); perr != nil || proxy != "" {
+			base.DirectRedirectUnsafe = true
 		}
 		if err := s.checkMediaPaused("", next.URL.String()); err != nil {
 			return err
@@ -309,6 +341,52 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 		base.URL = final // the addon's redirect target; the link stays in Link
 	}
 	return base.Encode(), nil
+}
+
+func (s *Service) refreshAddonStream(ctx context.Context, p Payload, force bool) (Payload, error) {
+	// Older payloads may only know the stable add-on redirect endpoint.
+	rel := core.Release{Name: p.Release, StreamURL: p.Link, StreamOrigin: p.Origin,
+		PlainAddonStream: p.PlainAddonStream, StreamHeaders: p.Headers, StreamOnDemand: p.OnDemand, PluginStream: p.PluginStream, Size: p.Size}
+	canReselect := p.AddonStream != nil && p.AddonStream.IndexerID != "" && s.opts.RefreshAddonStream != nil
+	if force && p.redirectedFromAddon() {
+		// The redirect target expired, so ask the saved link for a new target.
+		out, err := s.probeAddonStream(ctx, p, rel)
+		if err == nil || !canReselect || ctx.Err() != nil || errors.Is(err, core.ErrPreparing) {
+			return out, err
+		}
+	}
+	if canReselect {
+		var err error
+		rel, err = s.opts.RefreshAddonStream(ctx, *p.AddonStream)
+		if err != nil {
+			return p, err
+		}
+	} else if !force && p.Link == p.URL {
+		return p, core.ErrSourceUnavailable
+	}
+	return s.probeAddonStream(ctx, p, rel)
+}
+
+func (s *Service) probeAddonStream(ctx context.Context, p Payload, rel core.Release) (Payload, error) {
+	rel.ID, rel.Protocol, rel.Target = p.ReleaseID, core.ProtocolHTTP, p.Target
+	if s.Config().CachedOnly && rel.AddonMarkedUncached() {
+		return p, core.ErrNotCached
+	}
+	raw, err := s.DirectPayload(ctx, rel)
+	if err != nil {
+		return p, err
+	}
+	next, err := DecodePayload(raw)
+	if err != nil {
+		return p, err
+	}
+	if next.Size != p.Size {
+		return p, fmt.Errorf("the add-on returned a different file size: %w", core.ErrSourceUnavailable)
+	}
+	p.URL, p.Link, p.Headers, p.Origin = next.URL, next.Link, next.Headers, next.Origin
+	p.OnDemand, p.PlainAddonStream = next.OnDemand, next.PlainAddonStream
+	p.DirectRedirectUnsafe, p.directUnresolved = next.DirectRedirectUnsafe, false
+	return p, nil
 }
 
 func preparingBody(resp *http.Response) bool {

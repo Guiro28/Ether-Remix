@@ -9,6 +9,10 @@
 
 **Movies, shows, anime, music and audiobooks in the applications you already use.**
 
+**Upgrading to Ether 0.4.0** — Add local movie, TV or personal video folders under Libraries. Matched files appear in your usual apps. If a drive goes offline, its titles stay in the catalogue. Each console account can mark favourite collections.
+
+**Before updating**, back up the entire data directory, including the SQLite database, configuration and credential key. Stop the server for a cold copy. The update migrates the database and imports legacy local folders. To roll back, restore the matching backup along with the previous image.
+
 Ether-Remix brings remote sources and local files together in an on-demand media server based on [Ether](https://github.com/braedonsaunders/ether). It adds a French-oriented catalogue, custom libraries and per-viewer tracking. It can coexist with an existing Plex, Jellyfin or Emby server.
 
 **[Français](README.md) · English** · Docker **amd64 / arm64** · **GPL-3.0**

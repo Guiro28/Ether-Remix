@@ -6,20 +6,29 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func (s *Service) hasPlaybackPin(key core.RatingKey) bool {
+	pins, ok := s.d.Validator.(interface{ HasPlaybackPin(core.RatingKey) bool })
+	return ok && pins.HasPlaybackPin(key)
+}
+
 // A first-day series is a navigation container, not release evidence itself.
 // Use the same episode gate as its children, without fetching their metadata.
 func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input discoverySnapshot) []core.Title {
 	var shows, releases []core.Title
+	allowed := map[core.RatingKey]bool{}
 	var keys []core.RatingKey
 	for _, t := range items {
-		if t.Type == core.TypeShow && evidenceWindow(t, input.now, input.availability) {
+		if !t.Adult && s.hasPlaybackPin(t.Key) {
+			allowed[t.Key] = true
+			continue
+		}
+		if t.Type == core.TypeShow && input.needsEvidence(t) {
 			shows = append(shows, t)
 			keys = append(keys, t.Key)
 		} else {
 			releases = append(releases, t)
 		}
 	}
-	allowed := map[core.RatingKey]bool{}
 	for _, t := range s.filterReleaseDiscovery(ctx, releases, input) {
 		allowed[t.Key] = true
 	}
@@ -47,11 +56,17 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 					Season: 1, Episode: 1, Released: show.Released, Language: show.Language}}
 			}
 			for _, ep := range eps {
+				if !ep.Adult && s.hasPlaybackPin(ep.Key) {
+					allowed[show.Key] = true
+				}
 				if ep.Adult || !ep.IsReleased(input.now) {
 					continue
 				}
 				ep.ShowKey, ep.ShowIDs = show.Key, show.IDs
 				ep.ShowTitle, ep.ShowOriginalTitle, ep.ShowYear = show.Title, show.OriginalTitle, show.Year
+				if ep.ShowEpisodeCount == 0 && show.LeafCount > 0 {
+					ep.ShowEpisodeCount = show.LeafCount
+				}
 				if ep.Language == "" {
 					ep.Language = show.Language
 				}

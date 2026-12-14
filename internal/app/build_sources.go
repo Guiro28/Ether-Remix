@@ -71,7 +71,12 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, func() { a.engine.Close() })
 
 	shared := cfg.Cache.Storage == "shared"
-	local, err := vault.Open(ctx, vault.Options{Dir: filepath.Join(cacheDir, "vault"), DB: a.db, Sealer: a.cfg, NodeID: a.cacheNodeID(), Shared: shared, CapBytes: cfg.Cache.LibraryBudgetBytes, Logger: log.With("component", "vault"), Events: a.eventBus})
+	local, err := vault.Open(ctx, vault.Options{
+		Dir: filepath.Join(cacheDir, "vault"), DB: a.db, Sealer: a.cfg,
+		NodeID: a.cacheNodeID(), Shared: shared, CapBytes: cfg.Cache.LibraryBudgetBytes,
+		Logger: log.With("component", "vault"), Events: a.eventBus,
+		PinnedReleases: a.vaultPinnedReleases(shared),
+	})
 	if err != nil {
 		return fmt.Errorf("open vault: %w", err)
 	}
@@ -199,14 +204,18 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			a.publishDashboard()
 		}
 	})
-	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
+	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
 		if a.livetv == nil {
 			return nil, core.ErrSourceUnavailable
 		}
 		return a.livetv.AcquireProvider(ctx, id)
 	}, DB: a.db, Logger: log.With("component", "debrid"), OnChange: a.publishDashboard, Events: a.eventBus})
 	a.debrid.SetVault(a.vault)
-	ss := a.initStreamSources(a.indexers)
+	innerIndexer := core.Indexer(a.indexers)
+	if a.opts.FixtureMedia != nil {
+		innerIndexer = a.opts.FixtureMedia
+	}
+	ss := a.initStreamSources(innerIndexer)
 	ss.SetAnimeIDs(a.addons.AnimeIDs())
 	ss.SetSpecialEpisodes(specials)
 	usenetReady := func() bool {
@@ -220,15 +229,20 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		}
 		return false
 	}
-	ss.SetUsenetReady(usenetReady)
+	if a.opts.FixtureMedia == nil {
+		ss.SetUsenetReady(usenetReady)
+	}
 	eng := ss.WrapEngine(a.engine)
-	a.media = debrid.NewEngine(a.debrid, debrid.EngineOptions{Inner: eng, Health: eng, Cache: a.cache, Logger: log.With("component", "debrid")})
+	a.media = debrid.NewEngine(a.debrid, debrid.EngineOptions{Inner: eng, Health: eng, Cache: a.cache, MemoryCache: a.memoryCache, Logger: log.With("component", "debrid")})
 	a.closers = append(a.closers, func() { a.media.Close() })
 	a.sources = debrid.NewIndexer(&livetv.VODIndexer{Inner: ss, Service: func() *livetv.Service { return a.livetv }}, a.debrid)
 	a.sources.SetPackNamer(a.engine)
-	a.sources.SetUsenetReady(func() bool {
-		return usenetReady() || a.hasEnabledPluginSources()
-	})
+	// Only a Usenet provider makes a Usenet release playable. A plugin
+	// source only means the setup is not missing sources; counting it as
+	// Usenet readiness kept every Usenet release in Play with no provider,
+	// so each failed before any other source was tried.
+	a.sources.SetUsenetReady(usenetReady)
+	a.sources.SetPluginSources(a.hasEnabledPluginSources)
 	indexer := core.Indexer(parityIndexer(a.sources, dataDir))
 	health := core.HealthChecker(parityHealth(a.media, dataDir))
 	animeCour := resolver.AnimeCour(a.addons)
@@ -239,7 +253,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		return a.fetcher == nil || a.fetcher.HasServingProvider()
 	}
 	if a.opts.FixtureMedia != nil {
-		indexer, health = a.opts.FixtureMedia, a.opts.FixtureMedia
+		indexer, health = ss, ss.WrapEngine(a.opts.FixtureMedia)
 		animeCour = nil
 		animeIDs = nil
 		releaseTitleIDs = nil
@@ -254,11 +268,14 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.cfg.Subscribe(func(c config.Config) { a.releaseHealth.UpdateSubscriptions(c.Usenet.ReleaseHealth) })
 	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{ReleaseHealth: a.releaseHealth, QuickSearch: a.searchQuickSource, ReferenceAdmission: strictReferenceAdmission, PrepareReferenceRequest: func(ctx context.Context, req core.SearchRequest) core.SearchRequest {
 		return releasedb.CheckSeriesIdentity(ctx, a.db, req)
-	}, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), EpisodeNumbering: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
+	}, PinVisibilityChanged: a.invalidatePinVisibility, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), EpisodeNumbering: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
 		if a.episodeorder == nil {
 			return core.ReleaseNumbering{}, nil
 		}
 		show := core.ShowKey(req.IDs.TMDB)
+		if req.EpisodeSource == core.MetadataTVDB && req.ArrTitleKey.Kind() == core.KindShow {
+			show = req.ArrTitleKey
+		}
 		pref, err := a.episodeorder.ReleasePreference(ctx, show)
 		if err != nil {
 			return core.ReleaseNumbering{}, err
@@ -267,6 +284,9 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		case "tmdb":
 			return core.ReleaseNumbering{CanonicalOnly: true}, nil
 		case "group":
+			if req.EpisodeSource == core.MetadataTVDB {
+				return core.ReleaseNumbering{Explicit: true}, nil
+			}
 			season, episode, err := a.episodeorder.SearchNumbering(ctx, show, req.Season, req.Episode, cachedOnly)
 			out := core.ReleaseNumbering{Explicit: true}
 			if season > 0 && episode > 0 {
@@ -275,6 +295,9 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			}
 			return out, err
 		default:
+			if req.EpisodeSource == core.MetadataTVDB {
+				return core.ReleaseNumbering{}, nil
+			}
 			if cachedOnly {
 				return sceneNumbers.LookupCached(req, func() (core.EpisodeLayout, error) { return a.catalog.ReleaseEpisodeLayout(ctx, show) })
 			}
@@ -295,7 +318,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return nil, err
 		}
 		return a.episodeorder.SeasonSplits(ctx, show, layout)
-	}, EpisodeIdentity: a.catalog.EpisodeIdentity, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), SearchObserved: a.observeSearch, Discovered: a.discoveredReleases, Observed: a.observeRelease, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, Logger: log.With("component", "resolver")})
+	}, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), SearchObserved: a.observeSearch, Discovered: a.discoveredReleases, Observed: a.observeRelease, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, Logger: log.With("component", "resolver")})
 	a.resolver.SetSourceSignals(a.debrid)
 	a.resolver.SetSubtitled(a.pseSubtitled)
 	a.closers = append(a.closers, func() { a.resolver.Close() })

@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -279,5 +280,86 @@ func TestAdaptiveHLSRemoteUnindexedClockAndDownFailover(t *testing.T) {
 		if !key || math.Abs(start) > .0011 || math.Abs(end-.5) > .0011 {
 			t.Fatalf("unaligned encoded rung %s: %f..%f key=%v", variant.ID, start, end, key)
 		}
+	}
+}
+
+// The source failover can change the delivery budget without changing the
+// playlist generation. A fixed-copy player must still be able to fetch it.
+func TestLocalCopyPlaylistSurvivesAdaptiveBitrateCap(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	req := remuxRequest(t, "fixed-copy", 2*time.Minute)
+	req.Decision.Container = ContainerFMP4
+	req.AdaptiveHLS, req.LazyStart = true, true
+	req.AdaptiveUnavailable = "local_video_copy"
+	req.QualityRungs = true
+	lower := req.Decision
+	lower.Kind, lower.VideoCopy, lower.BitrateKbps = core.DecisionTranscode, false, 800
+	req.QualityRungIDs = []string{"lower"}
+	req.QualityVariants = []core.QualityVariant{{Rung: core.HLSRung{ID: "lower", Width: 640, Height: 360, Bandwidth: 1000000}, Decision: lower}}
+	s := startSession(t, m, req)
+
+	playlist := httptest.NewRecorder()
+	s.ServeRungPlaylist(playlist, httptest.NewRequest(http.MethodGet, "/base/index.m3u8", nil), "base")
+	name := s.segName(0)
+	if playlist.Code != http.StatusOK || !strings.Contains(playlist.Body.String(), name) {
+		t.Fatalf("missing opening segment: %d", playlist.Code)
+	}
+	_, capErr := s.CapAdaptiveBitrate(req.InputURL, 1000)
+	w := httptest.NewRecorder()
+	s.ServeRungSegment(w, httptest.NewRequest(http.MethodGet, "/base/"+name, nil), "base", 0)
+	if w.Code != http.StatusOK {
+		t.Fatalf("advertised segment: %d %s (cap error: %v)", w.Code, w.Body.String(), capErr)
+	}
+	if !errors.Is(capErr, core.ErrNotAvailable) {
+		t.Fatalf("fixed copy accepted adaptive cap: %v", capErr)
+	}
+}
+
+func TestColdSourceAdaptiveOpeningKeepsOneSecondCutsBeforeSteadyGrid(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	req := remuxRequest(t, "cold-source-opening", 2*time.Minute)
+	req.Decision.Container = ContainerFMP4
+	req.Decision.Kind, req.Decision.VideoCopy = core.DecisionTranscode, false
+	req.Decision.VideoCodec, req.Decision.ColdSourceOpening = "h264", true
+	req.AdaptiveHLS, req.Continuous, req.LazyStart = true, true, true
+	s := startSession(t, m, req)
+	for segment, expected := range []time.Duration{time.Second, time.Second, time.Second, time.Second, DefaultSegmentDuration} {
+		if got := s.plan.Dur(segment); got != expected {
+			t.Fatalf("segment %d duration = %s, want %s", segment, got, expected)
+		}
+	}
+}
+
+func TestAdaptivePrimeUsesFirstOpeningVariant(t *testing.T) {
+	runner := newFakeRunner()
+	m := newTestManager(t, runner, config.Transcode{})
+	req := remuxRequest(t, "opening-variant", 2*time.Minute)
+	req.Decision.Kind, req.Decision.VideoCopy, req.Decision.VideoCodec = core.DecisionTranscode, false, "h264"
+	req.Decision.Container = ContainerFMP4
+	req.AdaptiveHLS, req.Continuous, req.LazyStart = true, true, true
+	s := startSession(t, m, req)
+
+	s.mu.Lock()
+	base := s.rungs[0]
+	base.width, base.height, base.peakKbps = 1920, 1080, 9000
+	lower, higher := base, base
+	lower.id, lower.width, lower.height, lower.peakKbps = "720p4m", 1280, 720, 4800
+	higher.id, higher.width, higher.height, higher.peakKbps = "720p6m", 1280, 720, 7200
+	s.rungs = []rung{base, lower, higher}
+	s.mu.Unlock()
+
+	master := AdaptiveOpeningRungs(s.AdaptiveRungs())
+	if len(master) != 3 || master[0].ID != "720p6m" || master[0].Bandwidth != 7_200_000 {
+		t.Fatalf("opening master ladder = %+v", master)
+	}
+	s.PrimeOpening()
+	s.mu.Lock()
+	var primed core.HLSRung
+	if s.cur != nil {
+		primed = s.rungsLocked()[s.cur.track]
+	}
+	s.mu.Unlock()
+	if runner.startCount() != 1 || primed.ID != master[0].ID || primed.Bandwidth != master[0].Bandwidth {
+		t.Fatalf("started %d encoders, primed %+v, first master variant %+v", runner.startCount(), primed, master[0])
 	}
 }

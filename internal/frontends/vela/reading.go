@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	readTicketTTL    = 15 * time.Minute
-	readTicketMaxTTL = time.Hour
-	maxReadTickets   = 64
-	maxLocatorBytes  = 4096
-	maxLabelBytes    = 512
+	readTicketTTL           = 15 * time.Minute
+	readTicketMaxTTL        = time.Hour
+	maxReadTickets          = 64
+	maxReadTicketsPerViewer = 16
+	maxLocatorBytes         = 4096
+	maxLabelBytes           = 512
 )
 
 var readingFormats = reading.Formats
@@ -30,8 +31,7 @@ type readTicket struct {
 	mu        sync.RWMutex
 	closed    bool
 	media     *frontend.KindMedia
-	viewerID  int64
-	key       frontend.RatingKey
+	access    ticketAccess
 	format    string
 	mimeType  string
 	name      string
@@ -41,6 +41,7 @@ type readTicket struct {
 	createdAt time.Time
 	expiresAt time.Time
 	lastUsed  time.Time
+	expiry    *time.Timer
 }
 
 func (t *readTicket) close() {
@@ -50,6 +51,9 @@ func (t *readTicket) close() {
 		return
 	}
 	t.closed = true
+	if t.expiry != nil {
+		t.expiry.Stop()
+	}
 	m := t.media
 	t.media = nil
 	t.mu.Unlock()
@@ -77,7 +81,7 @@ func (i *instance) closeReadTickets() {
 }
 
 func (i *instance) read(w http.ResponseWriter, r *http.Request) {
-	v, _, e := i.viewer(r)
+	v, credential, e := i.viewer(r)
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -91,7 +95,14 @@ func (i *instance) read(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, "not-found", "not_found")
 		return
 	}
-	detail, e := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: k})
+	dev := requestDevice(r)
+	scope, e := i.grantScope(r.Context(), credential, dev)
+	if e != nil {
+		fail(w, e, r)
+		return
+	}
+	access := ticketAccess{viewerID: v.ID, scope: scope, device: dev, key: k}
+	detail, e := i.host.Experience.Item(r.Context(), access.itemRequest(v))
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -139,8 +150,7 @@ func (i *instance) read(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := &readTicket{
 		media:     media,
-		viewerID:  v.ID,
-		key:       k,
+		access:    access,
 		format:    format,
 		mimeType:  mimeType,
 		name:      name,
@@ -181,6 +191,20 @@ func (i *instance) readFile(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := i.lookupReadTicket(token, now)
 	if entry == nil {
+		http.NotFound(w, r)
+		return
+	}
+	viewer, err := entry.access.currentViewer(r.Context(), i.host.Identity)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	detail, err := i.host.Experience.Item(r.Context(), entry.access.itemRequest(viewer))
+	if err != nil || !reading.IsBookTitle(detail.Title) || detail.Unavailable != nil || (detail.CanRead != nil && !*detail.CanRead) {
+		http.NotFound(w, r)
+		return
+	}
+	if !i.touchReadTicket(token, entry, i.serverNow()) {
 		http.NotFound(w, r)
 		return
 	}
@@ -277,22 +301,47 @@ func (i *instance) storeReadTicket(token string, entry *readTicket, now time.Tim
 			delete(i.readTickets, k)
 		}
 	}
-	for len(i.readTickets) >= maxReadTickets {
-		var oldestKey string
-		var oldest *readTicket
-		for k, existing := range i.readTickets {
-			if oldest == nil || existing.lastUsed.Before(oldest.lastUsed) {
-				oldestKey = k
-				oldest = existing
+	var oldestKey, oldestOwnedKey string
+	var oldest, oldestOwned *readTicket
+	owned := 0
+	for k, existing := range i.readTickets {
+		if oldest == nil || existing.lastUsed.Before(oldest.lastUsed) {
+			oldestKey, oldest = k, existing
+		}
+		if existing.access.viewerID == entry.access.viewerID {
+			owned++
+			if oldestOwned == nil || existing.lastUsed.Before(oldestOwned.lastUsed) {
+				oldestOwnedKey, oldestOwned = k, existing
 			}
 		}
-		if oldest == nil {
-			break
-		}
+	}
+	switch {
+	case owned >= maxReadTicketsPerViewer:
+		evicted = append(evicted, oldestOwned)
+		delete(i.readTickets, oldestOwnedKey)
+	case len(i.readTickets) >= maxReadTickets:
 		evicted = append(evicted, oldest)
 		delete(i.readTickets, oldestKey)
 	}
 	i.readTickets[token] = entry
+	deadline := entry.expiresAt
+	entry.expiry = time.AfterFunc(deadline.Sub(now), func() {
+		i.readMu.Lock()
+		if i.readTickets[token] != entry {
+			i.readMu.Unlock()
+			return
+		}
+		// A read may have extended the ticket since this timer was scheduled.
+		if extended := entry.expiresAt; extended.After(deadline) {
+			entry.expiry.Reset(extended.Sub(deadline))
+			deadline = extended
+			i.readMu.Unlock()
+			return
+		}
+		delete(i.readTickets, token)
+		i.readMu.Unlock()
+		entry.close()
+	})
 	i.readMu.Unlock()
 	for _, old := range evicted {
 		old.close()
@@ -300,32 +349,35 @@ func (i *instance) storeReadTicket(token string, entry *readTicket, now time.Tim
 }
 
 func (i *instance) lookupReadTicket(token string, now time.Time) *readTicket {
-	var expired *readTicket
 	i.readMu.Lock()
 	entry := i.readTickets[token]
-	if entry != nil {
-		if !entry.expiresAt.After(now) {
-			delete(i.readTickets, token)
-			expired = entry
-			entry = nil
-		} else {
-			entry.lastUsed = now
-			// Slide expiry while actively reading, bounded by readTicketMaxTTL.
-			extended := now.Add(readTicketTTL)
-			capTime := entry.createdAt.Add(readTicketMaxTTL)
-			if extended.After(capTime) {
-				extended = capTime
-			}
-			if extended.After(entry.expiresAt) {
-				entry.expiresAt = extended
-			}
-		}
+	if entry == nil || entry.expiresAt.After(now) {
+		i.readMu.Unlock()
+		return entry
 	}
+	delete(i.readTickets, token)
 	i.readMu.Unlock()
-	if expired != nil {
-		expired.close()
+	entry.close()
+	return nil
+}
+
+func (i *instance) touchReadTicket(token string, entry *readTicket, now time.Time) bool {
+	i.readMu.Lock()
+	defer i.readMu.Unlock()
+	if i.readTickets[token] != entry || !entry.expiresAt.After(now) {
+		return false
 	}
-	return entry
+	entry.lastUsed = now
+	// Slide expiry while actively reading, bounded by readTicketMaxTTL.
+	extended := now.Add(readTicketTTL)
+	capTime := entry.createdAt.Add(readTicketMaxTTL)
+	if extended.After(capTime) {
+		extended = capTime
+	}
+	if extended.After(entry.expiresAt) {
+		entry.expiresAt = extended
+	}
+	return true
 }
 
 func mintReadTicketToken() (string, error) {

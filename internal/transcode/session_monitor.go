@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -129,7 +130,21 @@ func (s *Session) watch(r *run) {
 		r.watchWork.finish()
 	}()
 	defer s.watchers.Done()
-	t := time.NewTicker(s.m.opts.pollInterval)
+	// A new run's first segment is what its player waits for (session start
+	// and seeks that start a new run): poll fast until it is published, until
+	// the run is openingPollWindow old, while the run is the session's
+	// current one and is not suspended. Everything else polls at the regular
+	// interval.
+	slow := s.m.opts.pollInterval
+	fast := min(slow, openingPollInterval)
+	// Anchor the window to watch start rather than r.started: pre-start work
+	// (archive range open, remote keyframe probe, process start) happens before
+	// ffmpeg runs and must not consume the watcher's opening poll budget.
+	boostEnd := time.Now().Add(openingPollWindow)
+	s.mu.Lock()
+	interval := s.openingPollLocked(r, boostEnd, fast, slow)
+	s.mu.Unlock()
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	playlist := filepath.Join(r.spec.Dir, r.spec.Playlist)
 	// Failure wrappers replace proc under the session lock, but retain the
@@ -211,7 +226,12 @@ func (s *Session) watch(r *run) {
 			if s.cur == r && !s.retireIdleAdaptiveRunLocked(s.m.now()) {
 				s.throttleLocked()
 			}
+			next := s.openingPollLocked(r, boostEnd, fast, slow)
 			s.mu.Unlock()
+			if next != interval {
+				interval = next
+				t.Reset(interval)
+			}
 			watchdog.check(s, r)
 			if s.traceOn() {
 				s.mu.Lock()
@@ -221,6 +241,25 @@ func (s *Session) watch(r *run) {
 			s.removals.retry()
 		}
 	}
+}
+
+// openingPollInterval is how often a new run's output is checked until its
+// first segment is published. At the regular interval a finished segment
+// waits half of it, on average, before its player hears of it.
+const openingPollInterval = 20 * time.Millisecond
+
+// openingPollWindow bounds the fast polling of a run whose first segment does
+// not come (a slow encode or a stalled input).
+const openingPollWindow = 2 * time.Second
+
+// openingPollLocked returns the watcher's next poll interval: fast while the
+// session's current, running run has not published a segment and the window
+// has not ended, else slow.
+func (s *Session) openingPollLocked(r *run, end time.Time, fast, slow time.Duration) time.Duration {
+	if r.produced == 0 && !r.paused && s.cur == r && time.Now().Before(end) {
+		return fast
+	}
+	return slow
 }
 
 func (r *run) removeMuxOutput() {
@@ -245,39 +284,40 @@ func (s *Session) retireIdleAdaptiveRunLocked(now time.Time) bool {
 }
 
 func (s *Session) poll(r *run, playlist string, exited bool) {
-	p, err := readFFmpegPlaylist(playlist, exited)
+	p, err := r.readPlaylist(playlist, exited)
 	if err != nil {
 		return
 	}
-	var openingErr error
-	if s.measuredArchive && !r.archivePrepared && len(p.entries) > 0 {
-		openingErr = trimArchiveAudio(filepath.Join(r.spec.Dir, p.entries[0].name))
-		r.archivePrepared = true
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if !s.canPollLocked(r) {
 		return
 	}
-	if r.stopped && s.cur != r {
-		return // superseded; its segments may already be discarded
-	}
-	if r.edits != nil && r.edits.failed {
-		return
-	}
-	if openingErr != nil {
-		s.failRunOutputLocked(r, fmt.Errorf("transcode: prepare archive opening: %w", openingErr))
-		return
+	if s.measuredArchive && !r.archivePrepared && len(p.entries) > 0 {
+		var openingErr error
+		if !s.withPollDiskLocked(r, func() {
+			openingErr = trimArchiveAudio(filepath.Join(r.spec.Dir, p.entries[0].name))
+		}) {
+			return
+		}
+		r.archivePrepared = true
+		if openingErr != nil {
+			s.failRunOutputLocked(r, fmt.Errorf("transcode: prepare archive opening: %w", openingErr))
+			return
+		}
 	}
 	changed := false
 	t := r.track
 	if t < 0 || t >= len(s.done) {
 		t = 0
 	}
-	for i, n := range p.segments {
-		if n < r.startSeg || (n <= r.maxDone && r.produced > 0) {
-			continue
-		}
+	// ffmpeg writes increasing segment numbers, including in rolling playlists.
+	next := max(r.pollNext, r.startSeg)
+	if r.produced > 0 {
+		next = max(next, r.maxDone+1)
+	}
+	for i := sort.SearchInts(p.segments, next); i < len(p.segments); i++ {
+		n := p.segments[i]
 		if r.spec.LiveKeyframeOpening && n != r.next() {
 			// A large connect burst can advance the private rolling
 			// playlist before the collector sees all its entries. Retry
@@ -292,20 +332,34 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 			break // its segments wait with it
 		}
 		if s.total > 0 && n >= s.total+2 {
+			r.pollNext = n + 1
 			continue // past any plausible trailing sliver
 		}
+		path := s.trackSegPath(t, n)
 		if r.planEnd > 0 && n >= r.planEnd {
 			// Produced past this run's mode boundary before we could stop
 			// it: drop the segment, the next run redoes it in its mode.
-			_ = os.Remove(s.trackSegPath(t, n))
+			if !s.withPollDiskLocked(r, func() { _ = os.Remove(path) }) {
+				return
+			}
+			r.pollNext = n + 1
 			continue
 		}
 		// ffmpeg can advertise a zero-byte HLS segment after seeking beyond
 		// a truncated input, yet exit successfully. Never publish it as media:
 		// treat the run as failed so playback can retry or select another source.
-		path := s.trackSegPath(t, n)
-		if st, err := os.Stat(path); err == nil && st.Size() == 0 {
-			_ = os.Remove(path)
+		var size int64 = -1
+		if !s.withPollDiskLocked(r, func() {
+			if st, err := os.Stat(path); err == nil {
+				size = st.Size()
+				if size == 0 {
+					_ = os.Remove(path)
+				}
+			}
+		}) {
+			return
+		}
+		if size == 0 {
 			s.failRunOutputLocked(r, fmt.Errorf("transcode: segment %d is empty", n))
 			break
 		}
@@ -315,7 +369,9 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 				d = p.entries[i].dur
 			}
 			if err := s.validateLiveDurationLocked(n, d); err != nil {
-				_ = os.Remove(path)
+				if !s.withPollDiskLocked(r, func() { _ = os.Remove(path) }) {
+					return
+				}
 				s.failRunOutputLocked(r, err)
 				break
 			}
@@ -340,19 +396,29 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 				s.failRunOutputLocked(r, fmt.Errorf("transcode: archive segment %d duration %s outside target %s", n, archiveDuration, s.liveTarget))
 				break
 			}
-			if err := restoreArchiveSEI(path); err != nil {
-				s.failRunOutputLocked(r, fmt.Errorf("transcode: restore archive segment %d SEI: %w", n, err))
+			var restoreErr error
+			if !s.withPollDiskLocked(r, func() {
+				restoreErr = restoreArchiveSEI(path)
+				if st, err := os.Stat(path); err == nil {
+					size = st.Size()
+				}
+			}) {
+				return
+			}
+			if restoreErr != nil {
+				s.failRunOutputLocked(r, fmt.Errorf("transcode: restore archive segment %d SEI: %w", n, restoreErr))
 				break
 			}
 		}
 		if s.heldToClock(r) {
-			path := s.trackSegPath(t, n)
 			err := s.moveOntoRetainedLocked(r, t, path)
 			if err == nil {
 				err = s.noteInitLocked(r, t)
 			}
 			if err != nil {
-				_ = os.Remove(path)
+				if !s.withPollDiskLocked(r, func() { _ = os.Remove(path) }) {
+					return
+				}
 				s.failRunOutputLocked(r, fmt.Errorf("transcode: segment %d on the retained clock: %w", n, err))
 				break
 			}
@@ -360,11 +426,13 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 			_ = s.noteInitLocked(r, t)
 		}
 		if r.produced == 0 {
+			s.noteFirstFragmentLocked(r, t, n, path)
 			s.log.Info("first segment ready", "run", r.seq, "segment", n, "after", time.Since(r.started))
 		}
 		s.preparationLocked("first-segment", t)
 		r.produced++
 		r.maxDone = n
+		r.pollNext = n + 1
 		s.done[t][n] = true
 		if s.measuredArchive {
 			if n > 0 {
@@ -375,8 +443,12 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 		if s.liveInput && i < len(p.entries) {
 			s.noteLiveDurationLocked(t, n, p.entries[i].dur)
 		}
-		if t == 0 {
-			s.noteSegSizeLocked(n, s.trackSegPath(t, n))
+		// Retained-clock edits replace bytes without changing segment size.
+		if t == 0 && size >= 0 {
+			if s.segSizes == nil {
+				s.segSizes = map[int]int64{}
+			}
+			s.segSizes[n] = size
 		}
 		changed = true
 	}
@@ -385,10 +457,26 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 	}
 }
 
+func (s *Session) canPollLocked(r *run) bool {
+	return !s.closed && (!r.stopped || s.cur == r) && (r.edits == nil || !r.edits.failed)
+}
+
+// A stopped run may share output paths with its replacement. Reaping waits
+// for this disk operation before the next encoder can reuse those paths.
+func (s *Session) withPollDiskLocked(r *run, work func()) bool {
+	done := make(chan struct{})
+	r.pollDisk = done
+	s.mu.Unlock()
+	work()
+	close(done)
+	s.mu.Lock()
+	r.pollDisk = nil
+	return s.canPollLocked(r)
+}
+
 // noteInitLocked publishes run r's init segment (fMP4 init or Matroska
 // header) as track t's once ffmpeg has written it.
-// An fMP4 init off the track's retained clock is an error: neither it nor
-// the run's media may be published.
+// For fMP4, publish only after the run has a compatible or a new clock.
 func (s *Session) noteInitLocked(r *run, t int) error {
 	if !hasInitSegment(s.container) {
 		return nil
@@ -400,7 +488,7 @@ func (s *Session) noteInitLocked(r *run, t int) error {
 	if err != nil {
 		return nil
 	}
-	if err := s.holdInitEditsLocked(r, t); err != nil {
+	if err := s.holdInitEditsLocked(r, t, rel); err != nil {
 		return err
 	}
 	if r.edits != nil && (len(r.edits.absent) > 0 || r.edits.keepInit) {
@@ -414,9 +502,6 @@ func (s *Session) noteInitLocked(r *run, t int) error {
 	s.initFiles[t] = rel
 	if t == 0 {
 		s.initFile = rel
-		if s.clockInput == "" {
-			s.clockInput = r.spec.Input
-		}
 	}
 	if t == 0 && s.container == ContainerFMP4 && !s.fmp4TrackKnown {
 		if b, err := os.ReadFile(filepath.Join(s.dir, rel)); err == nil {
@@ -570,13 +655,16 @@ func (s *Session) publishBoundaryAliasLocked(n int) bool {
 	if s.done[t][n] {
 		return true
 	}
+	if s.fmp4Inits[clockScope{t, n}].reset {
+		return false
+	}
 	dst := s.trackSegPath(t, n)
 	if s.container == ContainerMatroska {
-		if os.WriteFile(dst, s.emptyFragmentLocked(n), 0o644) != nil {
+		if os.WriteFile(dst, s.emptyFragmentLocked(t, n), 0o644) != nil {
 			return false
 		}
 	} else if s.container == ContainerFMP4 && !s.isDASH() {
-		if os.WriteFile(dst, s.emptyFragmentLocked(n), 0o644) != nil {
+		if os.WriteFile(dst, s.emptyFragmentLocked(t, n), 0o644) != nil {
 			return false
 		}
 	} else if linkOrCopy(s.trackSegPath(t, n-1), dst) != nil {
@@ -713,7 +801,7 @@ func (s *Session) finish(r *run) {
 		if err != nil && r.hw && !s.forceCPU && (looksLikeEncoderFailure(r.stderr.String(), r.spec) || r.produced == 0) {
 			enc, _ := videoEncoder(r.spec.Decision.VideoCodec, r.spec.Accel, r.spec.Features)
 			s.forceCPU = true
-			log.Warn("live hardware encoder failed; falling back to CPU", "hwaccel", r.spec.Accel.Name, "encoder", enc, "segment", r.next(), "produced", r.produced, "err", err)
+			log.Warn("live hardware encoder failed; falling back to CPU", "hwaccel", r.spec.Accel.Name, "encoder", enc, "segment", r.next(), "produced", r.produced, "err", err, "stderr", tail(r.stderr.String(), 1500))
 			s.emitTranscodeFallback(r.spec.Accel.Name, "libx264", "live hardware encoder failed")
 		}
 		s.recoverLiveLocked(r, err)
@@ -1078,7 +1166,7 @@ func (s *Session) retryNegativeFMP4DecodeTimeLocked(r *run, err error) bool {
 	if !errors.Is(err, errNegativeFMP4DecodeTime) || r.produced != 0 || r.spec.NormalizeNegativeDTS {
 		return false
 	}
-	if _, retained := s.clockLocked(r, runTrack(s, r)); retained != nil {
+	if _, retained := s.clockLocked(r.startSeg, runTrack(s, r)); retained != nil {
 		return false
 	}
 	s.normalizeNegativeDTS = true

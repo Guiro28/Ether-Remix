@@ -109,20 +109,23 @@ func (c *Catalog) libraryFacetCollectionsFromTally(
 	where string,
 	args []any,
 ) ([]core.CatalogFacetCollection, bool, bool, error) {
-	if storageFacet == "studio" && rawQuery != "" {
-		// Let studioNamesLike drive a narrow vocabulary query rather than reading studioAll.
-		return nil, false, false, nil
-	}
+	var namesSQL string
+	var namesArgs []any
 	tallyName := storageFacet
 	switch storageFacet {
 	case "country":
 		tallyName = "countryAll"
 	case "studio":
-		if orderByName || offset+limit > 200 {
+		if rawQuery != "" {
+			lowerQuery := strings.ToLower(rawQuery)
+			namesSQL, namesArgs = c.studioNamesLike("%"+escapeLike(lowerQuery)+"%", lowerQuery)
+			foldedQuery = "" // matched against the studio vocabulary in SQL
+		}
+		if orderByName || offset+limit >= 200 {
 			tallyName = "studioAll"
 		}
 	}
-	vals, ok, err := c.facetFromTally(ctx, f, tallyName, where, args)
+	vals, ok, err := c.facetFromTallyMatching(ctx, f, tallyName, where, args, namesSQL, namesArgs)
 	if err != nil || !ok {
 		return nil, false, false, err
 	}
@@ -182,7 +185,8 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 	where string,
 	args []any,
 ) ([]core.CatalogFacetCollection, bool, error) {
-	isPG := store.DialectOf(c.db) == store.Postgres
+	d := store.DialectOf(c.db)
+	isPG := d == store.Postgres
 	lowerQuery := strings.ToLower(rawQuery)
 	likeArg := "%" + escapeLike(lowerQuery) + "%"
 	foldedLikeArg := "%" + escapeLike(foldedQuery) + "%"
@@ -195,8 +199,9 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 		qArgs = append(qArgs, args...)
 		extra := ""
 		if rawQuery != "" {
-			extra = ` AND LOWER(g.genre) LIKE ? ESCAPE '\'`
-			qArgs = append(qArgs, likeArg)
+			pred, fArgs := store.FoldShadowLikeSQL(d, "g.genre", "g.genre_fold", likeArg)
+			extra = ` AND ` + pred
+			qArgs = append(qArgs, fArgs...)
 		}
 		orderClause := `cnt DESC, LOWER(g.genre) ASC, g.genre ASC`
 		if orderByName {
@@ -245,8 +250,9 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 		qArgs = append(qArgs, args...)
 		extra := ""
 		if rawQuery != "" {
-			extra = ` AND LOWER(co.country) LIKE ? ESCAPE '\'`
-			qArgs = append(qArgs, likeArg)
+			pred, fArgs := store.FoldShadowLikeSQL(d, "co.country", "co.country_fold", likeArg)
+			extra = ` AND ` + pred
+			qArgs = append(qArgs, fArgs...)
 		}
 		orderClause := `cnt DESC, LOWER(co.country) ASC, co.country ASC`
 		if orderByName {
@@ -308,13 +314,13 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 				matchedIDs := c.foldedMatchingCollectionIDs(ctx, foldedQuery)
 				if len(matchedIDs) > 0 {
 					ph := placeholders(len(matchedIDs))
-					having += ` AND (LOWER(` + nameExpr + `) LIKE ? ESCAPE '\' OR t.collection_id IN (` + ph + `))`
+					having += ` AND (` + store.FoldLikeSQL(d, nameExpr, likeArg) + ` OR t.collection_id IN (` + ph + `))`
 					qArgs = append(qArgs, likeArg)
 					for _, cid := range matchedIDs {
 						qArgs = append(qArgs, cid)
 					}
 				} else {
-					having += ` AND LOWER(` + nameExpr + `) LIKE ? ESCAPE '\'`
+					having += ` AND ` + store.FoldLikeSQL(d, nameExpr, likeArg)
 					qArgs = append(qArgs, likeArg)
 				}
 			}

@@ -106,6 +106,7 @@ type inputGrant struct {
 	// discontinuity, so one ffmpeg run never crosses a program change
 	// (an owned relay producer; see hlsMedia.programCut).
 	splitPrograms atomic.Bool
+	copyFallback  atomic.Pointer[relayCopyInput]
 	// histChannel/histSrc name the source in its history (the session's
 	// original source entry, not the resolved URL); immutable.
 	histChannel string
@@ -322,12 +323,16 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	}
 	r := &s.inputRelay
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	var old *inputGrant
+	defer func() {
+		r.mu.Unlock()
+		r.releaseGrant(old)
+	}()
 	if err := ss.live(ctx); err != nil {
 		cancel()
 		return err
 	}
-	if old := r.bySess[ss]; old != nil {
+	if old = r.bySess[ss]; old != nil {
 		r.dropLocked(ss, old)
 	}
 	if err := s.startRelayLocked(); err != nil {
@@ -357,32 +362,41 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 
 // transferInput re-keys a grant created for a staged session copy to the
 // real session once the staged tune is published. The token (and therefore
-// the URL ffmpeg/ffprobe already received) is unchanged.
-func (s *Service) transferInput(from, to *session) {
+// the URL ffmpeg/ffprobe already received) is unchanged. The caller
+// releases the displaced grant after dropping any session lock.
+func (s *Service) transferInput(from, to *session) *inputGrant {
 	r := &s.inputRelay
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	g := r.bySess[from]
-	if g == nil {
-		return
+	if g == nil || from == to {
+		r.mu.Unlock()
+		return nil
 	}
 	delete(r.bySess, from)
-	if old := r.bySess[to]; old != nil && old != g {
+	old := r.bySess[to]
+	if old != nil && old != g {
 		r.dropLocked(to, old)
 	}
 	r.bySess[to] = g
 	r.health.Delete(from)
 	r.health.Store(to, g)
+	r.mu.Unlock()
+	if old == g {
+		return nil
+	}
+	return old
 }
 
 // revokeInput ends the session's grant and any relay request using it.
 func (s *Service) revokeInput(ss *session) {
 	r := &s.inputRelay
 	r.mu.Lock()
-	if g := r.bySess[ss]; g != nil {
+	g := r.bySess[ss]
+	if g != nil {
 		r.dropLocked(ss, g)
 	}
 	r.mu.Unlock()
+	r.releaseGrant(g)
 }
 
 // markInputPaced records that ss shares a tune open whose provider gap has
@@ -417,10 +431,11 @@ func (s *Service) paceSessionInput(ctx context.Context, ss *session) (time.Durat
 	mediaHeaders := g.mediaHeaders.Clone()
 	g.mu.Unlock()
 	source, limit := s.tapSource(g)
+	tapLimit := limit
 	if g.releaseSlot != nil {
-		limit = 0
+		tapLimit = 0
 	}
-	joined, err := r.taps.canJoinOrOpen(g.rootTapKey(raw, headers, mediaHeaders), source, limit)
+	joined, err := r.taps.canJoinOrOpen(g.rootTapKey(raw, headers, mediaHeaders), source, tapLimit)
 	if err != nil {
 		return 0, err
 	}
@@ -428,7 +443,15 @@ func (s *Service) paceSessionInput(ctx context.Context, ss *session) (time.Durat
 		g.paced.Store(true)
 		return 0, nil
 	}
-	return s.paceGrant(ctx, g)
+	wait, err := s.paceGrant(ctx, g)
+	now := time.Now()
+	if err == nil && !g.finite && r.taps.providerReleaseAt(source, limit, now).After(now) {
+		// Like the tune gap, an existing cooldown belongs to provider
+		// admission. Keep it outside the candidate's probe window.
+		err = r.taps.waitForProviderRelease(ctx, source, limit)
+		wait += time.Since(now)
+	}
+	return wait, err
 }
 
 // paceGrant books and waits the provider's tune gap at most once for g.
@@ -460,12 +483,18 @@ func (s *Service) paceGrant(ctx context.Context, g *inputGrant) (time.Duration, 
 
 func (r *inputRelay) dropLocked(ss *session, g *inputGrant) {
 	r.health.CompareAndDelete(ss, g)
-	if h := g.hlsIfAny(); h != nil {
-		h.flushEvidence()
-	}
 	g.cancel()
 	delete(r.grants, tokenKey(g.token))
 	delete(r.bySess, ss)
+}
+
+func (r *inputRelay) releaseGrant(g *inputGrant) {
+	if g == nil {
+		return
+	}
+	if h := g.hlsIfAny(); h != nil {
+		h.flushEvidence()
+	}
 	// Synchronous: a retune that follows finds the old connection closed.
 	r.taps.release(g)
 	if g.login != nil {
@@ -742,6 +771,19 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if token, name, ok := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), relayPathPrefix), "/copy-fallback/"); ok && strings.HasPrefix(r.URL.EscapedPath(), relayPathPrefix) {
+		s.inputRelay.mu.Lock()
+		grant := s.inputRelay.grants[tokenKey(token)]
+		s.inputRelay.mu.Unlock()
+		if grant != nil && grant.ctx.Err() == nil {
+			if input := grant.copyFallback.Load(); input != nil {
+				input.serve(w, r, name)
+				return
+			}
+		}
+		http.NotFound(w, r)
+		return
+	}
 	g, raw, root, ok := s.inputRelay.lookup(r.URL.EscapedPath())
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -831,7 +873,7 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 				plain, err := io.ReadAll(io.LimitReader(zr, relayManifestLimit+1))
 				zr.Close()
 				if err == nil && len(plain) <= relayManifestLimit {
-					if t := bytes.TrimLeft(bytes.TrimPrefix(plain, []byte("\xef\xbb\xbf")), " \t\r\n"); bytes.HasPrefix(t, []byte("#EXTM3U")) {
+					if t := trimManifestHead(plain); bytes.HasPrefix(t, []byte("#EXTM3U")) {
 						s.serveRelayManifest(w, g, raw, res.Request.URL, bytes.NewReader(plain), true)
 						return
 					}
@@ -1009,7 +1051,7 @@ func (s *Service) fetchRelayPlaylist(ctx context.Context, g *inputGrant, raw str
 			plain, perr := io.ReadAll(io.LimitReader(zr, relayManifestLimit+1))
 			zr.Close()
 			if perr == nil && len(plain) <= relayManifestLimit {
-				if t := bytes.TrimLeft(bytes.TrimPrefix(plain, []byte("\xef\xbb\xbf")), " \t\r\n"); bytes.HasPrefix(t, []byte("#EXTM3U")) {
+				if t := trimManifestHead(plain); bytes.HasPrefix(t, []byte("#EXTM3U")) {
 					return relayPlaylistFetch{body: plain, base: res.Request.URL, status: res.StatusCode, ctype: res.Header.Get("Content-Type"), hls: true}
 				}
 			}
@@ -1024,7 +1066,7 @@ func (s *Service) fetchRelayPlaylist(ctx context.Context, g *inputGrant, raw str
 	if rerr != nil || len(b) > relayManifestLimit {
 		return relayPlaylistFetch{err: errors.New("upstream manifest unavailable")}
 	}
-	head := bytes.TrimLeft(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), " \t\r\n")
+	head := trimManifestHead(b)
 	return relayPlaylistFetch{
 		body:   b,
 		base:   res.Request.URL,
@@ -1401,10 +1443,16 @@ func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g
 		return nil, errRelayUnsupported
 	}
 	s.applyStreamURLPolicy(&client, g.policy)
+	var account string
+	var limit int
+	if !segment && !g.finite {
+		account, limit = s.tapSource(g)
+	}
+	cached, _ := ctx.Value(tapRedirectAttemptKey{}).(bool)
 	// A provider that sells connections counts every attempt; it gets one,
-	// not a burst of retries.
+	// apart from paced retries for a connection-limit refusal.
 	attempts := 3
-	if cached, _ := ctx.Value(tapRedirectAttemptKey{}).(bool); cached || g.admitting.Load() && !segment {
+	if cached || g.admitting.Load() && !segment {
 		attempts = 1
 	} else if segment {
 		attempts = 2
@@ -1420,7 +1468,16 @@ func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g
 		return relayIOTimeout
 	}
 	var last error
-	for attempt := 0; attempt < attempts; attempt++ {
+	var limitRetries int
+	for attempt := 1; ; {
+		if account != "" {
+			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit); err != nil {
+				if limitRetries > 0 && ctx.Err() == nil {
+					return nil, last
+				}
+				return nil, err
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 		if err != nil {
 			return nil, errRelayUnsupported
@@ -1480,32 +1537,47 @@ func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g
 			last = Diagnose("upstream_headers", err)
 		} else {
 			last = providerResponseError(res.StatusCode)
-		}
-		if attempt < attempts-1 {
-			select {
-			case <-ctx.Done():
-				return nil, core.ErrNotAvailable
-			case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+			if res.StatusCode == 509 && account != "" {
+				s.inputRelay.taps.noteProviderRelease(account, true, time.Now())
+				if cached || limitRetries >= 2 {
+					return nil, last
+				}
+				limitRetries++
+				continue
 			}
 		}
+		if attempt >= attempts {
+			return nil, last
+		}
+		select {
+		case <-ctx.Done():
+			return nil, core.ErrNotAvailable
+		case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+		}
+		attempt++
 	}
-	return nil, last
+}
+
+const utf8BOM = "\xef\xbb\xbf"
+
+func trimManifestHead(body []byte) []byte {
+	body = bytes.TrimLeft(body, " \t\r\n")
+	return bytes.TrimLeft(bytes.TrimPrefix(body, []byte(utf8BOM)), " \t\r\n")
 }
 
 // sniffHead returns the start of a body after any BOM and whitespace, reading
 // only until it can tell a manifest from media: a slow live stream must not
 // wait for a fixed-size prefix.
 func sniffHead(br *bufio.Reader) []byte {
-	bom := []byte("\xef\xbb\xbf")
 	for n := 1; ; n++ {
 		b, err := br.Peek(n)
 		if err != nil || n >= 512 {
-			return bytes.TrimLeft(bytes.TrimPrefix(b, bom), " \t\r\n")
+			return trimManifestHead(b)
 		}
-		if bytes.HasPrefix(bom, b) {
+		if bytes.HasPrefix([]byte(utf8BOM), b) {
 			continue
 		}
-		t := bytes.TrimLeft(bytes.TrimPrefix(b, bom), " \t\r\n")
+		t := trimManifestHead(b)
 		if len(t) >= 7 || len(t) > 0 && t[0] != '#' && t[0] != '<' {
 			return t
 		}

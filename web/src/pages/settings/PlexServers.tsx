@@ -8,7 +8,7 @@ import {
   Switch,
   toast,
 } from "@braedonsaunders/appkit-ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { IntegrationPanel } from "../../components/IntegrationPanel";
@@ -112,6 +112,8 @@ function errorText(e: unknown): string {
       return t("Reading from Plex is turned off for this person.");
     case "sending_off":
       return t("Sending to Plex is turned off for this person.");
+    case "address_needs_token":
+      return t("Enter the Plex token again when you change the server address.");
     case "address":
       return t("Enter the server address, like http://192.168.1.10:32400");
     case "limit":
@@ -199,6 +201,7 @@ export function PlexServersCard({
       identity={{ id: "plexservers", name: t("Plex Media Server Sync") }}
       logo={<PlexMark />}
       description={t("Keeps watch state in step with your own Plex Media Servers, per viewer.")}
+
       enabled={enabled}
       busy={busy || servers.loading}
       disabled={disabled || !!servers.error}
@@ -238,10 +241,12 @@ export function PlexServersManager({
   inline = false,
   setup,
   servers,
+  layout,
 }: {
   enabled: boolean;
   inline?: boolean;
   setup?: { cancel: () => void; enable: () => Promise<void> };
+  layout?: (addServer: ReactNode, content: ReactNode) => ReactNode;
   servers: ReturnType<typeof usePlexServers>;
 }) {
   const viewers = useAsync(() => api.viewers(), []);
@@ -603,7 +608,9 @@ export function PlexServersManager({
             htmlFor="pms-token"
             hint={
               server.id
-                ? t("Leave blank to keep the saved token. Ether never shows it again.")
+                ? t(
+                    "Leave blank to keep the saved token at the same address. Enter it again if you change the address.",
+                  )
                 : t(
                     "In Plex Web, open any title's ⋯ menu, choose Get Info, then View XML. The token is the X-Plex-Token at the end of the address. Ether stores it encrypted and never shows it again.",
                   )
@@ -621,18 +628,32 @@ export function PlexServersManager({
   );
   if (setup) return serverEditor;
 
+  const addServer = (
+    <Button
+      size="sm"
+      disabled={busy || !servers.data || !!servers.error}
+      onClick={() => {
+        setError(null);
+        setServer({ name: "", url: "", token: "" });
+      }}
+    >
+      {t("Add server")}
+    </Button>
+  );
+  const render = (content: ReactNode) => (layout ? layout(addServer, content) : content);
+
   if (servers.error)
-    return (
+    return render(
       <ErrorPanel
         error={new Error(t("Plex Media Servers could not be loaded"))}
         onRetry={() => void servers.reload()}
-      />
+      />,
     );
   if (!servers.data)
-    return (
+    return render(
       <div className="py-6 text-center">
         <Spinner size={18} label={t("Loading Plex Media Servers")} />
-      </div>
+      </div>,
     );
 
   const list = servers.data;
@@ -640,29 +661,15 @@ export function PlexServersManager({
   const backfillAccountName = backfill
     ? backfill.account.name || t("Plex account {id}", { id: backfill.account.id })
     : "";
-  return (
+  return render(
     <div className="space-y-5">
-      <SettingsSection
-        description={t(
-          "Add a Plex Media Server you run, then choose which of its people match which viewers. Watched and unwatched marks, and resume points sent to Plex, follow each person's direction. Nothing syncs for people you don't match.",
-        )}
-        footer={
-          <Button
-            size="sm"
-            disabled={busy}
-            onClick={() => {
-              setError(null);
-              setServer({ name: "", url: "", token: "" });
-            }}
-          >
-            {t("Add server")}
-          </Button>
-        }
-      >
-        {list.length === 0 ? (
-          <p className="px-5 py-4 text-sm text-fg-muted">{t("No Plex Media Servers yet.")}</p>
-        ) : null}
-      </SettingsSection>
+      {(!list.length || !layout) && (
+        <SettingsSection footer={layout ? undefined : addServer}>
+          {!list.length && (
+            <p className="px-5 py-4 text-sm text-fg-muted">{t("No Plex Media Servers yet.")}</p>
+          )}
+        </SettingsSection>
+      )}
       {list.map((srv) => {
         const accts = accounts[srv.id];
         return (
@@ -709,7 +716,7 @@ export function PlexServersManager({
                 <span className="space-y-0.5">
                   <span className="block">
                     {t(
-                      "Hide movies, complete shows, and episodes this server already has from Plex apps.",
+                      "Hide movies this server already has from Plex apps. A show stays in Ether until this server has every aired episode.",
                     )}
                   </span>
                   {srv.stepAside && srv.stepAsideStatus ? (
@@ -1195,7 +1202,7 @@ export function PlexServersManager({
           </div>
         ) : null}
       </Panel>
-    </div>
+    </div>,
   );
 }
 

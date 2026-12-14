@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
@@ -27,14 +29,14 @@ const maxMembers = 5000
 
 // buildResult is one evaluation of a spec.
 type buildResult struct {
-	origins map[core.RatingKey][]string
-
-	keys      []core.RatingKey // sorted members, before the spec's limit
-	total     int              // matches (may exceed len(keys) when capped)
-	warnings  []string
-	snap      *snapshot
-	personal  []*rule // per-user rules, applied when serving
-	personalX []*rule // per-user exclusions, applied when serving
+	origins    map[core.RatingKey][]string
+	keys       []core.RatingKey // sorted members, before the spec's limit
+	total      int              // matches (may exceed len(keys) when capped)
+	warnings   []string
+	incomplete bool
+	snap       *snapshot
+	personal   []*rule // per-user rules, applied when serving
+	personalX  []*rule // per-user exclusions, applied when serving
 	// unshared (only for match "any" with per-user rules) lists members that
 	// met none of the shared rules; they need a per-user rule to hold.
 	unshared map[core.RatingKey]bool
@@ -73,7 +75,7 @@ type cand struct {
 // evaluate runs a spec end to end: gather, join, filter, sort.
 func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt evalOptions) (*buildResult, error) {
 	sp := cloneSpec(spIn)
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	if err := s.validate(&sp); err != nil {
 		return nil, err
 	}
@@ -131,6 +133,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		}
 	}
 	for i, r := range results {
+		res.incomplete = res.incomplete || r.incomplete || r.err != nil
 		if r.err != nil {
 			if len(results) > 1 && anySourceOK && sp.Sources[i].Kind != "rss" {
 				res.warnings = append(res.warnings, fmt.Sprintf("%s: %v", sourceName(sp.Sources[i]), r.err))
@@ -173,7 +176,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	for _, e := range snap.order {
 		catalogKeys[e.key] = true
 	}
-	// Join external titles to the browsable catalogue.
+	// Join external and plugin titles to the snapshot (and TMDB titles to the browsable catalogue).
 	var external []core.Title
 	for _, r := range results {
 		external = append(external, r.titles...)
@@ -357,6 +360,17 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			}
 		}
 	}
+	if sp.HasLibraryScope() || (sp.MediaType == MediaMixed && specHasNonCatalogScopes(sp) && !slices.Contains(sp.ContentScope, "all")) {
+		keys := make([]core.RatingKey, len(cands))
+		for i, c := range cands {
+			keys[i] = c.e.key
+		}
+		members, err := s.scopedMembers(ctx, sp, keys)
+		if err != nil {
+			return nil, err
+		}
+		cands = slices.DeleteFunc(cands, func(c *cand) bool { return !members[c.e.key] })
+	}
 	for k, as := range assured {
 		if c := seen[k]; c != nil {
 			c.assured = as
@@ -365,12 +379,12 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 
 	externalKeys := map[core.RatingKey]bool{}
 	for _, t := range external {
-		if t.Type == core.TypeShow {
+		if t.Type == core.TypeShow && !t.Key.IsPluginKey() {
 			externalKeys[t.Key] = true
 		}
 	}
 	for _, t := range providerTitles {
-		if t.Type == core.TypeShow {
+		if t.Type == core.TypeShow && !t.Key.IsPluginKey() {
 			externalKeys[t.Key] = true
 		}
 	}
@@ -378,29 +392,33 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		return nil, fmt.Errorf("collections: air-date rules: %w", err)
 	}
 
-	// Release dates are mandatory, including explicit upcoming sources.
+	// Release dates are mandatory for movies and shows, including explicit upcoming sources.
+	// Plugin items (books, albums, photos) may carry no release date outside upcoming-only specs.
 	nowUnix := ec.now.Unix()
 	// With match "any", per-user rules are alternatives to the shared ones:
 	// a title failing every shared rule may still match for some viewer, so
 	// the build keeps it and serving decides.
 	anyPersonal := sp.Match == MatchAny && len(res.personal) > 0
 
+	var sections map[int]core.MediaType
+	if s.librarySections != nil {
+		sections = s.librarySections(ctx)
+	}
+
 	// Filter.
 	want := func(e *entry) bool {
-		switch sp.MediaType {
-		case MediaMovie:
-			return e.typ == core.TypeMovie
-		case MediaShow:
-			return e.typ == core.TypeShow
-		}
-		return e.typ == core.TypeMovie || e.typ == core.TypeShow
+		return entryMatchesSpecType(sp, e, sections)
 	}
 	var kept []*cand
 	for _, c := range cands {
 		if !want(c.e) {
 			continue
 		}
-		if c.e.released == 0 || (sp.ReleaseMode == "upcoming" && c.e.released <= nowUnix) ||
+		if c.e.released == 0 {
+			if (!sp.WatchOrder && !c.e.key.IsPluginKey()) || sp.ReleaseMode == "upcoming" {
+				continue
+			}
+		} else if (sp.ReleaseMode == "upcoming" && c.e.released <= nowUnix) ||
 			(c.e.released > nowUnix && (sp.ReleaseMode != "upcoming" && sp.ReleaseMode != "mixed" || c.e.released > ec.now.AddDate(0, 0, sp.LookaheadDays).Unix())) {
 			continue
 		}
@@ -461,8 +479,12 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		res.keys[i] = c.e.key
 	}
 	res.snap = snap
-	if len(kept) == 0 {
-		warn("no titles match; loosen the rules or add a source")
+	if len(kept) == 0 && len(res.warnings) == 0 {
+		if len(cands) == 0 && IsPreview(ctx) {
+			warn("%s", extend.T("No titles are available from these sources yet.").Source)
+		} else if len(cands) > 0 && !IsPreview(ctx) {
+			warn("no titles match; loosen the rules or add a source")
+		}
 	}
 	res.hash = buildHash(sp, res.keys, res.unshared)
 	return res, nil
@@ -473,7 +495,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 // If a pick is still missing or unpublished, the normal evaluator resolves
 // it and handles promotion into the catalogue for persisted builds.
 func (s *Service) evaluationSnapshot(ctx context.Context, sp core.CollectionSpec) (*snapshot, error) {
-	if sp.Sort != "source" || len(sp.Rules) != 0 || len(sp.Exclude) != 0 ||
+	if sp.Sort != "source" || len(sp.Rules) != 0 || len(sp.Exclude) != 0 || hasPluginHandPick(sp) ||
 		slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return src.Kind != "titles" }) {
 		return s.idx.get(ctx)
 	}
@@ -571,7 +593,7 @@ func (s *Service) loadAirDates(ctx context.Context, cs []*cand, mode string, now
 		return err
 	}
 	for _, c := range cs {
-		if c.e.typ == core.TypeShow {
+		if !c.e.key.IsPluginKey() && c.e.typ == core.TypeShow {
 			c.airDate = dates[c.e.key]
 		}
 	}
@@ -654,14 +676,26 @@ func buildHash(sp core.CollectionSpec, keys []core.RatingKey, unshared map[core.
 
 // join makes TMDB titles part of the browsable catalogue (as a search
 // does) so Plex can browse and play every member, and adds them to the
-// index. Previews (persist=false) only overlay them on the snapshot, so
-// trying out a source never changes the library. It returns the snapshot
-// to evaluate against.
+// index. Plugin items are overlaid on the evaluation snapshot without writing
+// to catalog_titles. Previews (persist=false) only overlay titles on the
+// snapshot, so trying out a source never changes the library. It returns the
+// snapshot to evaluate against.
 func (s *Service) join(ctx context.Context, snap *snapshot, titles []core.Title, persist bool) (*snapshot, error) {
 	var fresh []core.Title
+	var pluginFresh []core.Title
 	seen := map[core.RatingKey]bool{}
 	for _, t := range titles {
-		if t.Key == 0 || seen[t.Key] || (t.Type != core.TypeMovie && t.Type != core.TypeShow) {
+		if t.Key == 0 || seen[t.Key] {
+			continue
+		}
+		if t.Key.IsPluginKey() {
+			seen[t.Key] = true
+			if _, ok := snap.entries[t.Key]; !ok {
+				pluginFresh = append(pluginFresh, t)
+			}
+			continue
+		}
+		if t.Type != core.TypeMovie && t.Type != core.TypeShow {
 			continue
 		}
 		seen[t.Key] = true
@@ -670,8 +704,19 @@ func (s *Service) join(ctx context.Context, snap *snapshot, titles []core.Title,
 		}
 		fresh = append(fresh, t)
 	}
+	overlayPlugins := func(base *snapshot) *snapshot {
+		if len(pluginFresh) == 0 {
+			return base
+		}
+		in := newInterner()
+		entries := make([]*entry, 0, len(pluginFresh))
+		for _, t := range pluginFresh {
+			entries = append(entries, entryFromTitle(t, in))
+		}
+		return mergeEntries(base, entries)
+	}
 	if len(fresh) == 0 {
-		return snap, nil
+		return overlayPlugins(snap), nil
 	}
 	if !persist {
 		keys := make([]core.RatingKey, len(fresh))
@@ -687,11 +732,14 @@ func (s *Service) join(ctx context.Context, snap *snapshot, titles []core.Title,
 			}
 		}
 		in := newInterner()
-		entries := make([]*entry, 0, len(fresh))
+		entries := make([]*entry, 0, len(fresh)+len(pluginFresh))
 		for _, t := range fresh {
 			if k, ok := known[t.Key]; ok {
 				t = k
 			}
+			entries = append(entries, entryFromTitle(t, in))
+		}
+		for _, t := range pluginFresh {
 			entries = append(entries, entryFromTitle(t, in))
 		}
 		return mergeEntries(snap, entries), nil
@@ -750,8 +798,11 @@ func (s *Service) join(ctx context.Context, snap *snapshot, titles []core.Title,
 		snap = mergeEntries(snap, cur.order)
 	}
 	in := newInterner()
-	entries := make([]*entry, 0, len(future))
+	entries := make([]*entry, 0, len(future)+len(pluginFresh))
 	for _, t := range future {
+		entries = append(entries, entryFromTitle(t, in))
+	}
+	for _, t := range pluginFresh {
 		entries = append(entries, entryFromTitle(t, in))
 	}
 	return mergeEntries(snap, entries), nil
@@ -792,6 +843,51 @@ func (s *Service) resolveRuleRefs(ctx context.Context, rules []*rule, warn func(
 	}
 }
 
+// TMDB discover can test cast and crew membership, but cannot tell
+// directors and writers apart from other crew, or combine different roles
+// in one person filter. Combined credits retain the exact job.
+func needsPersonCredits(r *rule) bool {
+	if r.field != "person" || len(r.refs) == 0 || (r.op != "is" && r.op != "in") {
+		return false
+	}
+	role := r.refs[0].Role
+	return slices.ContainsFunc(r.refs, func(person ref) bool {
+		return person.Role != role || person.Role == "director" || person.Role == "writer"
+	})
+}
+
+func (s *Service) personRuleTitles(ctx context.Context, r *rule, warn func(string, ...any)) []core.Title {
+	credits := make([]map[core.RatingKey]bool, len(r.refs))
+	titles := map[core.RatingKey]core.Title{}
+	for i, person := range r.refs {
+		if person.ID <= 0 {
+			continue
+		}
+		role := person.Role
+		if role == "" {
+			role = "any"
+		}
+		items, _, err := s.api.personCredits(ctx, person.ID, role)
+		if err != nil {
+			warn("TMDB credits for %s: %v", firstNonEmpty(person.Name, strconv.FormatInt(person.ID, 10)), err)
+			continue
+		}
+		credits[i] = make(map[core.RatingKey]bool, len(items))
+		for _, title := range items {
+			credits[i][title.Key] = true
+			titles[title.Key] = title
+		}
+	}
+	var out []core.Title
+	for key, title := range titles {
+		if setOp(r.op, len(credits), func(i int) bool { return credits[i][key] }) {
+			out = append(out, title)
+		}
+	}
+	slices.SortFunc(out, func(a, b core.Title) int { return cmp.Compare(a.Key, b.Key) })
+	return out
+}
+
 // pushdown queries TMDB discover for the rules the mirror only partly
 // knows. It returns the titles found and, per title, the exact rules the query
 // guarantees.
@@ -808,6 +904,21 @@ func (s *Service) pushdown(ctx context.Context, sp *core.CollectionSpec, rules [
 	}
 	want := wantFor(sp)
 	var out []core.Title
+	for _, r := range detail {
+		if !needsPersonCredits(r) {
+			continue
+		}
+		for _, title := range s.personRuleTitles(ctx, r, warn) {
+			if sp.MediaType != MediaMixed && sp.MediaType != string(title.Type) {
+				continue
+			}
+			if assured[title.Key] == nil {
+				assured[title.Key] = map[*rule]bool{}
+			}
+			assured[title.Key][r] = true
+			out = append(out, title)
+		}
+	}
 	run := func(kind string, q url.Values, covers []*rule) {
 		if q.Get("sort_by") == "" {
 			q.Set("sort_by", discoverSort(sp.Sort, kind))
@@ -827,7 +938,10 @@ func (s *Service) pushdown(ctx context.Context, sp *core.CollectionSpec, rules [
 				assured[t.Key] = m
 			}
 			for _, r := range covers {
-				m[r] = true
+				// Discover returns these fields. Check locally that they are present.
+				if r.field != "rating" && r.field != "votes" {
+					m[r] = true
+				}
 			}
 			out = append(out, t)
 		}
@@ -846,7 +960,7 @@ func (s *Service) pushdown(ctx context.Context, sp *core.CollectionSpec, rules [
 		var covers []*rule
 		ok := true
 		for _, r := range rules {
-			if r.personal() {
+			if r.personal() || needsPersonCredits(r) {
 				continue
 			}
 			extra := url.Values{}
@@ -1000,7 +1114,7 @@ func (s *Service) translate(ctx context.Context, r *rule, kind string, q url.Val
 		}
 		return true
 	case "person":
-		if kind != "movie" || (r.op != "is" && r.op != "in") {
+		if kind != "movie" || (r.op != "is" && r.op != "in") || needsPersonCredits(r) {
 			return false
 		}
 		list, ok := ids()
@@ -1033,11 +1147,14 @@ func (s *Service) translate(ctx context.Context, r *rule, kind string, q url.Val
 	case "runtime":
 		switch r.op {
 		case "gte":
-			q.Set("with_runtime.gte", ftoa(r.nums[0]))
+			q.Set("with_runtime.gte", ftoa(max(1, r.nums[0])))
 		case "lte":
+			// Discover does not include runtimes in its response. Require a
+			// positive runtime upstream before trusting the comparison.
+			q.Set("with_runtime.gte", "1")
 			q.Set("with_runtime.lte", ftoa(r.nums[0]))
 		case "between":
-			q.Set("with_runtime.gte", ftoa(r.nums[0]))
+			q.Set("with_runtime.gte", ftoa(max(1, r.nums[0])))
 			q.Set("with_runtime.lte", ftoa(r.nums[1]))
 		default:
 			return false
@@ -1246,7 +1363,16 @@ func (s *Service) filterForUserWithStatuses(ctx context.Context, keys []core.Rat
 			exposure = f
 		}
 	}
-	if max == "" && !personal && exposure == nil && !allowedLibs {
+	var pluginAllowed map[core.RatingKey]bool
+	checkPlugins := user != nil && !user.IsOwner && s.pluginMemberAccess != nil
+	if checkPlugins {
+		_, pluginKeys := splitPluginKeys(keys)
+		checkPlugins = len(pluginKeys) > 0
+		if checkPlugins {
+			pluginAllowed, _ = s.pluginMemberAccess(ctx, user, pluginKeys)
+		}
+	}
+	if max == "" && !personal && exposure == nil && !allowedLibs && !checkPlugins {
 		return keys
 	}
 	var statuses map[core.RatingKey]core.WatchStatus
@@ -1257,6 +1383,7 @@ func (s *Service) filterForUserWithStatuses(ctx context.Context, keys []core.Rat
 			statuses = m
 		} else {
 			s.log.Debug("collections: watch state", "err", err)
+			return nil
 		}
 	}
 	if statuses == nil {
@@ -1266,7 +1393,7 @@ func (s *Service) filterForUserWithStatuses(ctx context.Context, keys []core.Rat
 	if allowedLibs {
 		allowedMovie = user.AllowsLibrary(core.LibraryMovies)
 		allowedShow = user.AllowsLibrary(core.LibraryShows)
-		if (!allowedMovie || !allowedShow) && s.librarySections != nil {
+		if s.librarySections != nil {
 			for id, typ := range s.librarySections(ctx) {
 				if !user.AllowsLibrary(core.LibraryID(id)) {
 					continue
@@ -1283,8 +1410,19 @@ func (s *Service) filterForUserWithStatuses(ctx context.Context, keys []core.Rat
 	ec := &evalCtx{now: s.now(), status: statuses}
 	out := make([]core.RatingKey, 0, len(keys))
 	for _, k := range keys {
+		var e *entry
+		if snap != nil {
+			e = snap.entries[k]
+		}
+		if k.IsPluginKey() && checkPlugins && !pluginAllowed[k] {
+			continue
+		}
 		if allowedLibs {
-			if k.Kind() == core.KindMovie {
+			if k.IsPluginKey() {
+				if !checkPlugins && (e == nil || e.libraryID == 0 || !user.AllowsLibrary(e.libraryID)) {
+					continue
+				}
+			} else if k.Kind() == core.KindMovie {
 				if !allowedMovie {
 					continue
 				}
@@ -1292,11 +1430,7 @@ func (s *Service) filterForUserWithStatuses(ctx context.Context, keys []core.Rat
 				continue
 			}
 		}
-		var e *entry
-		if snap != nil {
-			e = snap.entries[k]
-		}
-		if exposure != nil && e != nil {
+		if !k.IsPluginKey() && exposure != nil && e != nil {
 			t := e.card()
 			if exposure.Hidden(&t) {
 				continue

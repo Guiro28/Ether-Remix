@@ -71,6 +71,9 @@ type User = core.User
 // LibraryID names one library (built-ins 1 = Movies, 2 = TV Shows).
 type LibraryID = core.LibraryID
 
+// MaxPageRows caps the number of rows on a Home or library page.
+const MaxPageRows = core.MaxPageRows
+
 // The built-in libraries.
 const (
 	LibraryMovies = core.LibraryMovies
@@ -151,6 +154,7 @@ func SourceLabel(s Source) string { return core.SourceLabel(s) }
 // queries and read results through these aliases.
 type BrowseQuery = core.BrowseQuery
 type CreditFilter = core.CreditFilter
+type RowPresentation = core.RowPresentation
 type Filter = core.Filter
 type FilterGroup = core.FilterGroup
 type StringFilter = core.StringFilter
@@ -210,7 +214,12 @@ type RangeRepresentation = core.RangeRepresentation
 // a session's file may be fetched from, and the link it names. A playback without
 // the capability (a remote cluster, a fixture) simply relays.
 type DirectSourceLink = core.DirectSourceLink
-type DirectDeliverer = core.DirectDeliverer
+
+func NoteMediaRelay(playback Playback, sessionID, reason string) {
+	core.NoteMediaRelay(playback, sessionID, reason)
+}
+
+type MediaRedirector = core.MediaRedirector
 
 var WithRangeResponse = core.WithRangeResponse
 var IsGrantCredential = core.IsGrantCredential

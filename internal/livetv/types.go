@@ -380,6 +380,8 @@ type EventStreamRef struct {
 }
 
 type Programme struct {
+	guideArtworkSource string // set from the stored guide row, never from feed data
+
 	xmltvFacts       *xmlProgrammeFacts
 	BlockID          string `json:"blockId,omitempty"`
 	SourceID         string `json:"sourceId,omitempty"`
@@ -421,6 +423,10 @@ type Policy struct {
 	// Transcode forces IPTV compatibility conversion for this viewer on new tunes.
 	// It does not change channel settings or another viewer's playback.
 	Transcode bool `json:"transcode"`
+	// Record lets this viewer schedule recordings from their apps. The
+	// recordings use the viewer's own channel access and stream limit. The
+	// owner can always record.
+	Record bool `json:"record,omitempty"`
 	// Restricted limits the viewer to Channels (none when empty), private
 	// ones included. Unrestricted viewers see every public channel, including
 	// ones added later, plus the private channels in Granted; Channels is
@@ -506,6 +512,8 @@ type Options struct {
 	Kinds *KindRegistry
 	// Showcase adds and refreshes the shipped decade channels.
 	Showcase bool
+	// DVR supplies the recording settings. Nil turns scheduled recording off.
+	DVR func() DVRSettings
 }
 type SessionInfo struct {
 	ActiveSourceID   string                     `json:"activeSourceId,omitempty"`

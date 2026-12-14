@@ -23,8 +23,7 @@ func TestTemplateRefreshesLiveHome(t *testing.T) {
 		t.Fatal(e)
 	}
 	entries, _ := s.List(ctx)
-	a.Rows[0].Placement.Mode = core.PlacementPinned
-	a.Rows[0].Placement.Position = 1
+	a.Rows[0].Placement.Mode = core.PlacementHide
 	if _, e := h.e.SavePage(ctx, a); e != nil {
 		t.Fatal(e)
 	}
@@ -39,7 +38,7 @@ func TestTemplateRefreshesLiveHome(t *testing.T) {
 		t.Fatal(e)
 	}
 	got, _ = h.e.Page(ctx, core.PageHome)
-	if got.Rows[0].Placement.Mode != core.PlacementPinned {
+	if got.Rows[0].Placement.Mode != core.PlacementHide {
 		t.Fatal("undo failed")
 	}
 }

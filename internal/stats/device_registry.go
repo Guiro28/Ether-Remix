@@ -38,24 +38,26 @@ type deviceResult struct {
 	err    error
 }
 type deviceRegistry struct {
-	log       *slog.Logger
-	seeded    bool
-	db        *sql.DB
-	requests  chan deviceRequest
-	stop      chan struct{}
-	done      chan struct{}
-	once      sync.Once
-	closeOnce sync.Once
+	log          *slog.Logger
+	seeded       bool
+	db           *sql.DB
+	requests     chan deviceRequest
+	observed     chan func()
+	observerDone chan struct{}
+	stop         chan struct{}
+	done         chan struct{}
+	once         sync.Once
+	closeOnce    sync.Once
 }
 
 func newDeviceRegistry(db *sql.DB, log *slog.Logger) *deviceRegistry {
-	return &deviceRegistry{db: db, log: log, requests: make(chan deviceRequest, 64), stop: make(chan struct{}), done: make(chan struct{})}
+	return &deviceRegistry{db: db, log: log, requests: make(chan deviceRequest, 64), observed: make(chan func(), 64), observerDone: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
 }
 func (r *deviceRegistry) load() ([]Device, error) {
 	if err := r.seedHistory(); err != nil {
 		return nil, err
 	}
-	rows, err := r.db.Query(`SELECT id,client_identifier,name,platform,created_at FROM stats_device_registry ORDER BY id`)
+	rows, err := r.db.Query(`SELECT id,client_identifier,name,platform,created_at FROM stats_device_registry ORDER BY id LIMIT ?`, maxDevices)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +72,24 @@ func (r *deviceRegistry) load() ([]Device, error) {
 	}
 	return devices, rows.Err()
 }
-func (r *deviceRegistry) start() { r.once.Do(func() { go r.run() }) }
+func (r *deviceRegistry) start() {
+	r.once.Do(func() {
+		go r.run()
+		go r.runObservations()
+	})
+}
+
+func (r *deviceRegistry) runObservations() {
+	defer close(r.observerDone)
+	for {
+		select {
+		case <-r.stop:
+			return
+		case observe := <-r.observed:
+			observe()
+		}
+	}
+}
 func (r *deviceRegistry) allocate(device Device) (Device, error) {
 	r.start()
 	done := make(chan deviceResult, 1)
@@ -94,7 +113,7 @@ func (r *deviceRegistry) allocate(device Device) (Device, error) {
 }
 func (r *deviceRegistry) update(device Device) {
 	r.start()
-	// Caller owns Dashboard.devMu, so apply backpressure only to the bounded queue.
+	// Backpressure is limited to metadata writes for the same stripe.
 	select {
 	case r.requests <- deviceRequest{device: device}:
 	case <-r.stop:
@@ -105,7 +124,12 @@ func (r *deviceRegistry) close(ctx context.Context) error {
 	r.closeOnce.Do(func() { close(r.stop) })
 	select {
 	case <-r.done:
-		return nil
+		select {
+		case <-r.observerDone:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -171,7 +195,13 @@ func (r *deviceRegistry) apply(batch []deviceRequest) {
 				var id int64
 				err = tx.QueryRowContext(ctx, `UPDATE stats_device_registry_counter SET next_id=next_id+1 WHERE id=1 RETURNING next_id-1`).Scan(&id)
 				if err == nil {
-					err = tx.QueryRowContext(ctx, `INSERT INTO stats_device_registry(id,client_identifier,name,platform,created_at) VALUES(?,?,?,?,?) ON CONFLICT(client_identifier) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE stats_device_registry.name END,platform=CASE WHEN excluded.platform<>'' THEN excluded.platform ELSE stats_device_registry.platform END RETURNING id,client_identifier,name,platform,created_at`, id, d.ClientIdentifier, d.Name, d.Platform, d.CreatedAt).Scan(&d.ID, &d.ClientIdentifier, &d.Name, &d.Platform, &d.CreatedAt)
+					err = tx.QueryRowContext(ctx, `INSERT INTO stats_device_registry(id,client_identifier,name,platform,created_at) SELECT ?,?,?,?,?
+WHERE EXISTS (SELECT 1 FROM stats_device_registry WHERE client_identifier=?)
+   OR (SELECT COUNT(*) FROM stats_device_registry) < ?
+ON CONFLICT(client_identifier) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE stats_device_registry.name END,platform=CASE WHEN excluded.platform<>'' THEN excluded.platform ELSE stats_device_registry.platform END RETURNING id,client_identifier,name,platform,created_at`, id, d.ClientIdentifier, d.Name, d.Platform, d.CreatedAt, d.ClientIdentifier, maxDevices).Scan(&d.ID, &d.ClientIdentifier, &d.Name, &d.Platform, &d.CreatedAt)
+					if errors.Is(err, sql.ErrNoRows) {
+						d, err = Device{ID: 1}, nil
+					}
 				}
 			} else {
 				_, err = tx.ExecContext(ctx, `UPDATE stats_device_registry SET name=?,platform=?,created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END WHERE id=?`, d.Name, d.Platform, d.CreatedAt, d.ID)

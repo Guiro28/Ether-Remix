@@ -52,6 +52,7 @@ func (a *App) adoptMountedCache(cfg config.Config) config.Config {
 }
 
 func (a *App) configureCache(c config.Cache) {
+	a.memoryCache.SetBudget(c.MemoryBytes)
 	// Keep the active backend and its policy together until the node restarts.
 	if a.cache.Directory() != c.Dir || a.cache.Shared() != (c.Storage == "shared") {
 		return
@@ -74,12 +75,13 @@ func (a *App) cacheHandler() http.Handler {
 	mux := &route.Mux{}
 	a.registerWarmingControls(mux)
 	a.registerVaultAdmin(mux)
+	a.registerArtworkStorage(mux)
 	mux.HandleFunc("POST /clear-all", func(w http.ResponseWriter, r *http.Request) {
 		if len(a.playback.Sessions()) > 0 || len(a.playback.RemoteSessions(r.Context())) > 0 {
 			cacheConflict(w)
 			return
 		}
-		var freed int64
+		freed := a.memoryCache.Clear()
 		complete := true
 		pins := a.cache.Pins()
 		for _, release := range a.cache.Releases() {
@@ -129,8 +131,10 @@ func (a *App) cacheHandler() http.Handler {
 		switch {
 		case errors.Is(err, blobcache.ErrNotFound):
 			http.NotFound(w, r)
+		case errors.Is(err, blobcache.ErrFileRetained):
+			cacheActionConflict(w, "cache_file_retained", "This file contains saved data and cannot be cleared from the cache.")
 		case errors.Is(err, blobcache.ErrFileInUse):
-			http.Error(w, "File is in use", http.StatusConflict)
+			cacheActionConflict(w, "cache_file_in_use", "This file is being played or cached right now. Try again when it is finished.")
 		case err != nil:
 			http.Error(w, "Could not clear file", http.StatusInternalServerError)
 		default:
@@ -263,7 +267,7 @@ func (a *App) cacheHandler() http.Handler {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "memory": a.memoryCache.Stats(), "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
 		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
@@ -271,7 +275,7 @@ func (a *App) cacheHandler() http.Handler {
 		}
 		cfg := a.runningCacheConfig()
 		if cfg.DisableSpeculation || cfg.Mode == "off" || !cfg.KeepInProgressWarm {
-			http.Error(w, "Enable resume warming first", http.StatusConflict)
+			cacheActionConflict(w, "cache_resume_warming_disabled", "Enable resume warming first.")
 			return
 		}
 		a.prefetch.WarmNow()
@@ -451,7 +455,9 @@ func clearMessage(block, shared, cleared bool) string {
 }
 
 func cacheConflict(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusConflict)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "playback_active", "message": "Stop active or paused playback before clearing this release."}})
+	cacheActionConflict(w, "playback_active", "Stop playback before clearing the cache.")
+}
+
+func cacheActionConflict(w http.ResponseWriter, code, message string) {
+	libJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }

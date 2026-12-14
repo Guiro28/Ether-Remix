@@ -159,7 +159,10 @@ func (r *release) fetchPar2(ctx context.Context, prio core.Priority, fo fetchOpt
 		}
 		data = append(data, s.data...)
 	}
-	set, err := par2.Parse(data)
+	set, err := par2.ParseContext(ctx, data)
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	if err != nil {
 		if final {
 			r.e.par2Failed.Add(1)
@@ -206,8 +209,7 @@ func (b *builder) nameFromPar2(pf *postedFile, f *par2.File) bool {
 	if pf.Name() != name {
 		b.e.par2Named.Add(1)
 	}
-	b.rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = name, info, nzb.IsObfuscated(name) })
-	pf.setName(name)
+	b.rel.identifyFile(pf, name, info, nzb.IsObfuscated(name))
 	if !pf.SizeKnown() && f.Length > 0 {
 		pf.setAssumed(f.Length)
 	}

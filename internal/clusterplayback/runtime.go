@@ -65,6 +65,7 @@ type Options struct {
 	Encoder         core.OwnedTranscoder
 	Decide          func(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision
 	Hardware        core.HWAccel
+	HardwareFunc    func() core.HWAccel
 	Capacity        int
 	ClockSkew       time.Duration
 	ClockBoundKnown bool
@@ -306,10 +307,7 @@ func (r *Runtime) Close() error {
 		r.Stop(id)
 	}
 	for _, x := range inputs {
-		x.cancel()
-		_ = x.gateway.Close()
-		<-x.done
-		x.client.Close()
+		x.close()
 	}
 	return nil
 }

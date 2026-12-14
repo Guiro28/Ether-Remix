@@ -1,4 +1,5 @@
 import { AudiobookReader } from "../../pse/audiobook/AudiobookReader";
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { Button, toast } from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
 import { Drawer } from "../../components/Drawer";
@@ -93,7 +94,7 @@ export function PluginItemDrawer({
         <div className="flex min-w-0 flex-col gap-5">
           <div className="plugin-item-head">
             {artUrl(item) ? (
-              <img className="plugin-item-art" src={artUrl(item)} alt="" loading="lazy" />
+              <ConsoleImage className="plugin-item-art" src={artUrl(item)} alt="" loading="lazy" />
             ) : null}
             <div>
               <p className="text-sm text-fg-muted">

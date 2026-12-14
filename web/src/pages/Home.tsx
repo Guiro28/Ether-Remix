@@ -1,3 +1,4 @@
+import { Workspace } from "../components/workspace";
 import { PanelSlots } from "../viewspec/slots/Slots";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import {
@@ -48,9 +49,21 @@ import { api } from "../lib/api";
 import { MusicActivity } from "../pse/MusicActivity"; // PSE-HOOK: voir docs/pse/FORK.fr.md
 import type { ActivityDay, RowInsight, Viewer } from "../lib/contract";
 import { fixed, formatNumber, formatPercent, formatRate, relativeTime } from "../lib/format";
-import { channelLabel, isPausedSession, type HealthItem, type NowPlaying } from "../lib/health";
+import {
+  channelLabel,
+  isPausedSession,
+  isPlayingSession,
+  reservationLabel,
+  type HealthItem,
+  type NowPlaying,
+} from "../lib/health";
 import { useAsync, useInterval } from "../lib/hooks";
-import { fetchLiveSessions, useLiveSessionsRefresh, useSessionsChanged } from "../lib/sessions";
+import {
+  fetchLiveSessions,
+  useLiveSessionProgress,
+  useLiveSessionsRefresh,
+  useSessionsChanged,
+} from "../lib/sessions";
 import { useTitle } from "../lib/titles";
 import type { EtherConfig } from "../lib/types";
 import { useLocale } from "../i18n/react";
@@ -193,49 +206,53 @@ export default function Home() {
   useSessionsChanged(reloadSlow);
   useInterval(reloadSlow, OVERVIEW_POLL_MS);
   const [playId, openPlay] = usePlayParam();
-  const sessions = live.data ?? [];
+  const sessions = useLiveSessionProgress(live.data ?? []);
   const activeSession = playId ? (sessions.find((s) => (s.id || s.key) === playId) ?? null) : null;
   const hw = dashboard?.sections.hwaccel as
     { hwaccel?: { name?: string }; ffmpeg?: string; error?: string } | undefined;
 
   return (
-    <div className="@container flex min-h-0 flex-1 flex-col">
-      <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
-        <div className="reveal mx-auto flex w-full max-w-(--breakpoint-2xl) flex-col gap-4 p-4 sm:p-6 @5xl:h-full @5xl:min-h-[41rem] @5xl:max-w-none">
-          <h1 className="sr-only">{t("Overview")}</h1>
-          {!boot.setupComplete ? <SetupNotice /> : <GettingStarted sessions={sessions} />}
-          {dashboardError && !dashboard ? (
-            <div className="shrink-0">
-              <ErrorPanel error={dashboardError} onRetry={() => void refreshDashboard()} />
-            </div>
-          ) : null}
+    <Workspace title={t("Overview")}>
+      <div className="@container flex min-h-0 flex-1 flex-col">
+        <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
+          <div className="reveal mx-auto flex w-full max-w-(--breakpoint-2xl) flex-col gap-4 p-4 sm:p-6 @5xl:h-full @5xl:min-h-[41rem] @5xl:max-w-none">
+            {!boot.setupComplete ? <SetupNotice /> : <GettingStarted sessions={sessions} />}
+            {dashboardError && !dashboard ? (
+              <div className="shrink-0">
+                <ErrorPanel error={dashboardError} onRetry={() => void refreshDashboard()} />
+              </div>
+            ) : null}
 
-          <div className="grid items-start gap-4 @3xl:grid-cols-2 @5xl:min-h-0 @5xl:flex-1 @5xl:grid-cols-12 @5xl:grid-rows-[minmax(0,1fr)] @5xl:items-stretch">
-            <div className="flex min-h-0 min-w-0 flex-col gap-4 @3xl:col-span-2 @5xl:col-span-5">
-              <NowPlayingPanel
-                loading={!live.data && !live.error}
-                error={live.data ? null : live.error}
-                onRetry={() => void live.reload()}
-                sessions={sessions}
-                onSelect={openPlay}
-              />
-              <MusicActivity className="shrink-0" />
-              <ActivityPanel state={activity} className="@5xl:min-h-72 @5xl:flex-1 @5xl:basis-0" />
-            </div>
-            <ServerPanel hwaccel={hw?.hwaccel?.name} className="@5xl:col-span-4" />
-            <div className="flex min-h-0 min-w-0 flex-col gap-4 @5xl:col-span-3">
-              <HealthPanel loading={!dashboard} items={health} verdict={verdict} />
-              <RowsPanel state={rows} className="@5xl:min-h-56 @5xl:flex-1 @5xl:basis-0" />
+            <div className="grid items-start gap-4 @3xl:grid-cols-2 @5xl:min-h-0 @5xl:flex-1 @5xl:grid-cols-12 @5xl:grid-rows-[minmax(0,1fr)] @5xl:items-stretch">
+              <div className="flex min-h-0 min-w-0 flex-col gap-4 @3xl:col-span-2 @5xl:col-span-5">
+                <NowPlayingPanel
+                  loading={!live.data && !live.error}
+                  error={live.data ? null : live.error}
+                  onRetry={() => void live.reload()}
+                  sessions={sessions}
+                  onSelect={openPlay}
+                />
+                <MusicActivity className="shrink-0" />
+              <ActivityPanel
+                  state={activity}
+                  className="@5xl:min-h-72 @5xl:flex-1 @5xl:basis-0"
+                />
+              </div>
+              <ServerPanel hwaccel={hw?.hwaccel?.name} className="@5xl:col-span-4" />
+              <div className="flex min-h-0 min-w-0 flex-col gap-4 @5xl:col-span-3">
+                <HealthPanel loading={!dashboard} items={health} verdict={verdict} />
+                <RowsPanel state={rows} className="@5xl:min-h-56 @5xl:flex-1 @5xl:basis-0" />
+              </div>
             </div>
           </div>
+          {/* Plugin panels sit below the fold so the built-in view always fits. */}
+          <div className="mx-auto w-full max-w-(--breakpoint-2xl) px-4 pb-4 empty:hidden sm:px-6 sm:pb-6 @5xl:max-w-none">
+            <PanelSlots slot="dashboard.panel" />
+          </div>
         </div>
-        {/* Plugin panels sit below the fold so the built-in view always fits. */}
-        <div className="mx-auto w-full max-w-(--breakpoint-2xl) px-4 pb-4 empty:hidden sm:px-6 sm:pb-6 @5xl:max-w-none">
-          <PanelSlots slot="dashboard.panel" />
-        </div>
+        <PlayDrawer id={playId} session={activeSession} onClose={() => openPlay(null)} />
       </div>
-      <PlayDrawer id={playId} session={activeSession} onClose={() => openPlay(null)} />
-    </div>
+    </Workspace>
   );
 }
 
@@ -254,8 +271,8 @@ function NowPlayingPanel({
   onSelect: (id: string) => void;
   className?: string;
 }) {
-  const activeSessions = sessions.filter((s) => !isPausedSession(s));
-  const pausedCount = sessions.length - activeSessions.length;
+  const activeSessions = sessions.filter(isPlayingSession);
+  const pausedCount = sessions.filter(isPausedSession).length;
   const total = activeSessions.reduce((n, s) => n + s.speedBps, 0);
   return (
     <DashboardPanel
@@ -285,12 +302,7 @@ function NowPlayingPanel({
       ) : error ? (
         <ErrorPanel error={error} onRetry={onRetry} />
       ) : sessions.length === 0 ? (
-        <EmptyState
-          icon={<MonitorPlay />}
-          title={t("Nothing playing")}
-          description={t("Streams appear here when someone presses play.")}
-          className="py-6"
-        />
+        <EmptyState icon={<MonitorPlay />} title={t("Nothing playing")} className="py-6" />
       ) : (
         <ul className="space-y-3">
           {sessions.map((s) => (
@@ -346,13 +358,14 @@ function SessionCard({ s, onOpen }: { s: NowPlaying; onOpen: () => void }) {
               variant={s.decision === "transcode" ? "warning" : "success"}
               title={s.decisionReason || undefined}
             >
-              {s.decision === "transcode"
-                ? t("Transcoding")
-                : s.decision === "copy"
-                  ? t("Direct stream")
-                  : s.decision
-                    ? t("Direct play")
-                    : t("Starting")}
+              {reservationLabel(s) ||
+                (s.decision === "transcode"
+                  ? t("Transcoding")
+                  : s.decision === "copy"
+                    ? t("Direct stream")
+                    : s.decision
+                      ? t("Direct play")
+                      : t("Starting"))}
             </Badge>
             {s.origin ? <Badge variant="secondary">{s.origin}</Badge> : null}
             {s.remote ? <Badge variant="info">{t("Remote")}</Badge> : null}
@@ -652,12 +665,7 @@ function ActivityPanel({
           {error ? (
             <ErrorPanel error={error} onRetry={() => void state.reload()} />
           ) : days.length === 0 ? (
-            <EmptyState
-              icon={<Activity />}
-              title={t("No plays yet")}
-              description={t("Activity appears after the first title is watched.")}
-              className="py-6"
-            />
+            <EmptyState icon={<Activity />} title={t("No plays yet")} className="py-6" />
           ) : asTable ? (
             <Table containerClassName="overflow-visible rounded-none border-0 shadow-none @5xl:min-h-0 @5xl:flex-1 @5xl:overflow-y-auto">
               <TableHeader className="sticky top-0 z-10 bg-surface">
@@ -721,7 +729,7 @@ function RowsPanel({
       bodyClassName="flex flex-col"
       actions={
         <Link to="/recommendations" className="text-xs font-medium text-primary hover:underline">
-          {t("Open Home screens")}
+          {t("Open Home Screens")}
         </Link>
       }
     >
@@ -730,12 +738,7 @@ function RowsPanel({
       ) : state.loading && !state.data ? (
         <LoadingRows rows={4} />
       ) : rows.length === 0 ? (
-        <EmptyState
-          icon={<Film />}
-          title={t("No row data yet")}
-          description={t("Play a title to see it here.")}
-          className="py-6"
-        />
+        <EmptyState icon={<Film />} title={t("No row data yet")} className="py-6" />
       ) : (
         // Fitted to the window, the list shows as many whole rows as there is
         // room for: a row that would be cut off wraps out of sight instead.

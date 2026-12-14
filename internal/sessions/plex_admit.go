@@ -24,11 +24,12 @@ func validPlexTranscodeID(id string) bool {
 	return true
 }
 
-func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest, admit func(context.Context) (PlanAdmission, error)) (frontend.PlayPlan, error) {
+func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest, admit func(context.Context) (PlanAdmission, error)) (plan frontend.PlayPlan, planErr error) {
 	requested := b.deps.Now()
 	if !validPlexTranscodeID(req.Intent.ClientSessionID) || req.Device.ID == "" || req.Item == 0 || req.Viewer == nil {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
+	defer func() { b.reportPlaybackFailure(ctx, "plan", req, nil, planErr, requested) }()
 	b.mu.Lock()
 	closed := b.closed
 	b.mu.Unlock()
@@ -47,7 +48,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	req.Viewer = confirmed
 	if !b.reservePlan(req.Viewer.ID) {
 		req.Caps.Protocol = req.Protocol
-		b.recordPlanLimit(req.Viewer, &core.Title{Key: req.Item}, req.Caps, requested)
+		b.recordPlanLimit(ctx, req.Viewer, &core.Title{Key: req.Item}, req.Caps, requested)
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
 	defer b.releasePlanReservation(req.Viewer.ID)
@@ -173,14 +174,17 @@ func (b *Broker) reusePlexSession(_ context.Context, v *core.Viewer, req fronten
 		b.mu.Unlock()
 		return frontend.Session{}, false, core.ErrUnauthorized
 	}
-	var stopID string
+	stopID := old.playID
 	var stop bool
 	if old.playID == ps.ID {
 		b.mu.Unlock()
 		b.releasePlanSource(ps.ID, p.pinned)
 	} else {
+		if scoped, ok := b.deps.Playback.(core.SurfaceScopedPlayback); ok && !scoped.MarkSurfaceOpened(ps.ID) {
+			b.mu.Unlock()
+			return frontend.Session{}, false, core.ErrNotAvailable
+		}
 		stop = b.releaseSessionSourceLocked(old.playID)
-		stopID = old.playID
 		old.playID = ps.ID
 		b.transferPlanSourceLocked(ps.ID)
 		b.mu.Unlock()
@@ -195,6 +199,14 @@ func (b *Broker) reusePlexSession(_ context.Context, v *core.Viewer, req fronten
 		return frontend.Session{}, true, core.ErrNotAvailable
 	}
 	current.playID = ps.ID
+	playerChanged := current.playbackID != p.request.Intent.PlaybackID
+	restarted := stopID != ps.ID || playerChanged || current.decision.Kind != p.decision.Kind
+	if playerChanged {
+		b.releaseIndependentPlayer(current)
+	}
+	if restarted {
+		current.confirmedPlayback = false
+	}
 	current.playbackID = p.request.Intent.PlaybackID
 	current.decision = p.decision
 	current.versionAdmission = p.versionAdmission
@@ -205,7 +217,11 @@ func (b *Broker) reusePlexSession(_ context.Context, v *core.Viewer, req fronten
 	b.bindings.Put(&Binding[frontend.PlayIntent]{ID: id, UserID: v.ID, ClientID: current.clientID, Key: current.public.Item, PlayID: ps.ID, PlaybackID: current.playbackID, Requested: p.request.Intent, Decision: p.decision, Info: ps.Info, Caps: current.caps, Opts: current.opts, UpdatedAt: b.deps.Now()})
 	b.owners.BindFor("broker", v.ID, current.clientID, current.public.Item, current.playbackID, ps.ID, true, b.deps.Now())
 	pub := current.public
+	replacement := *current
 	b.mu.Unlock()
+	if restarted {
+		b.retireAbandonedSources(&replacement, b.deps.Now())
+	}
 	return pub, true, nil
 }
 
@@ -330,8 +346,7 @@ func (b *Broker) StopProtocol(ctx context.Context, protocol frontend.Protocol) e
 	b.mu.Lock()
 	for id, s := range b.previews {
 		if s.public.Protocol == protocol {
-			s.cancel()
-			delete(b.previews, id)
+			b.retirePreviewLocked(id, s)
 		}
 	}
 	var sessionIDs, planIDs []string

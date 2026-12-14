@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"golang.org/x/text/language"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -219,9 +220,29 @@ func (s *Server) burnOnlyShownSubtitle(pr *Request, p *playRequest, info fronten
 			return
 		}
 	}
-	s.log.Info("subtitle not burned: the client was not shown it selected", "key", p.key, "client", pr.ClientID, "codec", st.Codec, "language", st.Language)
+	s.log.Debug("subtitle not burned: the client was not shown it selected", "key", p.key, "client", pr.ClientID,
+		"session", p.sessionID, "streamIndex", st.Index, "codec", st.Codec, "language", st.Language, "title", st.Title, "forced", st.Forced)
 	p.subSel, p.subSet, p.subStream = -1, true, nil
 	p.opts.SubtitleStream = -1
+}
+
+func (s *Server) logSubtitlePlan(pr *Request, p *playRequest, ps *frontend.PlaySession, dec frontend.Decision, pos int, reason string) {
+	if !s.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	release := ""
+	if ps.Resolution != nil {
+		release = ps.Resolution.Release.ID
+	}
+	fields := []any{"key", p.key, "client", pr.ClientID, "session", p.sessionID, "playID", ps.ID, "release", release, "estimated", ps.Info.Estimated,
+		"reason", reason, "clientRequest", p.subtitles, "container", dec.Container, "protocol", p.protocol,
+		"decision", dec.Kind, "encoderStreamIndex", dec.SubtitleStream, "burn", dec.BurnSubtitles}
+	if pos >= 0 {
+		st := ps.Info.Streams[pos]
+		fields = append(fields, "streamIndex", st.Index, "codec", st.Codec, "language", st.Language, "title", st.Title,
+			"forced", st.Forced, "external", st.External)
+	}
+	s.log.Debug("Plex subtitle plan", fields...)
 }
 
 // resolvePlaySelection is resolveSelection for a play request.
@@ -275,7 +296,7 @@ func (s *Server) subtitleTitle(r *http.Request) (*frontend.Title, bool) {
 		return nil, false
 	}
 	t, err := s.catalog().Get(r.Context(), keys[0])
-	if err != nil || t == nil || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
+	if err != nil || t == nil || !s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), t) {
 		return nil, false
 	}
 	return t, true
@@ -570,10 +591,15 @@ func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
-	if s.Closed() {
+	s.subtitleAdmissionMu.Lock()
+	if s.subtitleAdmissionClosed || s.Closed() {
+		s.subtitleAdmissionMu.Unlock()
 		writeHTTPError(w, http.StatusServiceUnavailable)
 		return
 	}
+	s.wg.Add(1)
+	s.subtitleAdmissionMu.Unlock()
+	defer s.wg.Done()
 	if err := s.recordManualSubtitle(r.Context(), pr.User.ID, t.Key, true); err != nil {
 		writeHTTPError(w, http.StatusServiceUnavailable)
 		return
@@ -848,7 +874,7 @@ func (s *Server) handleTranscodeSubtitles(w http.ResponseWriter, r *http.Request
 		return
 	}
 	title, err := s.catalog().Get(r.Context(), entry.key)
-	if err != nil || !s.visibleTitle(r.Context(), pr.User, title) {
+	if err != nil || !s.visibleOrWatchlistTitle(r.Context(), pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -1450,6 +1476,8 @@ func (s *Server) writeEmbeddedSubtitle(w http.ResponseWriter, r *http.Request, p
 		if ps, ok := s.playback().Session(playID); ok && ps != nil && ps.ViewOffset != nil {
 			from = time.Duration(*ps.ViewOffset) * time.Millisecond
 		}
+		s.log.Debug("Plex embedded subtitle served from playback cues", "playID", playID, "streamIndex", st.Index,
+			"codec", st.Codec, "format", format, "offset", from)
 		s.serveCueSubtitle(w, r, source, st.Index, playID, from, format, matroska)
 		return true
 	}
@@ -1461,6 +1489,8 @@ func (s *Server) writeEmbeddedSubtitle(w http.ResponseWriter, r *http.Request, p
 	done := make(chan extracted, 1)
 	go func() {
 		body, actual, ok := s.extractEmbeddedSubtitle(r.Context(), playID, st, format)
+		s.log.Debug("Plex embedded subtitle extraction finished", "playID", playID, "streamIndex", st.Index,
+			"codec", st.Codec, "format", format, "bytes", len(body), "success", ok, "cancelled", r.Context().Err() != nil)
 		done <- extracted{body, actual, ok}
 	}()
 	finish := func(got extracted) []byte {

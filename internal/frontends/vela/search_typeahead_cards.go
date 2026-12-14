@@ -2,10 +2,10 @@ package vela
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 func typeAheadImageKinds(title frontend.Title) []string {
@@ -31,7 +31,7 @@ func (i *instance) typeAheadArtwork(r *http.Request, v *frontend.Viewer, token s
 	// signer can reuse their policy facts and still checks artwork policy.
 	ctx := frontend.WithArtworkRows(frontend.WithoutArtworkMetadata(r.Context()))
 	for _, title := range titles {
-		if !title.Key.IsPluginKey() {
+		if !title.Key.IsPluginKey() && !title.Key.IsLocalPersonalKey() {
 			frontend.ArtworkRowsFrom(ctx).Put(title)
 		}
 	}
@@ -97,8 +97,12 @@ func (i *instance) typeAheadCards(r *http.Request, v *frontend.Viewer, token str
 		if name := names[videoShowKey(title)]; name != "" && videoShowName(title) == "" {
 			title.ShowTitle = name
 		}
-		card := titleWireForRegions(title, regions)
-		delete(card, "summary")
+		card := i.titleWithRelease(r, title, regions)
+		if summary := card["summary"].(string); summary != title.Summary {
+			card["summary"], _, _ = strings.Cut(summary, "\n\n")
+		} else {
+			delete(card, "summary")
+		}
 		delete(card, "genres")
 		if media, ok := card["media"].(object); ok {
 			small := object{"class": media["class"], "role": media["role"]}
@@ -106,9 +110,6 @@ func (i *instance) typeAheadCards(r *http.Request, v *frontend.Viewer, token str
 				small["parents"] = parents
 			}
 			card["media"] = small
-		}
-		if title.Type == frontend.TypeEpisode && title.ParentKey != 0 && title.ParentKey.Kind() == frontend.KindSeason {
-			card["seasonId"] = ids.RatingKeyGUID(title.ParentKey)
 		}
 		card["watch"] = watchWire(watch[title.Key])
 		card["artwork"] = typeAheadPrimaryArtwork(title, art[title.Key])

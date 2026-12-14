@@ -185,6 +185,12 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 			s.mu.Unlock()
 			return false
 		}
+		if failed && start > written {
+			p.mu.Unlock()
+			s.mu.Unlock()
+			s.rejectProgressiveRange(w, start, written, done)
+			return true
+		}
 		replay = failed || start < written-progressiveWindow
 		if replay {
 			active := len(p.readers) > 0
@@ -368,13 +374,14 @@ func (s *httpSession) runProgressiveMux(p *progressiveMux, req core.HLSRequest) 
 	if err != nil {
 		return err
 	}
+	hw := s.hardware()
 	spec := runSpec{
 		Input: req.InputURL, InputHeaders: req.InputHeaders, InputScopeHeaders: scope,
 		CopyTimestamps: req.CopyTimestamps, Info: req.Info, Decision: req.Decision,
-		Start: req.StartOffset, Features: s.m.feat, Protocol: core.ProtocolHTTP, InputTimeout: s.m.opts.stallTimeout,
+		Start: req.StartOffset, Features: hw.feat, Protocol: core.ProtocolHTTP, InputTimeout: s.m.opts.stallTimeout,
 	}
 	if needsCopyKeyframe(spec) {
-		spec.SeekFrom, spec.HasSeekFrom = s.m.copyKeyframeBefore(p.ctx, spec)
+		spec.SeekFrom, spec.HasSeekFrom = s.m.copyKeyframeBeforeFor(p.ctx, hw.ffprobe, spec)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		err = s.runProgressiveMuxAttempt(p, spec)
@@ -413,8 +420,8 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 	defer work[1].finish()
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
-	proc, err := s.m.runner.Start(Command{
-		Path: s.m.ffmpeg, Args: buildArgs(spec), Stdout: progressiveMuxWriter{p, ctx}, Background: true,
+	proc, err := startHardwareCommand(ctx, s.m.runner, Command{
+		Path: s.hardware().ffmpeg, Args: buildArgs(spec), hardwareLoad: spec.hardwareLoad(), hardwareDevice: spec.Accel.Device, Stdout: progressiveMuxWriter{p, ctx}, Background: true,
 	})
 	if err != nil {
 		work[2].finish()
@@ -442,6 +449,7 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 			empty := p.written == 0
 			p.mu.Unlock()
 			if empty {
+				coolDownHardwareProcess(proc)
 				cancel()
 				proc.Stop()
 				return errors.New("transcode: HTTP startup stalled")

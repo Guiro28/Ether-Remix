@@ -696,6 +696,9 @@ func TestPMSServerValidation(t *testing.T) {
 	if _, err := h.svc.Update(h.ctx, srv.ID, "Renamed", srv.URL, ""); err != nil {
 		t.Fatalf("update keeping token: %v", err)
 	}
+	if _, err := h.svc.Update(h.ctx, srv.ID, "Moved", "https://plex.example.test", ""); !errors.Is(err, ErrPMSAddressNeedsToken) {
+		t.Fatalf("update address without token: %v", err)
+	}
 	accts, err := h.svc.Accounts(h.ctx, srv.ID)
 	if err != nil || len(accts) != 2 { // the unnamed id 0 row is not a person
 		t.Fatalf("accounts = %+v, %v", accts, err)
@@ -1020,5 +1023,34 @@ func TestPMSStepAsideSyncAndToggle(t *testing.T) {
 	}
 	if updated.StepAside || !h.svc.Held().Empty() {
 		t.Fatalf("stepAside not cleared: srv=%+v held=%+v", updated, h.svc.Held())
+	}
+}
+
+func TestSendOnlyResumeFollowsReplacedPMSItem(t *testing.T) {
+	h := newPMSHarness(t)
+	pms, _ := h.server("replacement", 100, pmsSend)
+	play := func(offset time.Duration) {
+		t.Helper()
+		h.clock.Add(time.Minute)
+		if err := h.st.Progress(h.ctx, pmsViewer, movieA, offset, 90*time.Minute, "stopped"); err != nil {
+			t.Fatal(err)
+		}
+		h.pass()
+	}
+	play(10 * time.Minute)
+	pms.takeWrites()
+	pms.mu.Lock()
+	replacement := pms.items[101]
+	delete(pms.items, 101)
+	replacement.RatingKey = 901
+	pms.items[901] = replacement
+	pms.mu.Unlock()
+
+	play(20 * time.Minute)
+	pms.mu.Lock()
+	got := pms.stateLocked(1, 901).ViewOffset
+	pms.mu.Unlock()
+	if int64(got) != (20 * time.Minute).Milliseconds() {
+		t.Fatalf("replacement has resume %d ms, want 1200000 ms", got)
 	}
 }

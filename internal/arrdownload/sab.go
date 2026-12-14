@@ -38,7 +38,7 @@ func (h Handler) sab(w http.ResponseWriter, r *http.Request, c Connection) {
 		respond(w, map[string]any{"status": map[string]any{"complete_dir": c.Path}})
 	case "queue", "history":
 		if r.Form.Get("name") == "delete" {
-			err = h.Backend.Delete(r.Context(), c, core.ProtocolUsenet, strings.Split(r.Form.Get("value"), ","), true)
+			err = h.Backend.Delete(r.Context(), c, core.ProtocolUsenet, strings.Split(r.Form.Get("value"), ","), r.Form.Get("del_files") == "1" || strings.EqualFold(r.Form.Get("del_files"), "true"))
 			if err == nil {
 				respond(w, map[string]bool{"status": true})
 			}
@@ -49,7 +49,11 @@ func (h Handler) sab(w http.ResponseWriter, r *http.Request, c Connection) {
 		g := Grab{Protocol: core.ProtocolUsenet, Category: r.Form.Get("cat")}
 		g.Name = r.Form.Get("nzbname")
 		if mode == "addfile" {
-			g.Name, g.Data, err = upload(r, "name")
+			var filename string
+			filename, g.Data, err = upload(r, "name")
+			if g.Name == "" {
+				g.Name = filename
+			}
 		} else {
 			g.URL = r.Form.Get("name")
 		}

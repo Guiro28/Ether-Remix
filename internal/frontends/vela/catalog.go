@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -93,6 +94,11 @@ func titleWireForRegions(t frontend.Title, regions []string) object {
 			out["ratingCountry"] = country
 		}
 	}
+	if kind == "episode" {
+		if season := episodeSeasonKey(t); season != 0 {
+			out["seasonId"] = ids.RatingKeyGUID(season)
+		}
+	}
 	if !nonVideoMedia(t) {
 		showKey := videoShowKey(t)
 		if showKey != 0 {
@@ -125,6 +131,27 @@ func titleWireForRegions(t frontend.Title, regions []string) object {
 	}
 	return out
 }
+
+func episodeSeasonKey(t frontend.Title) frontend.RatingKey {
+	if t.ParentKey.Kind() == frontend.KindSeason {
+		return t.ParentKey
+	}
+	if t.Key.Kind() == frontend.KindEpisode {
+		return t.Key.Parent()
+	}
+	return 0
+}
+
+func (i *instance) titleWithRelease(r *http.Request, t frontend.Title, regions []string) object {
+	item := titleWireForRegions(t, regions)
+	summary, future := i.host.ReleaseSummary(r.Context(), t, i.serverNow(), requestDevice(r).Language)
+	item["summary"] = summary
+	if !future.IsZero() {
+		item["airDate"] = future.Format("2006-01-02")
+	}
+	return item
+}
+
 func watchWire(s frontend.WatchStatus) object {
 	out := object{
 		"positionSeconds": s.ViewOffset.Seconds(),
@@ -190,7 +217,7 @@ func (i *instance) titles(r *http.Request, v *frontend.Viewer, token string, ts 
 	if err != nil {
 		return nil, err
 	}
-	return i.titlesWithUserData(r, v, token, ts, states)
+	return i.titlesWithUserData(r, v, token, ts, states, false)
 }
 
 // Detail already owns the watch/favorite/watchlist state. Do not load it again
@@ -203,7 +230,7 @@ func (i *instance) titleArtworkBatch(r *http.Request, v *frontend.Viewer, token 
 	kinds := []string{frontend.ImagePoster, frontend.ImageBackdrop, frontend.ImageStill}
 	hasLandscape := false
 	for _, title := range ts {
-		if title.LandscapeCard && title.Key.IsPluginKey() {
+		if title.LandscapeCard && (title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey()) {
 			hasLandscape = true
 			break
 		}
@@ -305,7 +332,7 @@ func (i *instance) titleArtworkBatch(r *http.Request, v *frontend.Viewer, token 
 	return art, nil
 }
 
-func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token string, ts []frontend.Title, states map[frontend.RatingKey]frontend.WatchStatus) ([]object, error) {
+func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token string, ts []frontend.Title, states map[frontend.RatingKey]frontend.WatchStatus, detail bool) ([]object, error) {
 	art, err := i.titleArtworkBatch(r, v, token, ts)
 	if err != nil {
 		return nil, err
@@ -317,6 +344,7 @@ func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token
 	showNames := i.resolveShowNames(r, v, ts)
 	regions := i.preferredRatingRegions(r)
 	loud := i.pageLoudness(r, ts)
+	r, resumes := i.pageClientResumes(r, v, ts)
 	out := []object{}
 	showFavorites := i.offersFavorites()
 	for _, t := range ts {
@@ -325,9 +353,15 @@ func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token
 				t.ShowTitle = name
 			}
 		}
-		item := titleWireForRegions(t, regions)
-		i.projectClientResume(r, v, token, t.Key, item)
-		i.projectDisc(item, v.ID, t.Key)
+		item := i.titleWithRelease(r, t, regions)
+		if resume, ok := resumes[t.Key]; ok {
+			i.projectClientResume(r, token, t.Key, item, resume)
+		}
+		if detail {
+			i.projectDiscVersion(r, item, v, t, true)
+		} else {
+			i.projectCachedDisc(r, item, v, t)
+		}
 		if l, ok := loud[t.Key]; ok {
 			if media, ok := item["media"].(object); ok {
 				media["loudness"] = loudnessWire(l)
@@ -561,6 +595,10 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 		}
 	}
 	libraryID := r.URL.Query().Get("libraryId")
+	tab := strings.TrimSpace(r.URL.Query().Get("tab"))
+	if tab != "" && (placement != frontend.PlacementLibrary || libraryID == "") {
+		return nil, false, frontend.ErrInvalidPreferences
+	}
 	var matched *frontend.View
 	if placement == frontend.PlacementLibrary && libraryID != "" {
 		visibleViews, err := i.host.Experience.Views(r.Context(), v)
@@ -569,7 +607,16 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 		}
 		for idx := range visibleViews {
 			if visibleViews[idx].ID == libraryID {
-				matched = &visibleViews[idx]
+				view := visibleViews[idx]
+				activeTab, err := libraryRowsTab(view, tab)
+				if err != nil {
+					return nil, false, err
+				}
+				if activeTab != nil {
+					tab = activeTab.ID
+				}
+				view = rowsTabView(view, activeTab)
+				matched = &view
 				break
 			}
 		}
@@ -605,13 +652,20 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 	var rowLeases map[string]rowLease
 	var excludedHeroes []string
 	outerMore := false
+	// Home and library row lists have no default cap. An explicit wire
+	// limit still bounds the response a client requested.
+	rowLimit := 0
+	requestedLimit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if placement == frontend.PlacementDetail || requestedLimit > 0 {
+		rowLimit = limit(r)
+	}
 	settings, _ := i.velaSettings()
 	showFavorites, showPlaylists := offersFavorites(settings), offersPlaylists(settings)
 	hideRow := func(kind string, purpose frontend.RowPurpose) bool {
 		return !RowOffered(settings, kind, purpose)
 	}
 	views, hasViews := i.host.Experience.(frontend.RowViews)
-	useRowViews := hasViews && !(placement == frontend.PlacementDetail && item.IsPluginKey())
+	useRowViews := hasViews && !(placement == frontend.PlacementDetail && (item.IsPluginKey() || item.IsLocalPersonalKey()))
 	if id := r.PathValue("id"); id != "" && useRowViews {
 		offset := 0
 		if token := r.URL.Query().Get("cursor"); token != "" {
@@ -650,7 +704,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 		row.RankedTop10 = row.RankedTop10 || meta.Layout.RankedTop10
 		rows = append(rows, row)
 	} else if useRowViews {
-		vv, e := views.ListRowViews(r.Context(), frontend.RowViewRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", Placement: placement, ViewID: libraryID, Item: item, Refresh: refresh})
+		vv, e := views.ListRowViews(r.Context(), frontend.RowViewRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", Placement: placement, ViewID: libraryID, Tab: tab, Item: item, Refresh: refresh})
 		if e != nil {
 			return nil, false, e
 		}
@@ -659,24 +713,31 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 				return hideRow(view.Kind, view.Purpose)
 			})
 		}
-		outerMore = len(vv) > limit(r)
-		vv = vv[:min(len(vv), limit(r))]
+		if rowLimit > 0 && len(vv) > rowLimit {
+			outerMore = true
+			vv = vv[:rowLimit]
+		}
 		var pages []frontend.RowViewPage
 		if batch, ok := i.host.Experience.(frontend.RowViewPages); ok && len(vv) > 1 {
 			reqs := make([]frontend.RowViewPageRequest, len(vv))
 			for n, view := range vv {
 				reqs[n] = frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: view.ID, Limit: rowItemLimit(r)}
 			}
-			pages, e = batch.ResolveRowViews(r.Context(), reqs)
-			if retryBootstrap(e) {
-				return nil, false, e
-			}
-			if e != nil || len(pages) != len(vv) {
-				if r.Context().Err() != nil {
-					return nil, false, r.Context().Err()
+			// The row-view service accepts at most 100 requests per batch.
+			for chunk := range slices.Chunk(reqs, 100) {
+				resolved, err := batch.ResolveRowViews(r.Context(), chunk)
+				if retryBootstrap(err) {
+					return nil, false, err
 				}
-				// Recover the healthy rows when a bounded batch fails.
-				pages = nil
+				if err != nil || len(resolved) != len(chunk) {
+					if r.Context().Err() != nil {
+						return nil, false, r.Context().Err()
+					}
+					// Resolve these rows individually to recover the healthy ones.
+					pages = nil
+					break
+				}
+				pages = append(pages, resolved...)
 			}
 		}
 		rowLeases = make(map[string]rowLease, len(vv))
@@ -726,7 +787,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 		}
 	} else {
 		var e error
-		rows, e = i.host.Experience.Rows(r.Context(), frontend.RowRequest{Viewer: v, Device: requestDevice(r), Placement: placement, ViewID: libraryID, Item: item, Limit: rowItemLimit(r)})
+		rows, e = i.host.Experience.Rows(r.Context(), frontend.RowRequest{Viewer: v, Device: requestDevice(r), Placement: placement, ViewID: libraryID, Tab: tab, Item: item, Limit: rowItemLimit(r)})
 		if e != nil {
 			return nil, false, e
 		}
@@ -749,9 +810,9 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			rows = slices.Insert(rows, insert, row)
 		}
 	}
-	if r.PathValue("id") == "" && len(rows) > limit(r) {
+	if r.PathValue("id") == "" && rowLimit > 0 && len(rows) > rowLimit {
 		outerMore = true
-		rows = rows[:limit(r)]
+		rows = rows[:rowLimit]
 	}
 	if r.PathValue("id") == "" || !useRowViews {
 		assignRowKeys(rows)
@@ -809,9 +870,6 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 				}
 			}
 		}
-		if row.RankedTop10 {
-			ts = ts[:min(len(ts), 10)]
-		}
 		for _, title := range ts {
 			if !seenTitles[title.Key] {
 				seenTitles[title.Key] = true
@@ -832,6 +890,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 	}
 	out := []object{}
 	var surfaces map[string]bool
+	wireSources := make([]frontend.Row, 0, len(rows))
 	for _, row := range rows {
 		if s := row.Layout.Present.Surface; s != nil {
 			// A plugin surface row sits at its page position; the client
@@ -841,6 +900,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 			}
 			if surfaces[s.Surface] {
 				out = append(out, surfaceRowWire(row))
+				wireSources = append(wireSources, row)
 			}
 			continue
 		}
@@ -853,9 +913,6 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 			offset = c.Offset
 		}
 		wire, e := i.rowWire(r, v, token, row, offset, excludedHeroes, hasViews)
-		if e == nil {
-			e = i.backfillShelf(r, v, token, wire, itemLimit)
-		}
 		if e != nil {
 			if retryBootstrap(e) || r.PathValue("id") != "" || r.Context().Err() != nil {
 				return nil, e
@@ -872,19 +929,33 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 		}
 		libraryDefaults(wire, view)
 		out = append(out, wire)
+		wireSources = append(wireSources, row)
 	}
-	return out, nil
+	errorsByShelf := i.backfillShelves(r, v, token, out, itemLimit)
+	kept := out[:0]
+	for n, wire := range out {
+		if err := errorsByShelf[n]; err != nil {
+			if retryBootstrap(err) || r.PathValue("id") != "" || r.Context().Err() != nil {
+				return nil, err
+			}
+			row := wireSources[n]
+			logDroppedHomeRow(r, cmp.Or(row.Key, row.ID), "render", err)
+			continue
+		}
+		kept = append(kept, wire)
+	}
+	return kept, nil
 }
 
 // rowWire retains source entry receipts while converting one authorized page.
 func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, row frontend.Row, sourceOffset int, excludedHeroes []string, hasViews bool) (object, error) {
-	if row.Layout.Present.Numbered {
-		row.RankedTop10 = true
-	}
-	if row.RankedTop10 {
-		row.Entries = row.Entries[:min(len(row.Entries), 10)]
-		row.Items = row.Items[:min(len(row.Items), 10)]
-		row.More = false
+	row.RankedTop10 = sourceOffset < frontend.RankedRowSize && (row.RankedTop10 || row.Layout.Present.Numbered)
+	row.Layout.Present.Numbered = row.RankedTop10
+	if row.RankedTop10 && hasViews {
+		remaining := frontend.RankedRowSize - sourceOffset
+		row.More = row.More || len(row.Entries) > remaining
+		row.Entries = row.Entries[:min(len(row.Entries), remaining)]
+		row.Items = row.Items[:min(len(row.Items), remaining)]
 	}
 	sourceEntries := len(row.Entries)
 	row = tracksEntries(row)
@@ -908,7 +979,8 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 		return nil, e
 	}
 	byID := map[string]object{}
-	for _, t := range converted {
+	for index, t := range converted {
+		applyRowEpisodeCount(row.Layout.Present, t, ts[index])
 		if !rowTitleExcluded(t) {
 			byID[t["id"].(string)] = t
 		}
@@ -990,9 +1062,10 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			if len(art) == 0 {
 				art, _ = i.liveArtworkCached(r, token, 0, c.ID, c.Images, nil)
 				for _, image := range art {
-					// Guide logos are channel artwork. Here the same
-					// signed resource fills the shelf's landscape tile.
+					// Keep the backdrop slot for older clients and identify
+					// the logo so shelves can fit it without cropping.
 					image["kind"] = "backdrop"
+					image["fit"] = "contain"
 				}
 			}
 			if len(art) > 0 {
@@ -1043,9 +1116,6 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 	if wire["role"] == "collection" && wire["card"] == nil {
 		wire["card"] = "poster"
 	}
-	if wire["presentation"] == "ranked" {
-		wire["continuation"] = "exhausted"
-	}
 	if row.PreviewOnFocus {
 		wire["previewOnFocus"] = true
 	}
@@ -1059,6 +1129,42 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 	return wire, nil
 }
 
+func applyRowEpisodeCount(presentation frontend.RowPresentation, wire object, title frontend.Title) {
+	if title.MediaClass != "" && title.MediaClass != frontend.MediaClassVideo {
+		return
+	}
+	kind, _ := wire["kind"].(string)
+	if presentation.HidesEpisodeCount(frontend.MediaType(kind)) {
+		delete(wire, "episodeCount")
+		if media, ok := wire["media"].(object); ok {
+			delete(media, "childCount")
+			if counts, ok := media["childCounts"].(map[string]int); ok {
+				counts = maps.Clone(counts)
+				delete(counts, string(frontend.MediaRoleEpisode))
+				if len(counts) == 0 {
+					delete(media, "childCounts")
+				} else {
+					media["childCounts"] = counts
+				}
+			}
+		}
+		return
+	}
+	count := title.LeafCount
+	switch frontend.MediaType(kind) {
+	case frontend.TypeSeason:
+		if count == 0 {
+			count = title.ChildCount
+		}
+	case frontend.TypeShow:
+	default:
+		return
+	}
+	if count > 0 {
+		wire["episodeCount"] = count
+	}
+}
+
 func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string, avatar object, spoilerFree, refresh, plexHomeSwitchAllowed bool) (object, error) {
 	r = r.WithContext(context.WithValue(r.Context(), showNamesKey{}, map[frontend.RatingKey]string{}))
 	sources := map[string]heroSource{}
@@ -1067,28 +1173,9 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 		return nil, e
 	}
 	var heroes []object
-	bannerTitle, bannerEnabled, firstRow := "", true, false
-	var bannerFilter func([]frontend.RatingKey) []frontend.RatingKey
-	if page, ok := i.host.ProfileRowPages.(interface {
-		FeaturedBanner(context.Context, *frontend.Viewer, frontend.Device) (string, func([]frontend.RatingKey) []frontend.RatingKey, bool, bool)
-	}); ok {
-		bannerTitle, bannerFilter, bannerEnabled, firstRow = page.FeaturedBanner(r.Context(), v, requestDevice(r))
-	}
-	if bannerEnabled {
-		candidates := rows
-		if firstRow {
-			candidates = rows[:min(1, len(rows))]
-		}
-		heroes = heroesFromRows(filterHeroRows(candidates, bannerFilter), sources)
-	}
-	if bannerEnabled && !firstRow && len(heroes) < 6 {
-		fill, err := i.heroFallback(r, v, t, heroes, sources)
-		if err != nil {
-			return nil, err
-		}
-		if len(fill) > 0 {
-			heroes = heroesFromRows(filterHeroRows(append(rows, fill...), bannerFilter), sources)
-		}
+	settings, _ := i.velaSettings()
+	if offersFeaturedBanner(settings) {
+		heroes = heroesFromRows(rows, sources)
 	}
 	viewer, err := i.viewerPolicyWire(r, v, requestDevice(r), avatar)
 	if err != nil {
@@ -1118,14 +1205,12 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 		"rows":          rows,
 	}
 	if len(heroes) > 0 {
-		if bannerTitle != "" {
-			out["featuredBannerTitle"] = bannerTitle
-		}
 		out["heroes"] = heroes
 	}
 	return out, nil
 }
 func (i *instance) rows(w http.ResponseWriter, r *http.Request) {
+	varyLanguage(w)
 	r = r.WithContext(i.host.Experience.NoProviderWait(r.Context()))
 	v, t, e := i.viewer(r)
 	if e != nil {
@@ -1179,7 +1264,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	ctx, pending := frontend.WithDetailPending(frontend.WithColdDetail(r.Context(), k), k)
 	r = r.WithContext(ctx)
 	clientTrailers := i.trailerPlaybackMode() == trailerPlaybackClient
-	d, e := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: k, IncludeClientYouTube: clientTrailers})
+	d, e := i.host.Experience.Item(i.host.Experience.NoProviderWait(r.Context()), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: k, IncludeClientYouTube: clientTrailers})
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -1212,7 +1297,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		cacheDetail(w, r, object{"items": extras}, pending)
 		return
 	}
-	ts, e := i.titlesWithUserData(r, v, t, []frontend.Title{d.Title}, map[frontend.RatingKey]frontend.WatchStatus{d.Title.Key: d.UserData})
+	ts, e := i.titlesWithUserData(r, v, t, []frontend.Title{d.Title}, map[frontend.RatingKey]frontend.WatchStatus{d.Title.Key: d.UserData}, true)
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -1220,13 +1305,26 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if theme := i.detailTheme(r, t, d.Title); theme != nil {
 		ts[0]["themeMusic"] = theme
 	}
-	i.projectDiscVersion(r, ts[0], v, d.Title)
 	cast, crew, e := i.credits(r, v, t, d)
 	if e != nil {
 		fail(w, e, r)
 		return
 	}
 	out := object{"title": ts[0], "extras": extras, "chapters": detailChapters(d), "cast": cast, "crew": crew}
+	if frontend.MixedNextUp(r) {
+		if next, handled := frontend.WatchOrderNext(r.Context(), i.host.Experience, v, k, true); handled {
+			out["nextUp"] = nil
+			if next != nil {
+				nextRequest := r.WithContext(i.host.Experience.NoProviderWait(r.Context()))
+				states, err := i.host.Experience.UserData(nextRequest.Context(), v, []frontend.RatingKey{next.Key})
+				if err == nil {
+					if cards, err := i.titlesWithUserData(nextRequest, v, t, []frontend.Title{*next}, states, false); err == nil && len(cards) != 0 {
+						out["nextUp"] = cards[0]
+					}
+				}
+			}
+		}
+	}
 	if reading.IsBookTitle(d.Title) {
 		out["canPlay"] = false
 		canRead := i.host.KindStreams != nil && d.Title.Key.IsPluginKey() && d.Unavailable == nil &&
@@ -1255,6 +1353,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				ts[0]["media"] = media
 			}
 		}
+	}
+	if d.CanPlay == nil || *d.CanPlay {
+		frontend.RefillDetailSearch(i.host.Editions, v.ID, requestDevice(r).ID, d.Title)
 	}
 	i.warmDetail(r, v, d)
 	varyLanguage(w)
@@ -1300,7 +1401,12 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, pending := frontend.WithDetailPending(frontend.WithColdDetail(r.Context(), k), k)
 	r = r.WithContext(ctx)
-	p, e := i.host.Experience.Children(r.Context(), v, requestDevice(r), k, frontend.ItemQuery{Offset: cur.Offset, Limit: lim + 1, Level: level, Role: role, NoTotal: true})
+	query := frontend.ItemQuery{Offset: cur.Offset, Limit: lim + 1, Level: level, Role: role, NoTotal: true}
+	if k.IsLocalFolderKey() && cur.PersonalAfter != 0 {
+		query.After = cur.PersonalAfter
+		query.Offset = 0
+	}
+	p, e := i.host.Experience.Children(r.Context(), v, requestDevice(r), k, query)
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -1318,6 +1424,9 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 	resp := object{"items": ts, "continuation": "exhausted"}
 	if hasMore {
 		if i.seal != nil {
+			if k.IsLocalFolderKey() {
+				cur.PersonalAfter = items[len(items)-1].Key
+			}
 			next, err := i.nextLiveCursor(cur, cur.Offset+len(items), "children")
 			if err != nil {
 				fail(w, err, r)
@@ -1560,7 +1669,7 @@ func (i *instance) search(w http.ResponseWriter, r *http.Request) {
 			} else {
 				match = targetView.Type == "" || item.Type == targetView.Type
 			}
-			if libScoped && !libMembers[item.Key] {
+			if libScoped && !item.Key.IsLocalPersonalKey() && !libMembers[item.Key] {
 				match = false
 			}
 			if match && (kindLibrary == 0 || item.LibraryID == kindLibrary) && len(kept) < n {
@@ -1831,4 +1940,9 @@ func (i *instance) viewForLibrary(r *http.Request, v *frontend.Viewer, lib front
 // RowOffered determines which assembled rows Vela exposes under its settings.
 func RowOffered(settings map[string]any, kind string, purpose frontend.RowPurpose) bool {
 	return (offersFavorites(settings) || kind != "favorites") && (offersPlaylists(settings) || purpose != "playlist")
+}
+
+func offersFeaturedBanner(settings map[string]any) bool {
+	enabled, set := settings["featuredBanner"].(bool)
+	return !set || enabled
 }

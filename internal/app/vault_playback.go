@@ -3,6 +3,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"maps"
 	"path/filepath"
@@ -20,8 +22,45 @@ import (
 
 const vaultStreamPrefix = "vault-record:"
 
+func (a *App) vaultPinnedReleases(shared bool) func(context.Context, *sql.Tx) ([]core.Release, error) {
+	return func(ctx context.Context, tx *sql.Tx) ([]core.Release, error) {
+		query := `SELECT release_id, release_json FROM resolver_pins`
+		var args []any
+		var pins []core.Release
+		if shared {
+			query += ` UNION ALL SELECT release_id, '' FROM segcache_pins WHERE expires=0 OR expires>?`
+			args = append(args, time.Now().Unix())
+		} else {
+			for id := range a.cache.Pins() {
+				pins = append(pins, core.Release{ID: id})
+			}
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var pin core.Release
+			var id, raw string
+			if err := rows.Scan(&id, &raw); err != nil {
+				return nil, err
+			}
+			if raw != "" {
+				if err := json.Unmarshal([]byte(raw), &pin); err != nil {
+					return nil, err
+				}
+			}
+			pin.ID = id
+			pins = append(pins, pin)
+		}
+		return pins, rows.Err()
+	}
+}
+
 func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 	o := stream.OptionsFromConfig(cfg)
+	o.MemoryCache = a.memoryCache
 	cacheDir := filepath.Join(a.opts.DataDir, "cache")
 	if a.cache != nil {
 		cacheDir = a.cache.Directory()
@@ -49,7 +88,7 @@ func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 
 func (a *App) checkReleaseResolution(ctx context.Context, res *core.Resolution) error {
 	r := res.Release
-	if a.releaseHealth == nil || (r.Protocol != "" && r.Protocol != core.ProtocolUsenet) || debrid.IsPayload(res.NZB) {
+	if core.IsOwnerPinnedRelease(ctx, r.ID) || a.releaseHealth == nil || (r.Protocol != "" && r.Protocol != core.ProtocolUsenet) || debrid.IsPayload(res.NZB) {
 		return nil
 	}
 	if releasehealth.PlaybackContext(ctx) {
@@ -104,6 +143,8 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	if key == "" {
 		return fallback()
 	}
+	defer vault.Hold(a.vault, string(key))()
+	defer vault.HoldRelease(a.vault, r)()
 	rec, err := a.vault.Get(ctx, key)
 	if errors.Is(err, vault.ErrNotFound) || errors.Is(err, vault.ErrPayloadMissing) {
 		return fallback()
@@ -116,7 +157,7 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	}
 	if len(res.NZB) == 0 {
 		observationData = rec.XML
-		if a.releaseHealth != nil {
+		if a.releaseHealth != nil && !core.IsOwnerPinnedRelease(ctx, r.ID) {
 			if err := a.releaseHealth.CheckBlocklist(r, rec.XML); err != nil {
 				return nil, err
 			}
@@ -130,7 +171,7 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 			doc.Meta = map[string][]string{}
 		}
 		if t.Episode > 0 {
-			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode}
+			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: !r.Info.FullSeason}
 			for _, v := range t.Aliases {
 				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
 			}
@@ -142,12 +183,15 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	}
 	copyRec.NZB = &doc
 	var target []byte
-	if len(res.NZB) == 0 && r.Info.FullSeason && r.Target != nil && r.Target.Episode > 0 {
+	if len(res.NZB) == 0 && r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0 {
 		// A record-only resume has no resolver payload. Recreate the same
 		// episode selection as FetchNZB so subsequent warmers see its slots.
-		target, err = debrid.EpisodeNZB(rec.XML, r.Target)
+		target, err = debrid.PackEpisodeNZB(rec.XML, r)
 		if err != nil {
 			return nil, err
+		}
+		if bytes.Equal(target, rec.XML) {
+			target = nil // a pack with one playable unit stays whole
 		}
 	} else if !bytes.Equal(res.NZB, rec.XML) {
 		target = res.NZB
@@ -198,6 +242,8 @@ func (a *App) openVaultedForProbe(ctx context.Context, r core.Release) (core.Med
 	if key == "" {
 		return nil, nil, nil
 	}
+	defer vault.Hold(a.vault, string(key))()
+	defer vault.HoldRelease(a.vault, r)()
 	rec, err := a.vault.Get(ctx, key)
 	if errors.Is(err, vault.ErrNotFound) || errors.Is(err, vault.ErrPayloadMissing) || rec == nil || rec.NZB == nil {
 		return nil, nil, nil
@@ -213,7 +259,7 @@ func (a *App) openVaultedForProbe(ctx context.Context, r core.Release) (core.Med
 			doc.Meta = map[string][]string{}
 		}
 		if t.Episode > 0 {
-			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode}
+			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: !r.Info.FullSeason}
 			for _, v := range t.Aliases {
 				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
 			}
@@ -225,10 +271,13 @@ func (a *App) openVaultedForProbe(ctx context.Context, r core.Release) (core.Med
 	}
 	copyRec.NZB = &doc
 	var target []byte
-	if r.Info.FullSeason && r.Target != nil && r.Target.Episode > 0 {
-		target, err = debrid.EpisodeNZB(rec.XML, r.Target)
+	if r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0 {
+		target, err = debrid.PackEpisodeNZB(rec.XML, r)
 		if err != nil {
 			return nil, nil, err
+		}
+		if bytes.Equal(target, rec.XML) {
+			target = nil // a pack with one playable unit stays whole
 		}
 	}
 	bgCtx := ctx

@@ -1,10 +1,12 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -258,7 +260,6 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		http.Error(w, "source changed; restart playback", http.StatusConflict)
 		return
 	}
-	w = newStallWriter(w, m.opts.WriteStallTimeout)
 	rep := representation{
 		size:                  s.virtual.Size,
 		etag:                  s.etag,
@@ -305,6 +306,8 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		}
 	}
 	s.mu.Unlock()
+	w, readCtx, endRange := newSessionRangeWriter(w, r.Context(), s.stopCtx, m.opts.WriteStallTimeout)
+	defer endRange()
 	if policy.FilterContentType != nil {
 		rep.contentType = policy.FilterContentType(rep.contentType)
 	}
@@ -350,7 +353,7 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 			if isRemote {
 				meter = &remoteDeliveryMeter{
 					m:            m,
-					ctx:          r.Context(),
+					ctx:          readCtx,
 					s:            s,
 					w:            w,
 					pos:          start,
@@ -362,7 +365,7 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 				w = meter
 			}
 		}
-		err := m.streamClientRange(r.Context(), w, s, start, length, pinned, freshCoordinates, grant)
+		err := m.streamClientRange(withViewPolicy(readCtx, r), w, s, start, length, pinned, freshCoordinates, grant)
 		if errors.Is(err, core.ErrOriginalLost) && onOriginalLost != nil {
 			onOriginalLost()
 		}
@@ -436,7 +439,11 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		return failure
 	}
 	var rangeStarted time.Time
-	if m.opts.TracePlayback {
+	var openingRange uint32
+	if !core.IsPlaybackProbe(ctx) && s.startupRanges.Load() < 8 {
+		openingRange = s.startupRanges.Add(1)
+	}
+	if m.opts.TracePlayback || (openingRange > 0 && openingRange <= 8) {
 		rangeStarted = time.Now()
 	}
 	count := func(n int) {
@@ -444,8 +451,14 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		s.bytes.Add(int64(n))
 		if n > 0 {
 			if !rangeStarted.IsZero() {
-				m.log.Info("direct range first write", "session", s.id, "client_id", s.ident.clientID, "offset", vstart, "length", length,
-					"first_write_ms", time.Since(rangeStarted).Milliseconds())
+				level := slog.LevelDebug
+				if m.opts.TracePlayback {
+					level = slog.LevelInfo
+				}
+				m.log.LogAttrs(ctx, level, "direct range first write",
+					slog.String("session", s.id), slog.String("client_id", s.ident.clientID),
+					slog.Int64("offset", vstart), slog.Int64("length", length),
+					slog.Int64("first_write_ms", time.Since(rangeStarted).Milliseconds()))
 				rangeStarted = time.Time{}
 			}
 			g.mu.Lock()
@@ -469,6 +482,9 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				cancel()
 			}
 		}
+		if s.ident.surface != "webdav" && !core.IsPlaybackProbe(readCtx) {
+			readCtx = core.WithDirectSeekRead(readCtx, core.DirectSeekRead{Span: g.directSeekSpan, Length: vend - vpos})
+		}
 		n, rerr, werr := m.copyRange(readCtx, w, g, srcpos, vend-vpos, count, false, grant)
 		endRead()
 		if errors.Is(rerr, context.Canceled) && ctx.Err() == nil && g.ctx != nil && g.ctx.Err() != nil {
@@ -489,8 +505,13 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			continue
 		}
 		var at time.Duration
+		usenetFull := errors.Is(rerr, core.ErrStreamLimit)
 		switch {
+		case usenetFull && (freshCoordinates || pinned != nil || ctx.Err() != nil):
+			m.emitSessionFailed(s, nil, "delivery", rerr)
+			return rerr
 		case grant != nil && errors.Is(rerr, errUnconfirmed):
+			m.emitSessionFailed(s, nil, "delivery", core.ErrSourceUnavailable)
 			return rerr
 		case errors.Is(rerr, errRetired):
 			// Another reader failed over while we were between chunks.
@@ -514,6 +535,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			continue
 		case errors.Is(rerr, errDirectReadDeadline) && ctx.Err() == nil:
 			if freshCoordinates {
+				m.emitSessionFailed(s, nil, "delivery", core.ErrSourceUnavailable)
 				return core.ErrSourceUnavailable
 			}
 			// The backend has not returned a chunk in the entire budget;
@@ -550,13 +572,15 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			// (a spliced lower-bitrate release): not a read failure.
 			return errShortSource
 		case errors.Is(rerr, core.ErrOriginalLost):
+			m.emitSessionFailed(s, nil, "delivery", rerr)
 			g.noteReadFailure(rerr)
 			if core.OriginalRangeFrom(ctx).Lost == nil {
 				m.forgetUnreadable(s, g, "provider lost original file")
 			}
 			return rerr
-		case recoverableSourceFailure(rerr) && ctx.Err() == nil:
+		case (usenetFull || recoverableSourceFailure(rerr)) && ctx.Err() == nil:
 			if freshCoordinates {
+				m.emitSessionFailed(s, nil, "delivery", rerr)
 				return rerr
 			}
 			boundedDirect := false
@@ -568,16 +592,25 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 					m.limitDirectRetry(s, g, g.timeMapSnapshot().TimeAt(srcpos))
 					return rerr
 				}
-				// A provider pause cannot improve by retrying this source.
+				// A paused provider or an expired link needs a replacement.
 				boundedDirect = true
 			}
-			g.noteReadFailure(rerr)
+			reason := "source read failed during direct play"
+			if usenetFull {
+				reason = OwnerError(rerr)
+			} else {
+				g.noteReadFailure(rerr)
+			}
 			at = g.timeMapSnapshot().TimeAt(srcpos)
-			ng, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "source read failed during direct play", strictDirect: boundedDirect})
+			ng, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: reason, strictDirect: boundedDirect, quietFailure: usenetFull})
 			if errors.Is(err, errRequireRemux) {
 				return errEndResponse
 			}
 			if err != nil {
+				if usenetFull && ctx.Err() == nil {
+					m.emitSessionFailed(s, nil, "delivery", rerr)
+					return rerr
+				}
 				if boundedDirect && ctx.Err() == nil {
 					m.Stop(s.id)
 					return errEndResponse
@@ -688,6 +721,31 @@ type chunk struct {
 	buf *[]byte
 	n   int
 	err error
+	// views, when set, hold the n bytes instead of buf: segment bytes the
+	// source lent rather than copied (core.ViewReaderAt).
+	views [][]byte
+}
+
+// write writes the chunk's bytes: its views in order, or its buffer.
+func (c chunk) write(w io.Writer) (int, error) {
+	if c.views == nil {
+		return w.Write((*c.buf)[:c.n])
+	}
+	n := 0
+	for _, v := range c.views {
+		if len(v) == 0 {
+			continue
+		}
+		k, err := w.Write(v)
+		n += k
+		if err != nil {
+			return n, err
+		}
+		if k < len(v) {
+			return n, io.ErrShortWrite
+		}
+	}
+	return n, nil
 }
 
 // A cancelled request may leave a non-cooperative ReaderAt or Close running.
@@ -703,6 +761,17 @@ var readProducers = make(chan struct{}, maxReadProducers)
 const firstReadAlign = 512 << 10
 
 type encoderRangeKey struct{}
+
+// copyOnlyViewsKey disables ReadViewsAtContext on responses (HTTP/2) whose
+// writer retains slice references in pooled frame metadata after Write returns.
+type copyOnlyViewsKey struct{}
+
+func withViewPolicy(ctx context.Context, r *http.Request) context.Context {
+	if r != nil && r.ProtoMajor >= 2 {
+		return context.WithValue(ctx, copyOnlyViewsKey{}, true)
+	}
+	return ctx
+}
 
 // errUnconfirmed prevents continuing a response whose unchecked bytes failed confirmation.
 var errUnconfirmed = errors.New("playback: bytes already sent were not confirmed")
@@ -734,6 +803,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}
 	if !background {
 		m.installDamageHandler(g)
+		ctx = m.withUsenetRead(ctx, g)
 	}
 	var retired func()
 	tracker := core.ReadRetirementFrom(ctx)
@@ -803,7 +873,19 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 		}
 	}
 	encoderRange, _ := ctx.Value(encoderRangeKey{}).(bool)
+	copyOnlyViews, _ := ctx.Value(copyOnlyViewsKey{}).(bool)
 	meter := !background && !core.IsPlaybackProbe(ctx)
+	if meter && !g.sess.caps.NoPlaybackTelemetry {
+		titleName := ""
+		if g.sess.title != nil {
+			titleName = g.sess.title.Title
+		}
+		ctx = core.WithPlaybackRead(ctx, core.PlaybackRead{
+			PlayID: g.sess.id, TitleKey: g.sess.ident.key.String(), TitleName: titleName,
+			ViewerID: g.sess.user.ID, ViewerName: cmp.Or(g.sess.user.Title, g.sess.user.Username),
+			DeviceID: g.sess.caps.ClientID, DeviceName: cmp.Or(g.sess.caps.DeviceName, g.sess.caps.Device),
+		})
+	}
 	ctx = core.WithReadOrigin(ctx, "playback.loopback", "client Range")
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -820,6 +902,10 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}
 	pool := &m.bufs
 	depth := m.opts.ReadAhead
+	indexedPreview, _ := ctx.Value(indexedPreviewReadKey{}).(bool)
+	if indexedPreview {
+		depth = 0
+	}
 	if analysis {
 		pool = &m.analysisBufs
 		depth = min(max(depth, 1), 2)
@@ -854,7 +940,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			}
 			bp := pool.Get().(*[]byte)
 			want := int64(len(*bp))
-			if first {
+			if first || indexedPreview {
 				// The client is waiting for its first byte: read only up
 				// to the next firstReadAlign boundary (one debrid block)
 				// and write that at once instead of waiting for a whole
@@ -867,6 +953,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			}
 			var n int
 			var err error
+			var views [][]byte
 			readAt := time.Now()
 			var readFinished func()
 			if meter && g.sess.current() == g {
@@ -895,7 +982,11 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 						readCtx, cancelRead = context.WithTimeout(ctx, budget)
 					}
 				}
-				n, err = cr.ReadAtContext(readCtx, (*bp)[:want], pos)
+				if vr, ok := g.src.(core.ViewReaderAt); ok && !copyOnlyViews {
+					n, views, err = vr.ReadViewsAtContext(readCtx, (*bp)[:want], pos)
+				} else {
+					n, err = cr.ReadAtContext(readCtx, (*bp)[:want], pos)
+				}
 				if err != nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 					err = errDirectReadDeadline
 				}
@@ -926,17 +1017,23 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if err == nil && n == 0 {
 				err = io.ErrNoProgress
 			}
-			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errDirectReadDeadline) && !recoverableSourceFailure(err) {
+			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errDirectReadDeadline) && !errors.Is(err, core.ErrStreamLimit) && !recoverableSourceFailure(err) {
 				// An active reader cannot produce a usable source after an
 				// unclassified ReadAt failure either. Preserve the cause but
 				// treat it as a transient source failure, never a permanent
 				// release rejection or a reason to use estimated probe facts.
 				err = fmt.Errorf("%w: %w", core.ErrSourceUnavailable, err)
 			}
-			select {
-			case ch <- chunk{bp, n, err}:
-			case <-ctx.Done():
+			if views != nil {
 				pool.Put(bp)
+				bp = nil
+			}
+			select {
+			case ch <- chunk{buf: bp, n: n, err: err, views: views}:
+			case <-ctx.Done():
+				if bp != nil {
+					pool.Put(bp)
+				}
 				return
 			}
 			if err != nil {
@@ -953,7 +1050,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if trackInput {
 				input.pendingWrites.Add(1)
 			}
-			k, err := w.Write((*c.buf)[:c.n])
+			k, err := c.write(w)
 			if trackInput {
 				if k > 0 {
 					input.lastWrite.Store(time.Now().UnixNano())
@@ -972,15 +1069,21 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				}
 			}
 			if err != nil {
-				pool.Put(c.buf)
+				if c.buf != nil {
+					pool.Put(c.buf)
+				}
 				cancel()
 				for c := range ch {
-					pool.Put(c.buf)
+					if c.buf != nil {
+						pool.Put(c.buf)
+					}
 				}
 				return written, nil, err
 			}
 		}
-		pool.Put(c.buf)
+		if c.buf != nil {
+			pool.Put(c.buf)
+		}
 		if c.err != nil {
 			return written, c.err, nil
 		}
@@ -1022,7 +1125,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gone", http.StatusGone)
 		return
 	}
-	if cluster := r.URL.Query().Get("cluster"); cluster != "" {
+	if cluster := r.URL.Query().Get("cluster"); cluster != "" && preview == nil {
 		m.serveIndexedLoopback(w, r, g, cluster)
 		return
 	}
@@ -1033,7 +1136,10 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		etag:        `"` + g.releaseID() + "-" + g.token[:8] + `"`,
 		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
 	}
-	readCtx := context.WithValue(r.Context(), encoderRangeKey{}, true)
+	if preview != nil && len(preview.header) != 0 {
+		rep.size = min(previewReadBudget, rep.size+int64(len(preview.header))-preview.cluster)
+	}
+	readCtx := context.WithValue(withViewPolicy(r.Context(), r), encoderRangeKey{}, true)
 	if r.URL.Query().Get("probe") == "1" {
 		readCtx = core.WithPlaybackProbe(readCtx)
 	}
@@ -1061,9 +1167,32 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			defer cancel()
 			stop := context.AfterFunc(preview.ctx, cancel)
 			defer stop()
+			if headerSize := int64(len(preview.header)); headerSize != 0 {
+				if start < headerSize {
+					n, err := w.Write(preview.header[start:min(start+length, headerSize)])
+					preview.remaining.Add(-int64(n))
+					if err != nil {
+						return err
+					}
+					if n != int(min(length, headerSize-start)) {
+						return io.ErrShortWrite
+					}
+					if int64(n) == length {
+						return nil
+					}
+					start += int64(n)
+					length -= int64(n)
+				}
+				start += preview.cluster - headerSize
+				ctx = context.WithValue(ctx, indexedPreviewReadKey{}, true)
+			}
 			// Quantities reserved for this read are refunded for bytes not sent.
+			started := time.Now()
 			n, rerr, werr := m.copyFrom(ctx, w, g, start, length, count, true)
 			preview.remaining.Add(-n)
+			if len(preview.header) != 0 {
+				m.log.Debug("indexed seek preview range", "session", g.sess.id, "offset", start, "bytes", n, "elapsed", time.Since(started), "err", errors.Join(rerr, werr))
+			}
 			return errors.Join(rerr, werr)
 		}
 		began, first := time.Now(), true

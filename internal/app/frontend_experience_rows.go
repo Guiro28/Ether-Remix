@@ -23,7 +23,7 @@ type appCandidateRanker struct {
 }
 
 func candidateHubContext(sit core.HomeSituation) core.HubContext {
-	return core.HubContext{Device: sit.Device, Daypart: sit.Daypart, Weekend: sit.Weekend, Now: sit.Now, SectionID: sit.LibraryID, Product: sit.Product, Platform: sit.Platform, ClientID: sit.ClientID, SessionID: sit.SessionID}
+	return core.HubContext{Daypart: sit.Daypart, Weekend: sit.Weekend, Now: sit.Now, SectionID: sit.LibraryID, Tab: sit.Tab, Product: sit.Product, Platform: sit.Platform, ClientID: sit.ClientID, SessionID: sit.SessionID}
 }
 func rankedCandidates(hubs []core.Hub, err error) ([]experience.RankedCandidate, error) {
 	if err != nil {
@@ -34,7 +34,7 @@ func rankedCandidates(hubs []core.Hub, err error) ([]experience.RankedCandidate,
 	}
 	out := make([]experience.RankedCandidate, len(hubs))
 	for i, h := range hubs {
-		out[i] = experience.RankedCandidate{ID: h.ID, CollectionEdited: h.CollectionEdited, PreviewOnFocus: h.PreviewOnFocus, RankedTop10: h.RankedTop10, Purpose: experience.CandidatePurpose(h), Title: h.Title, Type: h.Type, Style: h.Style, Promoted: h.Promoted, Items: h.Items, Collections: h.Collections, More: h.More, Key: h.Key, ItemCount: h.ItemCount, ItemBadges: h.ItemBadges}
+		out[i] = experience.RankedCandidate{ID: h.ID, CollectionEdited: h.CollectionEdited, PreviewOnFocus: h.PreviewOnFocus, RankedTop10: h.RankedTop10, Purpose: experience.CandidatePurpose(h), Title: h.Title, TitleMessage: h.TitleMessage, Type: h.Type, Style: h.Style, Promoted: h.Promoted, Items: h.Items, Backfill: h.Backfill, Collections: h.Collections, More: h.More, Key: h.Key, ItemCount: h.ItemCount, ItemBadges: h.ItemBadges}
 	}
 	return out, nil
 }
@@ -105,7 +105,7 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 	if !ok {
 		return nil, core.ErrNotFound
 	}
-	hc := core.HubContext{Device: sit.Device, Daypart: sit.Daypart, Weekend: sit.Weekend, Now: sit.Now, SectionID: sit.LibraryID, Product: sit.Product, Platform: sit.Platform, ClientID: sit.ClientID, SessionID: sit.SessionID}
+	hc := core.HubContext{Daypart: sit.Daypart, Weekend: sit.Weekend, Now: sit.Now, SectionID: sit.LibraryID, Tab: sit.Tab, Product: sit.Product, Platform: sit.Platform, ClientID: sit.ClientID, SessionID: sit.SessionID}
 	switch req.Placement {
 	case frontend.PlacementHome, frontend.PlacementLibrary:
 		ranker := appCandidateRanker{app: a}
@@ -215,7 +215,11 @@ func (a *App) experienceContinueKind(ctx context.Context, viewer *core.User, lib
 			_, _ = reqmemo.Do(ctx, memoKey(key), func() (visibleTitle, error) { return v, nil })
 		}
 	}
-	visibility := experienceVisibility(a.safety, cachedGet, filter, sessions, libraries)
+	policy := surfaceVis.Policy
+	if policy == nil {
+		policy = a.safety
+	}
+	visibility := experienceVisibility(policy, cachedGet, filter, sessions, libraries)
 	getTitles := func(ctx context.Context, keys []core.RatingKey) []core.Title {
 		if len(keys) == 0 {
 			return nil
@@ -247,6 +251,9 @@ func (a *App) experienceContinueKind(ctx context.Context, viewer *core.User, lib
 	now := a.opts.fixtureNow
 	if now == nil {
 		now = time.Now
+	}
+	if sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation); ok && !sit.Now.IsZero() {
+		now = func() time.Time { return sit.Now }
 	}
 	c := experience.Continue{State: a.state, Now: now, FavoriteShows: a.favoriteShows, GetTitles: getTitles, PrefetchTitles: prefetch, Grandchildren: grandchildren, NextEpisode: a.catalog.NextStoredEpisode, NextEpisodes: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]*core.Title, error) {
 		// Pending SQLite edits overlay persisted flags. Retain the state-aware
@@ -293,12 +300,12 @@ func (s hubDiscoverySource) Rows(ctx context.Context, viewer *core.User, limit i
 	return rankedCandidates(s.load(ctx, viewer, limit))
 }
 
-type velaHomeLive struct {
+type experienceHomeLive struct {
 	*livetv.Service
 	liveRowArtwork
 }
 
-func (l velaHomeLive) OnNowN(ctx context.Context, viewer *core.User, now, until time.Time, limit int) ([]livetv.Channel, []livetv.Programme, error) {
+func (l experienceHomeLive) OnNowN(ctx context.Context, viewer *core.User, now, until time.Time, limit int) ([]livetv.Channel, []livetv.Programme, error) {
 	return l.HomeOnNow(ctx, viewer, now, until, limit)
 }
 
@@ -315,7 +322,12 @@ func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequ
 	}
 	if a.watchlist != nil {
 		composer.Watchlist = hubDiscoverySource{func(ctx context.Context, viewer *core.User, limit int) ([]core.Hub, error) {
-			return a.watchlist.Hubs(ctx, viewer, limit, req.Device.Language)
+			lang := req.Device.Language
+			if protocol := core.LiveApp(ctx); protocol == "jellyfin" || protocol == "emby" {
+				// Saved personal folder identities are shared by all of the viewer's devices.
+				lang = "en"
+			}
+			return a.watchlist.Hubs(ctx, viewer, limit, lang)
 		}}
 	}
 	if a.discoveryPersonal != nil {
@@ -328,14 +340,8 @@ func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequ
 			return a.discoveryPersonal.Hubs(ctx, viewer, limit)
 		}}
 	}
-	if a.livetv != nil {
-		composer.Live = a.livetv
-		if core.LiveApp(ctx) == "vela" {
-			composer.Live = velaHomeLive{Service: a.livetv}
-			if !a.cfg.Read().LiveTV.AppsOffered() {
-				composer.Live = nil
-			}
-		}
+	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
+		composer.Live = experienceHomeLive{Service: a.livetv}
 	}
 	return composer.Rows(ctx, req)
 }

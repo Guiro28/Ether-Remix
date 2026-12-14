@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/plextimeline"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -20,8 +19,10 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/text/language"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/plextimeline"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
@@ -50,6 +51,7 @@ type Section struct {
 	Language string
 	// LibraryID is the stable integer identity in the libraries store.
 	LibraryID          frontend.LibraryID
+	Mixed              bool
 	GeneratedCatalogue bool
 	// PluginID and KindKey are set for plugin-provided libraries (empty for
 	// built-in and filter libraries).
@@ -140,6 +142,7 @@ type Server struct {
 	emittedHubMu     sync.Mutex
 	emittedHubs      map[string]emittedHub
 	emittedHubBytes  int
+	hubPresentation  map[string]presentedHub
 	shelfMu          sync.Mutex
 	shelfCuts        map[string]shelfCut
 	shelfGenerations map[string]shelfGeneration
@@ -158,7 +161,8 @@ type Server struct {
 	liveLogoKeyOnce  sync.Once
 	liveLogoKey      []byte
 	publishedLogos   publishedLiveLogoIndex
-	guidResolving    map[string]bool
+	liveGUIDHints    liveGUIDHintCache
+	guidResolving    map[string]*guidResolution
 	home             *homeCache
 
 	d              Deps
@@ -170,6 +174,7 @@ type Server struct {
 	experience     frontend.Experience
 	log            *slog.Logger
 	router         chi.Router
+	metadataReads  http.Handler
 
 	sections          []Section
 	sectionsRefreshMu sync.Mutex
@@ -198,6 +203,7 @@ type Server struct {
 	trackRestarts     *trackRestarts
 	versionFlows      *versionFlowStore
 	variantWatch      variantWatches
+	releaseChoices    releaseChoices
 	plezyReasks       plezyReaskStore
 	queueProbeWaits   queueProbeWaits
 	downloads         frontend.DownloadQueueStore
@@ -244,10 +250,12 @@ type Server struct {
 	liveDiscovery liveDiscoveryCache
 	liveGuideDay  liveGuideDayCache
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	once   sync.Once
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	wg                      sync.WaitGroup
+	subtitleAdmissionMu     sync.Mutex
+	subtitleAdmissionClosed bool
+	once                    sync.Once
 }
 
 // NewServer builds the PMS API handler.
@@ -332,6 +340,7 @@ func NewServer(d Deps) *Server {
 	}
 	s.starts = rt.NewStartGuard()
 	s.router = s.routes()
+	s.metadataReads = boundedMetadataReads(s.router)
 	s.bindHost(host)
 	s.wg.Add(1)
 	go s.writeShelves()
@@ -429,20 +438,20 @@ func (s *Server) tracePlaybackEnabled() bool {
 }
 
 func (s *Server) getSections() []Section {
-	return s.getSectionsCtx(context.Background())
+	return s.getSectionsCtx(s.ctx)
 }
 
 func (s *Server) getSectionsCtx(ctx context.Context) []Section {
 	if s == nil {
 		return nil
 	}
-	if reqmemo.Active(ctx) {
+	if ctx != nil && reqmemo.Active(ctx) {
 		secs, _ := reqmemo.Do(ctx, "plex:sections", func() ([]Section, error) {
 			return s.loadSections(ctx), nil
 		})
 		return secs
 	}
-	return s.loadSections(s.ctx)
+	return s.loadSections(ctx)
 }
 
 func (s *Server) loadSections(ctx context.Context) []Section {
@@ -452,7 +461,7 @@ func (s *Server) loadSections(ctx context.Context) []Section {
 	// Stored publication is authoritative even when the last library was deleted.
 	if secs := s.publishedKindSections(ctx); secs != nil {
 		for i := range secs {
-			secs[i] = s.sectionDefaults(secs[i])
+			secs[i] = s.withSectionUUID(secs[i])
 		}
 		return secs
 	}
@@ -854,7 +863,13 @@ func (s *Server) sessionHeartbeat() time.Duration {
 }
 
 // ServeHTTP implements http.Handler.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.router.ServeHTTP(w, r) }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.metadataReads != nil && isMetadataRead(r) {
+		s.metadataReads.ServeHTTP(w, r)
+		return
+	}
+	s.router.ServeHTTP(w, r)
+}
 
 // Closed reports whether Close has begun.
 func (s *Server) Closed() bool {
@@ -867,6 +882,9 @@ func (s *Server) Done() <-chan struct{} { return s.ctx.Done() }
 // Close stops background goroutines and disconnects notification clients.
 func (s *Server) Close() error {
 	s.once.Do(func() {
+		s.subtitleAdmissionMu.Lock()
+		s.subtitleAdmissionClosed = true
+		s.subtitleAdmissionMu.Unlock()
 		s.pluginShelfReadsMu.Lock()
 		s.pluginShelvesClosed = true
 		s.pluginShelfReadsMu.Unlock()
@@ -983,7 +1001,7 @@ func (s *Server) identity() Identity {
 }
 
 // LibrarySections returns the canonical section identities for account
-// registration. Titles follow the live config so renames publish to plex.tv.
+// registration. Titles and languages follow the live config.
 // The copy prevents publishers from changing local libraries.
 func (s *Server) LibrarySections() []Section {
 	if s.ctx == nil {
@@ -993,7 +1011,9 @@ func (s *Server) LibrarySections() []Section {
 	defer s.sectionsRefreshMu.Unlock()
 	secs := s.buildSections()
 	s.sectionsPtr.Store(&secs)
-	return s.withLibraryTitles(secs)
+	secs = s.withLibraryTitles(secs)
+	s.defaultSectionLanguages(secs)
+	return secs
 }
 
 func (s *Server) buildSections() []Section {
@@ -1001,7 +1021,7 @@ func (s *Server) buildSections() []Section {
 	// are hidden. Legacy hosts without a store retain the default sections.
 	if published := s.publishedKindSections(s.ctx); published != nil {
 		for i := range published {
-			published[i] = s.sectionDefaults(published[i])
+			published[i] = s.withSectionUUID(published[i])
 		}
 		return s.withLibraryTitles(published)
 	}
@@ -1017,25 +1037,42 @@ func (s *Server) buildSections() []Section {
 		if sec.LibraryID == 0 && (sec.ID == int(frontend.LibraryMovies) || sec.ID == int(frontend.LibraryShows)) {
 			sec.LibraryID = frontend.LibraryID(sec.ID)
 		}
-		out[i] = s.sectionDefaults(sec)
+		out[i] = s.withSectionUUID(sec)
 	}
 	return s.withLibraryTitles(out)
 }
 
-// sectionDefaults fills the language and the stable, library-id-derived UUID
-// every section carries. The UUID is derived from the section id, which for
-// every Plex-published library is the library id (spec §6.4), so existing
-// built-in sections keep their UUIDs and every client keeps its state.
-func (s *Server) sectionDefaults(sec Section) Section {
-	if sec.Language == "" {
-		sec.Language = "en-US"
-	}
+// withSectionUUID derives missing UUIDs from the section id, which is the
+// library id for every Plex-published library (spec §6.4). This keeps existing
+// built-in section UUIDs and client state stable.
+func (s *Server) withSectionUUID(sec Section) Section {
 	if sec.UUID == "" {
 		sum := sha1.Sum([]byte(fmt.Sprintf("%s/section/%d", s.identity().MachineIdentifier, sec.ID)))
 		h := hex.EncodeToString(sum[:16])
 		sec.UUID = h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 	}
 	return sec
+}
+
+// defaultSectionLanguages applies the live catalogue language to a private
+// copy of the advertised sections.
+func (s *Server) defaultSectionLanguages(secs []Section) {
+	var locale string
+	if read := s.getHost().MetadataLanguage; read != nil {
+		locale = strings.TrimSpace(read())
+	}
+	if locale == "" {
+		locale = strings.TrimSpace(s.cfg().Catalog.Language)
+	}
+	if locale == "" {
+		locale = "en-US"
+	}
+	tag := language.Make(locale).String()
+	for i := range secs {
+		if secs[i].Language == "" {
+			secs[i].Language = tag
+		}
+	}
 }
 
 // librarySectionTitle is the Movies / TV Shows name Ether advertises to
@@ -1078,7 +1115,11 @@ func (s *Server) withLibraryTitles(secs []Section) []Section {
 
 // sectionByID returns the section with the given id.
 func (s *Server) sectionByID(id int) (Section, bool) {
-	for _, sec := range s.withLibraryTitles(s.getSections()) {
+	return s.sectionByIDCtx(s.ctx, id)
+}
+
+func (s *Server) sectionByIDCtx(ctx context.Context, id int) (Section, bool) {
+	for _, sec := range s.withLibraryTitles(s.getSectionsCtx(ctx)) {
 		if sec.ID == id {
 			return sec, true
 		}
@@ -1128,7 +1169,11 @@ func (s *Server) untitledSectionForCtx(ctx context.Context, t frontend.MediaType
 
 // userSections lists the sections a user may see.
 func (s *Server) userSections(u *frontend.User) []Section {
-	secs := s.withLibraryTitles(s.getSections())
+	return s.userSectionsCtx(s.ctx, u)
+}
+
+func (s *Server) userSectionsCtx(ctx context.Context, u *frontend.User) []Section {
+	secs := s.withLibraryTitles(s.getSectionsCtx(ctx))
 	if u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner {
 		return secs
 	}
@@ -1142,7 +1187,11 @@ func (s *Server) userSections(u *frontend.User) []Section {
 }
 
 func (s *Server) canSeeSection(u *frontend.User, id int) bool {
-	for _, sec := range s.getSections() {
+	return s.canSeeSectionCtx(s.ctx, u, id)
+}
+
+func (s *Server) canSeeSectionCtx(ctx context.Context, u *frontend.User, id int) bool {
+	for _, sec := range s.getSectionsCtx(ctx) {
 		if sec.ID == id {
 			return u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner || frontend.SectionAllowed(u, sec.ID)
 		}

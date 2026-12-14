@@ -6,11 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitsort "github.com/braedonsaunders/ether/internal/frontend/kit/sort"
@@ -112,7 +115,8 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	}
 	purpose := map[string]frontend.RowPurpose{"ether-continue": frontend.RowContinue, "ether-recent": frontend.RowRecentlyReleased, "ether-recommendations": frontend.RowRecommendation}[catalogID]
 	libID := libraryIDFromCatalog(catalogID)
-	if (typ != "movie" && typ != "series") || (purpose == "" && libID == "" && !((typ == "movie" && catalogID == "ether-movies") || (typ == "series" && catalogID == "ether-series"))) {
+	collectionKey := collectionKeyFromCatalog(catalogID)
+	if (typ != "movie" && typ != "series") || (purpose == "" && libID == "" && collectionKey == 0 && !((typ == "movie" && catalogID == "ether-movies") || (typ == "series" && catalogID == "ether-series"))) {
 		http.NotFound(w, r)
 		return
 	}
@@ -126,7 +130,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 		if stremioLibraryType(view) != typ {
 			continue
 		}
-		if purpose != "" || libID != "" && view.ID == libID || catalogID == "ether-movies" || catalogID == "ether-series" {
+		if purpose != "" || collectionKey != 0 || libID != "" && view.ID == libID || catalogID == "ether-movies" || catalogID == "ether-series" {
 			allowed = true
 			break
 		}
@@ -167,7 +171,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	device := deviceFor(credential)
 	fresh, cacheKey := i.catalogCacheKey(viewer, typ, catalogID, extra, q)
 	recorder, reportsRows := i.host.Experience.(frontend.DeliveredRowRecorder)
-	if page, ok := i.cachedCatalog(cacheKey, fresh); ok {
+	if page, ok := i.cachedCatalog(cacheKey, fresh); ok && collectionKey == 0 {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(page.body)
 		if reportsRows {
@@ -279,6 +283,14 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	} else if collectionKey != 0 {
+		q.Types = []frontend.MediaType{collectionMediaType(typ)}
+		page, e := i.host.Experience.Children(r.Context(), viewer, device, collectionKey, q)
+		if errors.Is(e, frontend.ErrNotFound) || errors.Is(e, frontend.ErrUnauthorized) {
+			http.NotFound(w, r)
+			return
+		}
+		err, titles = e, page.Items
 	} else if query := extra.Get("search"); query != "" {
 		scopedLib := false
 		if libID != "" {
@@ -293,7 +305,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 			page, e := i.host.Experience.LibraryItems(r.Context(), viewer, device, libID, q)
 			err, titles = e, page.Items
 		} else {
-			q.Types = []frontend.MediaType{frontend.MediaType(map[string]string{"movie": "movie", "series": "show"}[typ])}
+			q.Types = []frontend.MediaType{collectionMediaType(typ)}
 			page, e := i.host.Experience.Search(r.Context(), viewer, device, query, q)
 			err, titles = e, page.Page.Items
 		}
@@ -344,7 +356,9 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	impressions = slices.DeleteFunc(impressions, func(imp frontend.NeutralImpression) bool { return len(imp.Items) == 0 })
-	i.storeCatalog(cacheKey, fresh, body.Bytes(), impressions)
+	if collectionKey == 0 {
+		i.storeCatalog(cacheKey, fresh, body.Bytes(), impressions)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body.Bytes())
 	if reportsRows {
@@ -470,7 +484,10 @@ func (i *instance) cachedCatalog(key string, fresh frontend.PageFreshness) (cata
 	i.pages.mu.Lock()
 	defer i.pages.mu.Unlock()
 	ent, ok := i.pages.entries[key]
-	if !ok || ent.fresh != fresh {
+	if !ok || ent.fresh != fresh || time.Since(ent.at) >= catalogPageTTL {
+		if ok {
+			delete(i.pages.entries, key)
+		}
 		return catalogPage{}, false
 	}
 	return ent, true
@@ -480,13 +497,21 @@ func (i *instance) storeCatalog(key string, fresh frontend.PageFreshness, body [
 	if i.host.PageFreshness == nil {
 		return
 	}
+	now := time.Now()
 	i.pages.mu.Lock()
 	defer i.pages.mu.Unlock()
 	if i.pages.entries == nil {
 		i.pages.entries = map[string]catalogPage{}
 	}
 	if len(i.pages.entries) >= 128 {
-		i.pages.entries = map[string]catalogPage{}
+		for k, ent := range i.pages.entries {
+			if now.Sub(ent.at) >= catalogPageTTL {
+				delete(i.pages.entries, k)
+			}
+		}
+		if len(i.pages.entries) >= 128 {
+			i.pages.entries = map[string]catalogPage{}
+		}
 	}
-	i.pages.entries[key] = catalogPage{fresh: fresh, body: append([]byte(nil), body...), impressions: impressions}
+	i.pages.entries[key] = catalogPage{fresh: fresh, at: now, body: append([]byte(nil), body...), impressions: impressions}
 }

@@ -11,6 +11,10 @@ import (
 // IDs, placement, audience, overrides and custom rows stay intact. The original
 // database document is not rewritten merely by reading it.
 func normalizeEtherSlots(p *core.RowPage) {
+	// Ordered pages have native slots. Only legacy ranked pages need adaptation.
+	if p.ListOrder {
+		return
+	}
 	for i := range p.Rows {
 		row := &p.Rows[i]
 		if row.Source.Kind != "picked-by-ether" {

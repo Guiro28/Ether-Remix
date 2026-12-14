@@ -26,6 +26,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/flows"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/onair"
@@ -33,12 +34,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Backends are the Ether services host calls end in. Any may be nil; the
 // matching host call then returns ErrUnavailable. App wiring fills them.
 type Backends struct {
 	CatalogSearch  func(ctx context.Context, query string, limit, offset int) (json.RawMessage, error)
+	LocalNFOMatch  func(ctx context.Context, r io.Reader, kind string, showID int64) (*LocalNFOMatch, error)
 	CatalogGet     func(ctx context.Context, id string) (json.RawMessage, error)
 	ViewerHistory  func(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error)
 	OwnItemHistory func(ctx context.Context, pluginID string, viewerID int64, limit, offset int) (json.RawMessage, error)
@@ -101,6 +104,10 @@ type Backends struct {
 
 // Deps are the plugin host's explicit dependencies.
 type Deps struct {
+	Background *lifecycle.Group
+	// OnRecordsChanged runs after local and remote plugin changes are applied.
+	OnRecordsChanged func()
+
 	ScheduleManifestRefreshExternally bool
 	OperatorPolicy                    operatorpolicy.Policy
 	FFmpeg, FFprobe                   string
@@ -109,6 +116,7 @@ type Deps struct {
 	ReadRuntimeConfig                 func() config.Plugins
 	SaveRuntimeConfig                 func(string, config.PluginRuntimeLimits) error
 	ImportStylePack                   func(context.Context, string, map[string][]byte) error
+	StageStyleUpdate                  func(context.Context, string, map[string][]byte) (func(context.Context, *sql.Tx) error, func(), error)
 	OnAirContent                      *onair.PluginContentCache
 	DB                                *sql.DB
 	Sealer                            config.FieldSealer
@@ -139,6 +147,8 @@ type Deps struct {
 
 // Manager is the plugin host. It is safe for concurrent use.
 type Manager struct {
+	shareRequests shareRequestLimiter
+
 	globalSearch        sync.Map     // plugin ID to globalSearchDecision
 	storageMu           sync.RWMutex // coordinates durable writes with uninstall
 	remoteClientMu      sync.Mutex
@@ -218,7 +228,10 @@ type Manager struct {
 	sourceCache    map[string]cachedSourceEntry
 	// healthMu serializes health read-modify-writes so concurrent calls
 	// (resolves on the hot path, scheduled jobs) never lose an update.
-	healthMu sync.Mutex
+	healthMu            sync.Mutex
+	fetchTrafficMu      sync.Mutex // protects only the in-memory counters
+	fetchTrafficFlushMu sync.Mutex // serializes batch writes and uninstall
+	fetchTraffic        map[fetchTrafficKey]fetchTrafficDelta
 	// failing caches which plugins last recorded an error, so a successful
 	// call clears it without a health read on every call (nil = not loaded).
 	failing map[string]bool
@@ -243,6 +256,7 @@ type Manager struct {
 	// runtimeManifests holds the manifest each cached runtime was opened
 	// from (guarded by mu).
 	runtimeManifests map[string]Manifest
+	runtimeReplacing map[string]bool // guarded by mu
 	// shadow mirrors each plugin's shadow flag (guarded by mu) so the play
 	// path can skip shadow plugins without a database read.
 	shadow map[string]bool
@@ -259,6 +273,8 @@ type Manager struct {
 	// liveFeeds caches active live event feeds per plugin (guarded by mu).
 	liveFeedsLoaded bool
 	liveFeeds       map[string][]ActiveLiveFeed
+	// seasons caches each plugin's seasonal occasions (seasons.go).
+	seasons seasonsState
 }
 
 func (m *Manager) notificationLock(id string) *sync.Mutex {
@@ -309,6 +325,21 @@ func New(deps Deps) (*Manager, error) {
 		aiSearchCache:     map[string]map[string]aiSearchCacheEntry{},
 		aiSearchInflight:  map[string]*aiSearchFlight{},
 	}
+	// Bound staleness if a shared database write comes from an older node or
+	// its notification is lost. A healthy cluster invalidates immediately.
+	if deps.Bus != nil || store.DialectOf(deps.DB) == store.Postgres {
+		m.store.settingsCacheTTL = 5 * time.Second
+	}
+	if deps.Bus != nil {
+		m.store.publishSettingsChange = func(ctx context.Context) {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterbus.PublishTimeout)
+			defer cancel()
+			if err := deps.Bus.Publish(ctx, pluginSettingsInvalidation, []byte(m.busOrigin)); err != nil {
+				m.log.WarnContext(ctx, "publish plugin settings invalidation", "err", err)
+			}
+		}
+	}
+
 	return m, nil
 }
 
@@ -392,7 +423,13 @@ func (m *Manager) isLeader() bool {
 	return m.deps.IsLeader()
 }
 
+const pluginSettingsInvalidation = "invalidate:plugin-settings"
+
 func (m *Manager) broadcast(ctx context.Context) {
+	m.store.invalidateSettings()
+	if m.deps.OnRecordsChanged != nil {
+		m.deps.OnRecordsChanged()
+	}
 	if m.deps.Bus != nil {
 		_ = m.deps.Bus.Publish(ctx, "invalidate:plugins", []byte(m.busOrigin))
 	}
@@ -404,9 +441,24 @@ func (m *Manager) SubscribeInvalidations() func() {
 	if m.deps.Bus == nil {
 		return func() {}
 	}
-	return m.deps.Bus.Subscribe("invalidate:plugins", func(origin []byte) {
+	unsubscribeSettings := m.deps.Bus.Subscribe(pluginSettingsInvalidation, func(origin []byte) {
+		if string(origin) != m.busOrigin {
+			m.store.invalidateSettings()
+			m.forgetAllSeasons()
+		}
+	})
+	unsubscribeResync := m.deps.Bus.Subscribe(clusterbus.TopicResync, func([]byte) {
+		m.store.invalidateSettings()
+		m.forgetAllSeasons()
+	})
+	unsubscribePlugins := m.deps.Bus.Subscribe("invalidate:plugins", func(origin []byte) {
 		if m.busOrigin != "" && string(origin) == m.busOrigin {
 			return
+		}
+		m.store.invalidateSettings()
+		m.forgetAllSeasons()
+		if m.deps.OnRecordsChanged != nil {
+			defer m.deps.OnRecordsChanged()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -467,6 +519,11 @@ func (m *Manager) SubscribeInvalidations() func() {
 			}
 		}
 	})
+	return func() {
+		unsubscribePlugins()
+		unsubscribeSettings()
+		unsubscribeResync()
+	}
 }
 
 // List returns every installed plugin.
@@ -531,7 +588,7 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 		}
 		g.OperatorHosts = normalized
 	}
-	dropped, err := m.store.saveGrants(ctx, r, g, r.Manifest, false)
+	dropped, err := m.store.saveGrants(ctx, r, &g, r.Manifest, false, nil)
 	if err != nil {
 		return err
 	}
@@ -540,6 +597,7 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 	m.pruneBlockedOperatorHosts(id, g.OperatorHosts)
 	m.syncPosterBadgeSets(ctx, r)
 	m.syncLiveFeeds(ctx, r)
+	m.syncSeasons(ctx, r)
 	m.syncFlowsPlugin(ctx, r)
 	m.clearAISearchCache(id)
 	m.closeRuntime(id)
@@ -591,12 +649,25 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return nil, 0, ErrDisabled
 	}
 	m.mu.Lock()
+	if m.runtimeReplacing[r.ID] {
+		m.mu.Unlock()
+		return nil, 0, ErrUnavailable
+	}
 	rt, ok := m.runtimes[r.ID]
 	epoch := m.runtimeEpoch[r.ID]
 	f, hasFactory := m.fatories[r.Manifest.RuntimeKind()]
 	m.mu.Unlock()
 	if ok {
 		return rt, epoch, nil
+	}
+	if len(r.ManifestRaw) != 0 {
+		current, err := m.store.record(ctx, r.ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !current.Enabled || string(current.ManifestRaw) != string(r.ManifestRaw) {
+			return nil, 0, ErrUnavailable
+		}
 	}
 	if !hasFactory {
 		return nil, 0, ErrNoRuntime
@@ -615,7 +686,7 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return nil, 0, err
 	}
 	m.mu.Lock()
-	if epoch != m.runtimeEpoch[r.ID] {
+	if epoch != m.runtimeEpoch[r.ID] || m.runtimeReplacing[r.ID] {
 		m.mu.Unlock()
 		_ = rt.Close()
 		return nil, 0, ErrUnavailable
@@ -734,19 +805,27 @@ func (m *Manager) runtimeEpochMatches(id string, epoch uint64) bool {
 
 func (m *Manager) closeRuntime(id string) {
 	m.mu.Lock()
+	runtimes := m.detachRuntimesLocked(id)
+	m.mu.Unlock()
+	m.finishRuntimeClose(id, runtimes)
+}
+
+func (m *Manager) detachRuntimesLocked(id string) [2]Runtime {
 	if m.runtimeEpoch == nil {
 		m.runtimeEpoch = map[string]uint64{}
 	}
 	m.runtimeEpoch[id]++
-	rt := m.runtimes[id]
-	addon := m.runtimes[id+addonRuntimeSuffix]
+	runtimes := [2]Runtime{m.runtimes[id], m.runtimes[id+addonRuntimeSuffix]}
 	delete(m.runtimes, id)
 	delete(m.runtimes, id+addonRuntimeSuffix)
 	delete(m.runtimeManifests, id)
-	m.mu.Unlock()
+	return runtimes
+}
+
+func (m *Manager) finishRuntimeClose(id string, runtimes [2]Runtime) {
 	m.cancelActionJobs(id)
 	m.cancelRemoteHashes(id)
-	for _, r := range []Runtime{rt, addon} {
+	for _, r := range runtimes {
 		if r != nil {
 			_ = r.Close()
 		}
@@ -786,23 +865,9 @@ func (m *Manager) closeRuntimeAtEpoch(id string, epoch uint64) bool {
 		m.mu.Unlock()
 		return false
 	}
-	if m.runtimeEpoch == nil {
-		m.runtimeEpoch = map[string]uint64{}
-	}
-	m.runtimeEpoch[id]++
-	rt := m.runtimes[id]
-	addon := m.runtimes[id+addonRuntimeSuffix]
-	delete(m.runtimes, id)
-	delete(m.runtimes, id+addonRuntimeSuffix)
-	delete(m.runtimeManifests, id)
+	runtimes := m.detachRuntimesLocked(id)
 	m.mu.Unlock()
-	m.cancelActionJobs(id)
-	m.cancelRemoteHashes(id)
-	for _, r := range []Runtime{rt, addon} {
-		if r != nil {
-			_ = r.Close()
-		}
-	}
+	m.finishRuntimeClose(id, runtimes)
 	return true
 }
 
@@ -842,6 +907,10 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			return Response{Status: http.StatusForbidden}, ErrPermissionDenied
 		}
 	}
+	// Keep route authorization and dispatch on the same runtime generation.
+	m.mu.Lock()
+	recordEpoch := m.runtimeEpoch[pluginID]
+	m.mu.Unlock()
 	r, err := m.store.record(ctx, pluginID)
 	if err != nil {
 		return Response{}, err
@@ -894,7 +963,8 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	// Kind resolvers and Play cache hints may have a smaller caller budget
 	// than their route's normal slice. Keep scheduled route grants intact.
-	boundToCaller := isPendingResolverRoute(req.Path) || wasm.OptionalCallPath(req.Path)
+	boundToCaller := isPendingResolverRoute(req.Path) || wasm.OptionalCallPath(req.Path) ||
+		strings.HasPrefix(req.Path, "/ether/metadata/") || isSourceCallerBoundRoute(req.Path)
 	if cd, ok := ctx.Deadline(); ok && boundToCaller && !req.CacheHintSearch {
 		if left := cd.Sub(start); left > 0 {
 			deadline = min(deadline, left)
@@ -928,6 +998,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			err = errors.New(message)
 		}
 		return Response{Failure: failure}, err
+	}
+	if epoch != recordEpoch {
+		return Response{}, ErrUnavailable
 	}
 	if cacheHintAsk(req) && !m.runtimeCacheHintEligible(pluginID, epoch, req.CacheHintSearch) {
 		// The runtime may have been opened from another version (a cached
@@ -1660,6 +1733,7 @@ func (m *Manager) SetShadow(ctx context.Context, id string, shadow bool) error {
 	m.mu.Unlock()
 	m.syncPosterBadgeSets(ctx, r)
 	m.syncLiveFeeds(ctx, r)
+	m.syncSeasons(ctx, r)
 	m.broadcast(ctx)
 	return nil
 }
@@ -1715,7 +1789,16 @@ func (m *Manager) Remove(ctx context.Context, id string, undoFirst bool) error {
 			return ErrUnavailable
 		}
 	}
+	m.fetchTrafficFlushMu.Lock()
+	m.fetchTrafficMu.Lock()
+	for key := range m.fetchTraffic {
+		if key.plugin == id {
+			delete(m.fetchTraffic, key)
+		}
+	}
+	m.fetchTrafficMu.Unlock()
 	err = m.store.purge(ctx, id)
+	m.fetchTrafficFlushMu.Unlock()
 	m.storageMu.Unlock()
 	if err != nil {
 		return err

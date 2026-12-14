@@ -8,8 +8,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/container/ebml"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -271,19 +273,70 @@ func ProbeSource(ctx context.Context, src io.ReaderAt, size int64) (*core.MediaI
 		// Stream statistics are optional. On range-backed playback, a cold
 		// tail or first-cluster read must not hold up usable stream headers.
 		// The background trailer fill can complete the same facts later.
-		factsCtx := ctx
 		if _, ranges := src.(metadataReader); ranges && core.IsPlaybackProbe(ctx) {
-			var cancel context.CancelFunc
-			factsCtx, cancel = context.WithTimeout(ctx, 750*time.Millisecond)
-			defer cancel()
+			applyMKVStreamFactsWithin(ctx, src, size, m, mkvFactsWait)
+			return m, nil
 		}
-		applyMKVTagBitrates(factsCtx, src, size, m)
-		applyMKVHeaderBitrates(factsCtx, src, size, m)
+		applyMKVTagBitrates(ctx, src, size, m)
+		applyMKVHeaderBitrates(ctx, src, size, m)
 		return m, nil
 	case isISOBMFF(head):
 		return s.mp4()
 	}
 	return nil, incomplete("container not supported natively")
+}
+
+// mkvFactsWait bounds how long a range-backed playback probe waits for the
+// optional Matroska stream statistics.
+const mkvFactsWait = 750 * time.Millisecond
+
+// mkvFactsReadLimit bounds the statistics reads that outlive mkvFactsWait.
+const mkvFactsReadLimit = 30 * time.Second
+
+// applyMKVStreamFactsWithin applies the tag and AC-3 header bitrates that
+// arrive within wait, exactly as reads bounded by wait would. The reads keep
+// running past the wait instead of being cancelled: the trailer fill, the
+// keyframe-index fill and ffmpeg's open read the same cold tail articles and
+// first cluster, and a cancelled fetch made them start it again from
+// scratch. Their late results are discarded; the trailer fill merges them
+// without changing a decision already made. A probe abandoned before the
+// wait ends abandons the reads too.
+func applyMKVStreamFactsWithin(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo, wait time.Duration) {
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mkvFactsReadLimit)
+	stop := context.AfterFunc(ctx, cancel)
+	work := *m
+	work.Streams = slices.Clone(m.Streams)
+	// Each step applies all of its facts or none; publishing after each
+	// keeps what a read bounded by wait would have kept.
+	steps := make(chan []core.StreamInfo, 2)
+	var timedOut atomic.Bool
+	go func() {
+		defer cancel()
+		applyMKVTagBitrates(readCtx, src, size, &work)
+		steps <- slices.Clone(work.Streams)
+		if timedOut.Load() {
+			return
+		}
+		applyMKVHeaderBitrates(readCtx, src, size, &work)
+		steps <- slices.Clone(work.Streams)
+	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for range 2 {
+		select {
+		case streams := <-steps:
+			m.Streams = streams
+		case <-timer.C:
+			timedOut.Store(true)
+			stop()
+			return
+		case <-ctx.Done():
+			stop()
+			cancel()
+			return
+		}
+	}
+	stop()
 }
 
 // ProbeHeader probes only container headers (Matroska EBML/Info/Tracks or MP4
@@ -515,6 +568,9 @@ func (s *nativeSource) matroska() (*core.MediaInfo, error) {
 			return nil, err
 		}
 		if !accepted {
+			if t.kind == 2 {
+				return nil, incomplete("invalid audio TrackEntry")
+			}
 			continue
 		}
 		index++
@@ -639,6 +695,9 @@ func probeMKVTrailer(ctx context.Context, src io.ReaderAt, size int64, m *core.M
 			m.ChaptersProbed = true
 		}
 		changed = m.ChaptersProbed
+	}
+	if tracks == nil {
+		tracks = element(mkvTracks)
 	}
 	if tracks == nil {
 		return changed
@@ -1177,12 +1236,10 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	// regional audio/subtitle preferences match; non-regional tags still
 	// follow legacy Language to match libavformat.
 	si.Language = normalizeLanguage(t.language)
-	if t.bcp47 != "" {
-		if norm := normalizeBCP47Language(t.bcp47); norm != "" {
-			if !t.hasLanguage || (strings.Contains(norm, "-") && (si.Language == "" || sameLanguagePrimary(si.Language, norm))) {
-				si.Language = norm
-			}
-		}
+	bcpLanguage := normalizeBCP47Language(t.bcp47)
+	if bcpLanguage != "" && (!t.hasLanguage || (strings.Contains(bcpLanguage, "-") &&
+		(si.Language == "" || sameLanguagePrimary(si.Language, bcpLanguage)))) {
+		si.Language = bcpLanguage
 	}
 	var err error
 	switch t.kind {
@@ -1191,6 +1248,9 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 		err = t.video(&si)
 	case audio:
 		si.Type = "audio"
+		if !t.hasLanguage && bcpLanguage == "" {
+			si.ImplicitLanguage, si.Language = si.Language, ""
+		}
 		err = t.audio(&si)
 	default:
 		si.Type = "subtitle"

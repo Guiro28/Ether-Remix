@@ -102,13 +102,15 @@ type FrontendUploadBlob struct {
 
 // Request is the HTTP-shaped plugin request (SPEC 5.1.2 / 5.2).
 type Request struct {
-	Op      string              `json:"op,omitempty"`
-	ID      string              `json:"id,omitempty"`
-	Method  string              `json:"method"`
-	Path    string              `json:"path"`
-	Query   map[string][]string `json:"query,omitempty"`
-	Headers map[string]string   `json:"headers,omitempty"`
-	Body    json.RawMessage     `json:"body,omitempty"`
+	HostAPIVersion int                 `json:"hostApiVersion,omitempty"`
+	SearchPurpose  string              `json:"searchPurpose,omitempty"`
+	Op             string              `json:"op,omitempty"`
+	ID             string              `json:"id,omitempty"`
+	Method         string              `json:"method"`
+	Path           string              `json:"path"`
+	Query          map[string][]string `json:"query,omitempty"`
+	Headers        map[string]string   `json:"headers,omitempty"`
+	Body           json.RawMessage     `json:"body,omitempty"`
 	// BodyBase64 is the exact request bytes when the caller needs them
 	// byte-for-byte; ContentType is the caller's Content-Type. A non-JSON
 	// body arrives only in BodyBase64.
@@ -150,7 +152,7 @@ type Response struct {
 // http.fetch, http.fetchMany, http.fetchToCache, archive.list, archive.open, archive.read, archive.extract, catalog.search, catalog.get, viewers.history,
 // viewers.setWatchState, collections.upsert, kinds.upsert, kinds.delete,
 // kinds.items, sources.resolve, cache.put, cache.open, cache.read, cache.stat, cache.usage, cache.rasterize, cache.delete, frontend.streamURL,
-// folders.roots, folders.list, folders.stat, events.publish, notify.owner, log. Args is a JSON array of positional
+// folders.roots, folders.list, folders.stat, events.publish, notify.owner, calendar.active, log. Args is a JSON array of positional
 // arguments; the result is any JSON value. Return a *Fault to classify the
 // failure (forbidden for a missing or revoked grant).
 type Host interface {
@@ -173,7 +175,8 @@ var DefaultCosts = map[string]int64{
 	"kinds.get": 15, "kinds.state": 15, "kinds.favorite": 20, "kinds.played": 20, "kinds.rate": 20, "kinds.favorites": 20,
 	"kinds.playlists": 20, "kinds.playlist": 20, "kinds.playlistCreate": 50, "kinds.playlistUpdate": 50, "kinds.playlistDelete": 20, "kinds.expand": 50, "kinds.search": 50,
 	"sources.resolve": 100, "cache.put": 50, "cache.open": 20, "cache.delete": 10, "frontend.streamURL": 5,
-	"folders.frame": 20, "folders.hashStart": 20, "folders.hashPoll": 20, "folders.hashCancel": 20, "folders.hash": 20, "folders.roots": 20, "folders.list": 20, "folders.stat": 20, "events.publish": 20, "notify.owner": 20, "settings.get": 5,
+	"frontend.quickConnect.initiate": 20, "frontend.quickConnect.poll": 20, "frontend.exchangeCode": 20,
+	"folders.matchNFO": 20, "folders.frame": 20, "folders.hashStart": 20, "folders.hashPoll": 20, "folders.hashCancel": 20, "folders.hash": 20, "folders.roots": 20, "folders.list": 20, "folders.stat": 20, "events.publish": 20, "notify.owner": 20, "settings.get": 5, "calendar.active": 1,
 	"ai.complete": 200, "media.probe": 100, "screens.invalidate": 10, "screens.putRecords": 20,
 }
 
@@ -834,21 +837,22 @@ type poolWaiter struct {
 }
 
 type pool struct {
-	makeFn      func(context.Context) (instance, error)
-	size        int
-	warm        bool
-	mu          sync.Mutex // guards done, idle, live, inUse, building, waiting, waiters and holders
-	done        bool
-	idle        []instance
-	live        int // idle + lent + building + in-flight waiter handoffs (<= size)
-	inUse       int
-	building    int
-	waiting     int
-	prioWaiters []*poolWaiter
-	normWaiters []*poolWaiter
-	exhaustions atomic.Int64
-	nextLease   uint64
-	holders     map[uint64]poolLeaseInfo
+	makeFn       func(context.Context) (instance, error)
+	size         int
+	warm         bool
+	mu           sync.Mutex // guards done, idle, live, inUse, building, waiting, waiters, holders and exhaustions
+	done         bool
+	idle         []instance
+	live         int // idle + lent + building + in-flight waiter handoffs (<= size)
+	inUse        int
+	building     int
+	waiting      int
+	prioWaiters  []*poolWaiter
+	normWaiters  []*poolWaiter
+	exhaustions  int64
+	onExhaustion func(route string, stats PoolStats, handoffs int)
+	nextLease    uint64
+	holders      map[uint64]poolLeaseInfo
 }
 
 func newPool(size int, makeFn func(context.Context) (instance, error)) *pool {
@@ -898,17 +902,36 @@ func (p *pool) releaseLeaseLocked(leaseID uint64) {
 	}
 }
 
-func (p *pool) recordExhaustion() PoolStats {
-	p.exhaustions.Add(1)
-	return p.snapshot()
+// rejectBusyLocked captures the state at a failed acquire, before a release
+// can change it. Log after unlocking so logging never holds up the pool.
+func (p *pool) rejectBusyLocked(route string) *Error {
+	if p.onExhaustion == nil || p.live < p.size || len(p.idle) != 0 {
+		p.mu.Unlock()
+		return poolBusyError()
+	}
+	p.exhaustions++
+	stats := p.snapshotLocked()
+	handoffs := p.live - stats.InUse - stats.Building - stats.Idle
+	p.mu.Unlock()
+	p.onExhaustion(route, stats, handoffs)
+	return poolBusyError()
+}
+
+func poolBusyError() *Error {
+	return &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
 }
 
 func (p *pool) snapshot() PoolStats {
 	if p == nil {
 		return PoolStats{}
 	}
-	now := time.Now()
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.snapshotLocked()
+}
+
+func (p *pool) snapshotLocked() PoolStats {
+	now := time.Now()
 	holders := make([]PoolHolder, 0, len(p.holders))
 	for _, info := range p.holders {
 		held := now.Sub(info.since)
@@ -927,10 +950,9 @@ func (p *pool) snapshot() PoolStats {
 		Idle:        len(p.idle),
 		Building:    p.building,
 		Waiting:     p.waiting,
-		Exhaustions: p.exhaustions.Load(),
+		Exhaustions: p.exhaustions,
 		Holders:     holders,
 	}
-	p.mu.Unlock()
 	sort.Slice(stats.Holders, func(i, j int) bool {
 		if stats.Holders[i].Held != stats.Holders[j].Held {
 			return stats.Holders[i].Held > stats.Holders[j].Held
@@ -1013,6 +1035,10 @@ func (p *pool) getInternal(ctx context.Context, route string, track, priority, n
 		p.mu.Unlock()
 		return nil, 0, &Error{Status: StatusError, Message: ErrClosed.Error(), Err: ErrClosed}
 	}
+	if ctx.Err() != nil {
+		p.mu.Unlock()
+		return nil, 0, poolBusyError()
+	}
 	if len(p.idle) > 0 && (priority || len(p.prioWaiters) == 0) {
 		n := len(p.idle) - 1
 		in := p.idle[n]
@@ -1052,8 +1078,7 @@ func (p *pool) getInternal(ctx context.Context, route string, track, priority, n
 		return in, leaseID, nil
 	}
 	if noWait {
-		p.mu.Unlock()
-		return nil, 0, &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
+		return nil, 0, p.rejectBusyLocked(route)
 	}
 	w := &poolWaiter{ch: make(chan instance, 1), priority: priority}
 	if priority {
@@ -1089,6 +1114,9 @@ func (p *pool) getInternal(ctx context.Context, route string, track, priority, n
 		p.mu.Lock()
 		p.waiting--
 		removed := p.removeWaiterLocked(w)
+		if removed && ctx.Err() == context.DeadlineExceeded {
+			return nil, 0, p.rejectBusyLocked(route)
+		}
 		p.mu.Unlock()
 		if !removed {
 			// A producer already popped w and delivered (or closed) w.ch.
@@ -1099,7 +1127,7 @@ func (p *pool) getInternal(ctx context.Context, route string, track, priority, n
 				return nil, 0, &Error{Status: StatusError, Message: ErrClosed.Error(), Err: ErrClosed}
 			}
 		}
-		return nil, 0, &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
+		return nil, 0, poolBusyError()
 	}
 }
 
@@ -1296,6 +1324,7 @@ func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, err
 		p.sharedWorkSlots = make(chan struct{}, 1)
 	}
 	p.svc = newPool(p.lim.PoolSize, makeSvc)
+	p.svc.onExhaustion = p.logPoolExhaustion
 	p.hot = newWarmPool(p.lim.PoolSize, makeHot)
 }
 
@@ -1336,11 +1365,7 @@ func formatPoolHolders(holders []PoolHolder) []string {
 	return out
 }
 
-func (p *Plugin) recordPoolExhaustion(route string) {
-	if p == nil || p.svc == nil {
-		return
-	}
-	snap := p.svc.recordExhaustion()
+func (p *Plugin) logPoolExhaustion(route string, snap PoolStats, handoffs int) {
 	if p.eng != nil && p.eng.logger != nil {
 		p.eng.logger.Warn("wasm: plugin instance pool exhausted",
 			"plugin", p.id,
@@ -1349,6 +1374,7 @@ func (p *Plugin) recordPoolExhaustion(route string) {
 			"in_use", snap.InUse,
 			"idle", snap.Idle,
 			"building", snap.Building,
+			"handoffs", handoffs,
 			"waiting", snap.Waiting,
 			"exhaustions", snap.Exhaustions,
 			"holders", formatPoolHolders(snap.Holders),
@@ -1379,17 +1405,21 @@ func (p *Plugin) Call(ctx context.Context, req Request) (Response, error) {
 	return resp, err
 }
 
-func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, route string, noWait bool) *Error {
+// Lane limits reserve capacity for other work. A lane can be full while the
+// instance pool still has room, so return busy without recording exhaustion.
+func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait bool) *Error {
 	if lane == nil {
 		return nil
+	}
+	if ctx.Err() != nil {
+		return poolBusyError()
 	}
 	if noWait {
 		select {
 		case lane <- struct{}{}:
 			return nil
 		default:
-			p.recordPoolExhaustion(route)
-			return &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
+			return poolBusyError()
 		}
 	}
 	select {
@@ -1398,8 +1428,7 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, route stri
 	case <-p.closeCh:
 		return &Error{Status: StatusError, Message: ErrClosed.Error(), Err: ErrClosed}
 	case <-ctx.Done():
-		p.recordPoolExhaustion(route)
-		return &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
+		return poolBusyError()
 	}
 }
 
@@ -1452,9 +1481,6 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		in, leaseID, err = p.svc.getForRoutePriority(waitCtx, req.Path, true)
 		waitCancel()
 		if err != nil {
-			if errors.Is(err, ErrPoolBusy) {
-				p.recordPoolExhaustion(req.Path)
-			}
 			out.Status = StatusTimeout
 			if e, ok := err.(*Error); ok {
 				out.Status = e.Status
@@ -1506,21 +1532,21 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		// with LIFO defer release guarantees putLease returns the instance before
 		// freeing lane slots and prevents deadlocks.
 		if BackgroundPoolPath(req.Path) && p.jobSlots != nil {
-			if laneErr := p.acquireLane(callCtx, p.jobSlots, req.Path, hintSearch); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.jobSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.jobSlots }()
 		}
 		if p.nonResolveSlots != nil {
-			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, req.Path, hintSearch); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.nonResolveSlots }()
 		}
 		if p.sharedWorkSlots != nil && (BackgroundPoolPath(req.Path) || FrontendAdapterPath(req.Path)) {
-			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, req.Path, hintSearch); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
@@ -1545,9 +1571,6 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			in, leaseID, err = p.svc.getForRoutePriority(callCtx, req.Path, false)
 		}
 		if err != nil {
-			if errors.Is(err, ErrPoolBusy) {
-				p.recordPoolExhaustion(req.Path)
-			}
 			out.Status = StatusTimeout
 			if e, ok := err.(*Error); ok {
 				out.Status = e.Status

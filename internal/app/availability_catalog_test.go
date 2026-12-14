@@ -62,7 +62,7 @@ func TestPremiereVisibilityBeforePaginationAndSearch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r := resolver.New(nil, nil, nil, cfg, resolver.Options{})
+	r := resolver.New(nil, nil, db, cfg, resolver.Options{PinVisibilityChanged: c.InvalidatePlaybackPinVisibility})
 	defer r.Close()
 	a, err := availability.New(availability.Deps{DB: db, Config: func() config.Config { return cfg }, Feeds: premiereNoNetwork{t}, Catalog: c, Validator: r, Now: func() time.Time { return now }})
 	if err != nil {
@@ -72,8 +72,12 @@ func TestPremiereVisibilityBeforePaginationAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.RecordSearch(t.Context(), ep, []core.Release{{ID: "proof", Name: "D.Premiere.S01E01.1080p.WEB-DL", Indexer: "Fake"}})
 	wrapped := availabilityCatalog{Catalog: c, availability: a}
+	a.RecordSearch(t.Context(), ep, []core.Release{{ID: "proof", Name: "D.Premiere.S01E01.1080p.WEB-DL", Indexer: "Fake"}})
+	if p, e := wrapped.Browse(t.Context(), core.BrowseQuery{Filter: core.Filter{Type: core.TypeShow}, Sort: core.SortTitle, Limit: 10}); e != nil || p.Total != 1 || len(p.Items) != 1 || p.Items[0].Key != core.ShowKey(5) {
+		t.Fatalf("unverified RecordSearch opened premiere show: %+v %v", p, e)
+	}
+	a.Observe(t.Context(), ep, core.Release{ID: "proof", Name: "D.Premiere.S01E01.1080p.WEB-DL", Indexer: "Fake"})
 	for offset, want := range []core.RatingKey{core.ShowKey(4), core.ShowKey(5)} {
 		p, e := wrapped.Browse(t.Context(), core.BrowseQuery{Filter: core.Filter{Type: core.TypeShow}, Sort: core.SortTitle, Limit: 1, Offset: offset})
 		if e != nil || p.Total != 2 || len(p.Items) != 1 || p.Items[0].Key != want {
@@ -95,6 +99,24 @@ func TestPremiereVisibilityBeforePaginationAndSearch(t *testing.T) {
 	if err != nil || len(children[core.ShowKey(2)]) != 1 || len(children[core.ShowKey(3)]) != 1 {
 		t.Fatalf("lost unreleased metadata: %+v %v", children, err)
 	}
+
+	c.SetPlaybackPins(r.HasPlaybackPin)
+	futureKey := core.EpisodeKey(2, 1, 1)
+	if _, err := r.Pin(t.Context(), futureKey, "", core.Release{ID: "owner-copy", Name: "Owner copy"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	future, err := c.CachedGet(t.Context(), futureKey)
+	if err != nil || future == nil || !future.IsFutureRelease(now) {
+		t.Fatalf("pinned future episode: %+v %v", future, err)
+	}
+	if got := a.FilterDiscovery(t.Context(), []core.Title{*future}); len(got) != 1 {
+		t.Fatalf("discovery hid the pinned future episode: %+v", got)
+	}
+	if p, err := wrapped.Browse(t.Context(), core.BrowseQuery{Filter: core.Filter{Type: core.TypeShow}, Sort: core.SortTitle, Limit: 1}); err != nil ||
+		p.Total != 3 || len(p.Items) != 1 || p.Items[0].Key != core.ShowKey(2) {
+		t.Fatalf("show with pinned premiere: %+v %v", p, err)
+	}
+
 }
 
 func TestAvailabilityCatalogFirstCharacterMatchesBrowse(t *testing.T) {

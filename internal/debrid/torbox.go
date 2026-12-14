@@ -18,6 +18,8 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // TorBox API v1 (https://api.torbox.app/v1/api). Bearer token auth;
@@ -41,9 +43,10 @@ const (
 )
 
 type torBox struct {
-	api  *accountPacer
-	key  string
-	opts ProviderOptions
+	api         *accountPacer
+	key         string
+	opts        ProviderOptions
+	mediaOrigin string
 	// edgeApproval, when set (tests), aliases fixture hosts as CDN edges of
 	// each other; production approval runs without it.
 	edgeApproval func(raw, candidate string) bool
@@ -56,7 +59,11 @@ type torBox struct {
 }
 
 func newTorBox(key string, opts ProviderOptions) *torBox {
-	return &torBox{api: opts.paces.forAccount("torbox", key, opts.Now), key: key, opts: opts.withDefaults(torBoxBase), known: make(map[string]string)}
+	if opts.MediaHTTPClient == nil {
+		base := egress.Client(egress.CapDebrid, 20*time.Second)
+		opts.MediaHTTPClient = (&safefetch.Guard{}).Client(base)
+	}
+	return &torBox{api: opts.paces.forAccount("torbox", key, opts.Now), key: key, opts: opts.withDefaults(torBoxBase), mediaOrigin: opts.BaseURL, known: make(map[string]string)}
 }
 
 func (p *torBox) apiAccount() *accountPacer { return p.api }
@@ -209,7 +216,8 @@ func matchesQueuedHash(candidate string, hashes ...string) bool {
 	return false
 }
 
-func (p *torBox) do(ctx context.Context, r apiRequest) (json.RawMessage, error) {
+func (p *torBox) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retErr error) {
+	defer scrubProviderError(&retErr, p.key)
 	r.pace = p.api
 	status, body, err := call(ctx, p.opts.HTTPClient, p.opts.BaseURL, r, func(req *http.Request) {
 		req.Header.Set("Authorization", "Bearer "+p.key)
@@ -226,7 +234,10 @@ func (p *torBox) do(ctx context.Context, r apiRequest) (json.RawMessage, error) 
 		return env.Data, nil
 	}
 	if derr != nil {
-		return nil, derr
+		if status < 200 || status >= 300 {
+			return nil, statusError("torbox", status, "")
+		}
+		return nil, fmt.Errorf("%w: %w", ErrTransport, derr)
 	}
 	logProviderResponse(ctx, p.key, status, env.Error, env.Detail)
 	return nil, p.classify(status, env)
@@ -278,15 +289,22 @@ func (p *torBox) CheckCached(ctx context.Context, hashes []string) (map[string]b
 			return nil, err
 		}
 		var found map[string]json.RawMessage
-		if t := bytes.TrimSpace(data); len(t) > 0 && t[0] == '{' {
-			_ = json.Unmarshal(t, &found)
+		if err := json.Unmarshal(data, &found); err != nil || found == nil {
+			return nil, fmt.Errorf("torbox: unexpected cache response: %w", ErrTransport)
+		}
+		values := make(map[string]json.RawMessage, len(found))
+		for h, value := range found {
+			values[strings.ToLower(h)] = value
 		}
 		for _, h := range batch {
-			_, ok := found[strings.ToLower(h)]
-			if !ok {
-				_, ok = found[strings.ToUpper(h)]
+			h = strings.ToLower(h)
+			value := bytes.TrimSpace(values[h])
+			switch {
+			case len(value) == 0, bytes.Equal(value, []byte("false")):
+				out[h] = false
+			case value[0] == '{', bytes.Equal(value, []byte("true")):
+				out[h] = true
 			}
-			out[strings.ToLower(h)] = ok
 		}
 	}
 	return out, nil
@@ -296,7 +314,7 @@ func (p *torBox) Find(ctx context.Context, hash string) (string, error) {
 	if id := p.findKnown(hash); id != "" {
 		return id, nil
 	}
-	return p.list.findShared(ctx, p.opts.Now(), hash, p.loadList)
+	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
 }
 
 func (p *torBox) findBackground(ctx context.Context, hash string) string {
@@ -308,16 +326,14 @@ func (p *torBox) loadList(ctx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var items []tbTorrent
-	if t := bytes.TrimSpace(data); len(t) > 0 && t[0] == '[' {
-		if err := json.Unmarshal(t, &items); err != nil {
-			return nil, errors.New("torbox: unexpected torrent list")
-		}
+	items, err := decodeTorBoxTorrents(data)
+	if err != nil {
+		return nil, err
 	}
-	m := map[string]string{}
+	m := make(map[string]string)
 	for _, it := range items {
-		if it.DownloadPresent {
-			m[strings.ToLower(it.Hash)] = it.ID.String()
+		if id := tbID(it.ID); id != "" && it.Hash != "" && (it.DownloadPresent || it.DownloadFinished) {
+			m[strings.ToLower(it.Hash)] = id
 		}
 	}
 	return m, nil
@@ -436,7 +452,7 @@ func (p *torBox) torrent(ctx context.Context, id string) (*tbTorrent, error) {
 		return nil, err
 	}
 	var t tbTorrent
-	if err := json.Unmarshal(data, &t); err != nil || t.ID.String() == "" {
+	if err := json.Unmarshal(data, &t); err != nil || tbID(t.ID) == "" {
 		return nil, fmt.Errorf("torbox: torrent %s not listed: %w", id, ErrGone)
 	}
 	return &t, nil
@@ -528,20 +544,14 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 			}
 		}
 	}
-	cleanup := func() bool {
-		if added && req.RemoveUncached {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			if req.mayRemove(rctx, id) {
-				return p.Remove(rctx, id) == nil
-			}
-		}
-		return false
-	}
+	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
 	var t *tbTorrent
 	var err error
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		if t, err = p.torrent(ctx, id); err != nil {
+			if errors.Is(err, ErrGone) {
+				p.forgetKnown(id)
+			}
 			if !added || !errors.Is(err, ErrGone) {
 				return nil, err
 			}
@@ -594,10 +604,14 @@ func (p *torBox) requestDL(ctx context.Context, torrentID, fileID string, size i
 	q := url.Values{"token": {p.key}, "torrent_id": {torrentID}, "file_id": {fileID}, "zip_link": {"false"}}
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/requestdl", query: q})
 	if err != nil {
+		if errors.Is(err, ErrGone) {
+			p.forgetKnown(torrentID)
+		}
 		return DirectLink{}, err
 	}
 	var link string
 	if err := json.Unmarshal(data, &link); err != nil || link == "" {
+		p.forgetKnown(torrentID)
 		return DirectLink{}, fmt.Errorf("torbox: requestdl returned no link: %w", ErrGone)
 	}
 	return DirectLink{URL: link, Size: size, Expires: p.opts.Now().Add(torBoxLinkTTL)}, nil
@@ -607,16 +621,9 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 	if torrentID == "" {
 		return nil
 	}
-	p.list.forget(torrentID)
+	p.forgetKnown(torrentID)
 	p.recent.forget(torrentID)
 	p.forgetZipCD(torrentID)
-	p.knownMu.Lock()
-	for hash, id := range p.known {
-		if id == torrentID {
-			delete(p.known, hash)
-		}
-	}
-	p.knownMu.Unlock()
 	n, err := strconv.ParseInt(torrentID, 10, 64)
 	var idv any = torrentID
 	if err == nil {

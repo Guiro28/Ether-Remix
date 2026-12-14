@@ -43,6 +43,7 @@ type AdapterOptions struct {
 	Assign        func(context.Context, core.HLSRequest) (Assignment, error)
 	Decide        func(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision
 	Hardware      core.HWAccel
+	HardwareFunc  func() core.HWAccel
 	Capacity      int
 }
 type Adapter struct {
@@ -89,7 +90,12 @@ func (a *Adapter) Probe(context.Context, string) (*core.MediaInfo, error) { retu
 func (a *Adapter) Decide(i core.MediaInfo, c core.ClientCaps, o core.DecideOptions) core.Decision {
 	return a.opts.Decide(i, c, o)
 }
-func (a *Adapter) HWAccel() core.HWAccel { return a.opts.Hardware }
+func (a *Adapter) HWAccel() core.HWAccel {
+	if a.opts.HardwareFunc != nil {
+		return a.opts.HardwareFunc()
+	}
+	return a.opts.Hardware
+}
 func (a *Adapter) StartHLS(ctx context.Context, r core.HLSRequest) (core.HLSSession, error) {
 	s, _, e := a.StartHLSOwned(ctx, r)
 	return s, e
@@ -370,6 +376,13 @@ func (s *Session) observe(r *http.Response) error {
 	if !validRungs(st.Rungs) {
 		return ErrUncertain
 	}
+	// Verified retirement frees the adapter slot before publishing done.
+	// Take the adapter lock first, as Adapter.Session does.
+	retired := st.State == "retired" && s.adapter != nil
+	if retired {
+		s.adapter.mu.Lock()
+		defer s.adapter.mu.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.independent = st.IndependentSegments
@@ -402,6 +415,9 @@ func (s *Session) observe(r *http.Response) error {
 	if st.State == "retired" || st.State == "unverified" {
 		if st.State == "unverified" {
 			s.terminal = core.ErrEncoderInputUnverified
+		}
+		if retired && s.adapter.sessions[s.id] == s {
+			delete(s.adapter.sessions, s.id)
 		}
 		close(s.done)
 	}

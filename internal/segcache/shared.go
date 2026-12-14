@@ -4,16 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -62,7 +61,14 @@ type sharedCache struct {
 	token string
 	c     *Cache
 	// Guarded by c.mu. Only this process's active transient pins are renewed.
-	active map[string]map[string]bool
+	active  map[string]map[string]bool
+	touches map[sharedTouch]time.Time // pending recency updates, guarded by c.mu
+}
+
+type sharedTouch struct {
+	id      string
+	segment int
+	file    string
 }
 
 // OpenShared opens a NAS pool. The directory must already exist and be mounted.
@@ -187,32 +193,69 @@ func validFile(file string) bool {
 	_, err := hex.DecodeString(file)
 	return err == nil
 }
-func (s *sharedCache) get(id string, seg int) ([]byte, bool) {
+func (s *sharedCache) get(ctx context.Context, id string, seg int) ([]byte, bool) {
 	if s.closed() {
 		return nil, false
 	}
-	ctx, cancel := s.context()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var file string
 	var size, touched int64
 	err := s.db.QueryRowContext(ctx, `SELECT file,size,touched FROM segcache_segments WHERE release_id=? AND segment=?`, id, seg).Scan(&file, &size, &touched)
-	if err != nil || !validFile(file) || s.checkMount() != nil {
+	if err != nil || !validFile(file) || ctx.Err() != nil {
+		return s.miss()
+	}
+	if s.checkMount() != nil || ctx.Err() != nil {
 		return s.miss()
 	}
 	b, err := readSegment(s.path(file), size)
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		return s.miss()
 	}
-	if now := time.Now(); now.Unix()-touched >= 60 {
-		_, _ = s.db.ExecContext(ctx, `UPDATE segcache_segments SET touched=?,touched_nanos=? WHERE release_id=? AND segment=? AND file=?`, now.Unix(), now.Nanosecond(), id, seg, file)
-		_, _ = s.db.ExecContext(ctx, `UPDATE segcache_releases SET touched=? WHERE release_id=? AND touched<?`, time.Now().Unix(), id, time.Now().Unix()-60)
-	}
 	s.c.mu.Lock()
+	if now := time.Now(); !s.c.closed && now.Unix()-touched >= 60 {
+		if s.touches == nil {
+			s.touches = make(map[sharedTouch]time.Time)
+		}
+		s.touches[sharedTouch{id, seg, file}] = now
+	}
 	s.c.metrics.Hits++
 	s.c.metrics.ServedBytes += int64(len(b))
 	s.c.mu.Unlock()
 	return b, true
 }
+
+// flushTouches batches recent hits off the request path. Match the immutable
+// file name so a queued hit cannot refresh a replacement.
+func (s *sharedCache) flushTouches(ctx context.Context) error {
+	s.c.mu.Lock()
+	touches := s.touches
+	s.touches = nil
+	s.c.mu.Unlock()
+	if len(touches) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	releases := make(map[string]int64)
+	for key, at := range touches {
+		sec, ns := at.Unix(), at.Nanosecond()
+		if _, err = tx.ExecContext(ctx, `UPDATE segcache_segments SET touched=?,touched_nanos=? WHERE release_id=? AND segment=? AND file=? AND (touched<? OR (touched=? AND touched_nanos<?))`, sec, ns, key.id, key.segment, key.file, sec, sec, ns); err != nil {
+			return err
+		}
+		releases[key.id] = max(releases[key.id], sec)
+	}
+	for id, at := range releases {
+		if _, err = tx.ExecContext(ctx, `UPDATE segcache_releases SET touched=? WHERE release_id=? AND touched<?`, at, id, at); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *sharedCache) peek(id string, seg, n int) ([]byte, int64, bool) {
 	if s.closed() {
 		return nil, 0, false
@@ -251,11 +294,12 @@ func (s *sharedCache) has(id string, seg int) bool {
 	_, err := os.Stat(s.path(file))
 	return err == nil
 }
-func (s *sharedCache) put(id string, seg int, b []byte, lease string) error {
+func (s *sharedCache) put(id string, seg int, head, b []byte, lease string) error {
+	n := int64(len(head)) + int64(len(b))
 	if lease != "" {
 		defer func() {
 			if lease != "" {
-				s.c.endReservation(lease, int64(len(b)))
+				s.c.endReservation(lease, n)
 			}
 		}()
 	}
@@ -271,7 +315,7 @@ func (s *sharedCache) put(id string, seg int, b []byte, lease string) error {
 	if off {
 		return nil
 	}
-	if budget > 0 && int64(len(b)) > budget {
+	if budget > 0 && n > budget {
 		return ErrTooLarge
 	}
 	if err := s.checkMount(); err != nil {
@@ -288,7 +332,7 @@ func (s *sharedCache) put(id string, seg int, b []byte, lease string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	if err := writeSharedSegment(path, b); err != nil {
+	if err := writeSharedSegment(path, head, b); err != nil {
 		return err
 	}
 	var err error
@@ -310,17 +354,17 @@ func (s *sharedCache) put(id string, seg int, b []byte, lease string) error {
 			return err
 		}
 		now := time.Now()
-		if _, err = tx.ExecContext(ctx, `INSERT INTO segcache_segments(release_id,segment,file,size,touched,touched_nanos) VALUES(?,?,?,?,?,?) ON CONFLICT(release_id,segment) DO UPDATE SET file=excluded.file,size=excluded.size,touched=excluded.touched,touched_nanos=excluded.touched_nanos`, id, seg, file, len(b), now.Unix(), now.Nanosecond()); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO segcache_segments(release_id,segment,file,size,touched,touched_nanos) VALUES(?,?,?,?,?,?) ON CONFLICT(release_id,segment) DO UPDATE SET file=excluded.file,size=excluded.size,touched=excluded.touched,touched_nanos=excluded.touched_nanos`, id, seg, file, n, now.Unix(), now.Nanosecond()); err != nil {
 			return err
 		}
 		count := 0
 		if old == "" {
 			count = 1
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO segcache_releases(release_id,bytes,segments,touched) VALUES(?,?,?,?) ON CONFLICT(release_id) DO UPDATE SET bytes=segcache_releases.bytes+excluded.bytes,segments=segcache_releases.segments+excluded.segments,touched=excluded.touched`, id, int64(len(b))-size, count, time.Now().Unix()); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO segcache_releases(release_id,bytes,segments,touched) VALUES(?,?,?,?) ON CONFLICT(release_id) DO UPDATE SET bytes=segcache_releases.bytes+excluded.bytes,segments=segcache_releases.segments+excluded.segments,touched=excluded.touched`, id, n-size, count, time.Now().Unix()); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=used+? WHERE id=1`, int64(len(b))-size); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=used+? WHERE id=1`, n-size); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, `SELECT used FROM segcache_pool WHERE id=1`).Scan(&used)
@@ -398,6 +442,9 @@ func (s *sharedCache) pin(id, reason string, add bool) error {
 			s.active[id][reason] = true
 		} else {
 			delete(s.active[id], reason)
+			if len(s.active[id]) == 0 {
+				delete(s.active, id)
+			}
 		}
 		s.c.mu.Unlock()
 	}
@@ -438,6 +485,35 @@ func (s *sharedCache) releaseBytes(id string) int64 {
 	var n int64
 	s.log(s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT bytes FROM segcache_releases WHERE release_id=?),0)`, id).Scan(&n))
 	return n
+}
+
+func (s *sharedCache) releaseCacheStates(ctx context.Context, ids []string) map[string]core.ReleaseCacheState {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played FROM segcache_releases WHERE release_id IN (`+strings.Repeat("?,", len(ids)-1)+"?)", args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make(map[string]core.ReleaseCacheState, len(ids))
+	for rows.Next() {
+		var id string
+		var played int64
+		var state core.ReleaseCacheState
+		if err := rows.Scan(&id, &state.Bytes, &state.Size, &played); err != nil {
+			return nil
+		}
+		if played > 0 {
+			state.LastPlayed = time.Unix(played, 0)
+		}
+		out[id] = state
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return out
 }
 
 type sharedProvenance struct {
@@ -659,6 +735,7 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int6
 	if need < 0 && !(expire && pooled) {
 		floorCap, floorOK = s.c.floorCap(s.sharedUsed)
 	}
+	s.flushPendingTouches()
 	ctx, cancel := s.context()
 	defer cancel()
 	var files []string
@@ -825,7 +902,14 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int6
 	s.c.mu.Unlock()
 	return more, reclaimed, unlinkErr
 }
+func (s *sharedCache) flushPendingTouches() {
+	ctx, cancel := s.context()
+	defer cancel()
+	s.log(s.flushTouches(ctx))
+}
+
 func (s *sharedCache) heartbeat() {
+	s.flushPendingTouches()
 	ctxGC, stopGC := s.context()
 	_, gcErr := s.db.ExecContext(ctxGC, `DELETE FROM segcache_writes WHERE expires<=`+s.nowSQL())
 	stopGC()
@@ -979,19 +1063,12 @@ func ValidateSharedMount(dir string, db *sql.DB) error {
 	return nil
 }
 
-func writeSharedSegment(path string, b []byte) error {
+func writeSharedSegment(path string, head, b []byte) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
-	var hdr [headerSize]byte
-	copy(hdr[:4], headerMagic[:])
-	binary.LittleEndian.PutUint32(hdr[4:8], crc32.Checksum(b, castagnoli))
-	binary.LittleEndian.PutUint64(hdr[8:16], uint64(len(b)))
-	_, err = f.Write(hdr[:])
-	if err == nil {
-		_, err = f.Write(b)
-	}
+	err = writeSegmentParts(f, head, b)
 	if err == nil {
 		err = f.Sync()
 	}

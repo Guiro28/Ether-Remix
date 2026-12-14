@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -69,9 +71,10 @@ func enabledAdapterMetas(rec plugins.Record) []plugins.FrontendAdapterMeta {
 	return man.Ether.Contributes.FrontendAdapters
 }
 
-func adapterLibraryVisible(ctx context.Context, pluginID string, lib core.Library) bool {
+func (a *App) adapterLibraryVisible(ctx context.Context, pluginID string, lib core.Library) bool {
 	key, ok := plugins.AdapterKeyFromContext(ctx)
-	return !lib.Hidden && (!ok || lib.PresentOverrides.AdapterEnabled(string(frontendadapter.AdapterID(pluginID, key))))
+	return !lib.Hidden && (!ok || lib.PresentOverrides.AdapterEnabled(string(frontendadapter.AdapterID(pluginID, key)))) &&
+		a.pluginsRT.kindCatalog.PluginLibraryScheduleOpen(ctx, lib)
 }
 
 // resolveLibraries maps an adapter's declared media-kind keys to the
@@ -94,11 +97,11 @@ func (c adapterCatalog) resolveLibraries(ctx context.Context, pluginID string, k
 
 // buildAdapterController constructs the FrontendAdapter lifecycle controller
 // and keeps it in step with plugin install/enable/disable/upgrade/remove.
-func (a *App) buildAdapterController(registry *frontend.Registry) (*frontendadapter.Controller, error) {
+func (a *App) buildAdapterController(registry *frontend.Registry, quick *identity.QuickConnect) (*frontendadapter.Controller, error) {
 	if a.pluginsRT == nil || a.pluginsRT.mgr == nil {
 		return nil, nil
 	}
-	ctrl, err := frontendadapter.NewController(adapterRegistry{Registry: registry, app: a}, adapterManager{Manager: a.pluginsRT.mgr, app: a}, adapterCatalog{app: a})
+	ctrl, err := frontendadapter.NewController(adapterRegistry{Registry: registry, app: a}, adapterManager{Manager: a.pluginsRT.mgr, app: a, quick: quick}, adapterCatalog{app: a})
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +281,7 @@ func (a *App) adapterItemAccess(ctx context.Context, pluginID string, viewerID i
 		return "", core.KindItem{}, 0, core.ErrNotFound
 	}
 	lib, err := a.libraries.Get(ctx, libID)
-	if err != nil || !adapterLibraryVisible(ctx, pluginID, lib) || !viewer.AllowsLibrary(lib.ID) {
+	if err != nil || !a.adapterLibraryVisible(ctx, pluginID, lib) || !viewer.AllowsLibrary(lib.ID) {
 		return "", core.KindItem{}, 0, core.ErrNotFound
 	}
 	if partIndex != nil {
@@ -329,7 +332,7 @@ func (a *App) adapterKindLibrary(ctx context.Context, pluginID string, viewerID 
 		}
 		return nil, core.Library{}, false, err
 	}
-	if !adapterLibraryVisible(ctx, pluginID, lib) || !viewer.AllowsLibrary(lib.ID) {
+	if !a.adapterLibraryVisible(ctx, pluginID, lib) || !viewer.AllowsLibrary(lib.ID) {
 		return viewer, lib, false, nil
 	}
 	return viewer, lib, true, nil
@@ -627,6 +630,22 @@ func (a *App) adapterMediaHandler() *frontendadapter.MediaHandler {
 		PrepareTicket: a.prepareAdapterTicket,
 		Log:           a.log.With("component", "kind-media"),
 		TrackWait:     a.pluginsRT.mgr.TrackFrontendPreparationWait,
+		ReportOpenFailure: func(ctx context.Context, viewer *core.Viewer, grant frontendadapter.StreamGrant, failure error) {
+			if a.playback == nil {
+				return
+			}
+			ref, err := core.ParseItemRef(grant.ItemID)
+			if err != nil {
+				return
+			}
+			item, _, err := items.GetByRef(ctx, ref)
+			if err != nil {
+				return
+			}
+			title := &core.Title{Key: item.Key, Title: item.Title}
+			caps := core.ClientCaps{Protocol: core.Protocol("plugin:" + grant.Adapter), Product: grant.Adapter}
+			a.playback.ReportPlaybackFailure(ctx, viewer, item.Key, title, caps, failure)
+		},
 		Viewer: func(ctx context.Context, id int64) (*core.Viewer, error) {
 			if a.users == nil {
 				return nil, core.ErrNotFound
@@ -752,7 +771,7 @@ func (a *App) prepareAdapterTicketRange(ctx context.Context, viewer *core.Viewer
 	// playback IDs, logs, or Activity.
 	scope := fmt.Sprintf("%s/%d/%s", token, part, strings.Join(accept, ","))
 	client := fmt.Sprintf("adapter-ticket/%x", sha256.Sum256([]byte(scope)))
-	caps := core.ClientCaps{Protocol: core.Protocol("plugin:" + adapter), ClientID: client}
+	caps := core.ClientCaps{Protocol: core.Protocol("plugin:" + adapter), ClientID: client, Product: adapter}
 	ps, ok := a.playback.SessionForSurfaceClient(string(caps.Protocol), viewer.ID, client, in.Title.Key)
 	if !ok {
 		var err error
@@ -789,12 +808,70 @@ func (r adapterRegistry) Unmount(ctx context.Context, id frontend.Protocol) erro
 // adapterManager adds host-owned binary delivery to the normal plugin calls.
 type adapterManager struct {
 	*plugins.Manager
-	app *App
+	app   *App
+	quick *identity.QuickConnect
+}
+
+func (m adapterManager) PairingCall(ctx context.Context, surface, operation string, arg json.RawMessage) (any, error) {
+	if m.quick == nil {
+		return nil, plugins.ErrPermissionDenied
+	}
+	if len(arg) > 4096 {
+		return nil, plugins.ErrInvalidPairingInput
+	}
+	switch operation {
+	case plugins.PairingInitiate:
+		var input struct {
+			DeviceID   string `json:"deviceId"`
+			DeviceName string `json:"deviceName"`
+			Client     string `json:"client"`
+			Version    string `json:"version"`
+		}
+		if json.Unmarshal(arg, &input) != nil || strings.TrimSpace(input.DeviceID) == "" || len(input.DeviceID) > 256 || len(input.DeviceName) > 256 || len(input.Client) > 256 || len(input.Version) > 128 {
+			return nil, plugins.ErrInvalidPairingInput
+		}
+		device := core.Device{ID: input.DeviceID, DeviceName: input.DeviceName, Client: input.Client, Version: input.Version}
+		code, secret, err := m.quick.Initiate(ctx, surface, device)
+		if err != nil {
+			return nil, err
+		}
+		details, err := m.quick.DetailsSurface(ctx, surface, secret)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"code": code, "secret": secret, "expiresAt": details.ExpiresAt.UTC()}, nil
+	case plugins.PairingPoll, plugins.PairingExchange:
+		var value string
+		if json.Unmarshal(arg, &value) != nil || value == "" || len(value) > 128 {
+			return nil, plugins.ErrInvalidPairingInput
+		}
+		if operation == plugins.PairingExchange {
+			token, err := m.quick.ExchangeAdapterCode(ctx, surface, value)
+			if errors.Is(err, core.ErrUnauthorized) {
+				return nil, plugins.ErrPermissionDenied
+			}
+			return map[string]string{"token": token}, err
+		}
+		token, err := m.quick.PollSurface(ctx, surface, value)
+		switch {
+		case errors.Is(err, identity.ErrQuickConnectPending):
+			return map[string]string{"status": "pending"}, nil
+		case errors.Is(err, core.ErrUnauthorized):
+			return map[string]string{"status": "expired"}, nil
+		case err != nil:
+			return nil, err
+		default:
+			return map[string]string{"status": "approved", "token": token}, nil
+		}
+	default:
+		return nil, plugins.ErrPermissionDenied
+	}
 }
 
 func (m adapterManager) AdapterLibraryVisible(ctx context.Context, protocol frontend.Protocol, id core.LibraryID) bool {
 	lib, err := m.app.libraries.Get(ctx, id)
-	return err == nil && lib.PresentOverrides.AdapterEnabled(string(protocol))
+	return err == nil && lib.PresentOverrides.AdapterEnabled(string(protocol)) &&
+		m.app.pluginsRT.kindCatalog.PluginLibraryScheduleOpen(ctx, lib)
 }
 
 func (m adapterManager) OpenFrontendBlob(ctx context.Context, pluginID string, viewerID int64, allowed []core.LibraryID, spec plugins.FrontendBlob) (io.ReadCloser, int64, error) {
@@ -869,7 +946,7 @@ func (a *App) adapterLibraryBlobAllowed(ctx context.Context, man *plugins.EtherB
 	for _, kind := range man.Contributes.MediaKinds {
 		if core.PluginLibraryKey(pluginID, kind.Key) == key {
 			lib, err := a.libraries.ByPluginKind(ctx, pluginID, kind.Key)
-			return err == nil && lib.Key == key && !lib.Hidden && viewer.AllowsLibrary(lib.ID) && slices.Contains(allowed, lib.ID)
+			return err == nil && lib.Key == key && a.adapterLibraryVisible(ctx, pluginID, lib) && viewer.AllowsLibrary(lib.ID) && slices.Contains(allowed, lib.ID)
 		}
 	}
 	return false

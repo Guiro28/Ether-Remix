@@ -201,6 +201,24 @@ func (c *Catalog) canonicalSourceKey(ctx context.Context, key core.RatingKey) (c
 	return canonical, err
 }
 
+// PreviousTitleKeys returns the published keys replaced by a canonical title.
+func (c *Catalog) PreviousTitleKeys(ctx context.Context, canonical core.RatingKey) ([]core.RatingKey, error) {
+	rows, err := c.db.QueryContext(ctx, `SELECT old_key FROM catalog_identity_alias WHERE canonical_key=? ORDER BY old_key`, canonical)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
 func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) error {
 	oldKey := t.Key
 	if !oldKey.Allocated() {
@@ -294,7 +312,7 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 	if err != nil {
 		return err
 	}
-	if err := reconcileTitleLocks(ctx, tx, oldKey, candidate, t.Type); err != nil {
+	if err := reconcileTitleLocks(ctx, tx, oldKey, candidate, t.Type, store.DialectOf(c.db) == store.Postgres); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET browsable=0 WHERE key=?`, oldKey); err != nil {
@@ -375,7 +393,8 @@ func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source 
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
+	preserveCounts := replace && source != core.MetadataTMDB && t.ChildCount == 0 && t.LeafCount == 0
+	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, preserveCounts: preserveCounts, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
 		return err
 	}
 	if t.Key.Allocated() && t.IDs.TMDB > 0 {
@@ -425,6 +444,17 @@ func (c *Catalog) openSourceTitle(ctx context.Context, key core.RatingKey, typ c
 	}
 	for _, ref := range refs {
 		if source := c.metadataSources.Get(ref.Source); source != nil && source.Configured() {
+			if noReadWait(ctx) {
+				wait := WithReadWaitBudget(ctx, hydrateWait)
+				loaded, err := c.hydrateValue(wait, "source-open:"+key.String(), hydrateWait, func(bg context.Context) (any, error) {
+					return c.MaterializeSourceTitle(bg, ref)
+				})
+				if err != nil {
+					return nil, err
+				}
+				copy := cloneTitle(*loaded.(*core.Title))
+				return &copy, nil
+			}
 			return c.MaterializeSourceTitle(ctx, ref)
 		}
 	}

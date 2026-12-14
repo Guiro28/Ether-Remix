@@ -11,7 +11,18 @@ const (
 	qsvLA  = "la_icq"
 	qsvICQ = "icq"
 	qsvVBR = "vbr"
+
+	qsvSessionUnsupportedReason     = "Quick Sync is not supported on this Intel graphics generation in this build. Switch Hardware acceleration to VA-API."
+	qsvSessionUnsupportedAutoReason = "Quick Sync is not supported on this Intel graphics generation in this build, and VA-API could not start, so video conversion uses the CPU."
 )
+
+func isQSVSessionUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "mfx session") && strings.Contains(s, "unsupported")
+}
 
 func qsvModes(s runSpec, enc string) []string {
 	if s.Rate.Quality {
@@ -77,6 +88,11 @@ func qsvDeinterlaceProbeArgs(device, enc string) []string {
 }
 
 func (d hwDetector) detectQSV(ctx context.Context, device string, f features) core.HWAccel {
+	hw, _ := d.detectQSVDevice(ctx, device, f)
+	return hw
+}
+
+func (d hwDetector) detectQSVDevice(ctx context.Context, device string, f features) (core.HWAccel, error) {
 	hw := core.HWAccel{Name: AccelQSV, Device: device,
 		QSVQualityModes: map[string][]string{}, QSVBitrateModes: map[string][]string{}}
 	for _, enc := range []string{"h264_qsv", "hevc_qsv", "av1_qsv"} {
@@ -88,6 +104,9 @@ func (d hwDetector) detectQSV(ctx context.Context, device string, f features) co
 				hw.QSVQualityModes[enc] = append(hw.QSVQualityModes[enc], mode)
 			} else {
 				d.log.Debug("QSV rate control probe failed", "device", device, "encoder", enc, "mode", mode, "err", err)
+				if isQSVSessionUnsupported(err) && len(hw.Encoders) == 0 && len(hw.QSVQualityModes[enc]) == 0 {
+					return hw, err
+				}
 			}
 		}
 		modes := hw.QSVQualityModes[enc]
@@ -114,7 +133,7 @@ func (d hwDetector) detectQSV(ctx context.Context, device string, f features) co
 	if len(hw.Encoders) > 0 && f.overlayEOF["overlay_qsv"] && d.testRun(ctx, qsvOverlayProbeArgs(device)) == nil {
 		hw.BitmapOverlay = "overlay_qsv"
 	}
-	return hw
+	return hw, nil
 }
 
 func qsvParameterError(stderr string) bool {
@@ -169,10 +188,13 @@ func (s *Session) retryQSVLocked(r *run) bool {
 }
 
 // qsvSoftwareFilterInput selects the proven Intel decoder when the video
-// filter chain consumes system-memory frames.
-func qsvSoftwareFilterInput(route string) []string {
+// filter chain consumes system-memory frames. The returned filters must head
+// that chain. Without -hwaccel_output_format, FFmpeg 7 and later still output
+// QSV surfaces, which no software filter accepts. Decode to surfaces and
+// download them in format, as the decode probe does.
+func qsvSoftwareFilterInput(route, format string) (input, download []string) {
 	if route == "d3d11va" {
-		return []string{"-init_hw_device", intelD3D11Device, "-hwaccel", "d3d11va", "-hwaccel_device", "dx"}
+		return []string{"-init_hw_device", intelD3D11Device, "-hwaccel", "d3d11va", "-hwaccel_device", "dx"}, nil
 	}
-	return []string{"-hwaccel", "qsv"}
+	return []string{"-hwaccel", "qsv", "-hwaccel_output_format", "qsv"}, []string{"hwdownload", "format=" + format}
 }

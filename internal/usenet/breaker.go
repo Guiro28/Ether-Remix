@@ -39,7 +39,10 @@ const (
 	tripNone tripCause = iota
 	tripConnect
 	tripCommand
+	tripReadTimeout // recorded on the command ladder after three consecutive read timeouts
 )
+
+const readTimeoutTripCount = 3
 
 type breaker struct {
 	mu            sync.Mutex
@@ -63,6 +66,7 @@ type breaker struct {
 	connectIPLocked bool // only a fresh recovery probe can clear an IP refusal
 	commandFailures int
 	commandUntil    time.Time
+	readTimeouts    int // consecutive read timeouts
 
 	authErr   error
 	authFails int       // consecutive failed logins (initial failure + probes)
@@ -207,6 +211,7 @@ func (b *breaker) connectOK(probeID uint64) {
 	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.readTimeouts = 0
 	if (probeID != 0 && b.networkProbe != probeID) || (probeID == 0 && b.connectIPLocked) {
 		return
 	}
@@ -262,6 +267,7 @@ func (b *breaker) bodyOK(probeID uint64) {
 	prevState, prevErr = b.reportedLocked()
 	b.commandFailures = 0
 	b.commandUntil = time.Time{}
+	b.readTimeouts = 0
 	if (probeID == 0 && !b.connectIPLocked) || (probeID != 0 && b.networkProbe == probeID) {
 		b.connectFailures = 0
 		b.connectUntil = time.Time{}
@@ -317,6 +323,17 @@ func (b *breaker) commandFailure(err error) time.Duration {
 	return b.open(&b.commandFailures, &b.commandUntil, tripCommand, err, false, 0)
 }
 
+func (b *breaker) readTimeout(err error) {
+	b.open(&b.commandFailures, &b.commandUntil, tripReadTimeout, err, true, 0)
+}
+
+// commandCompleted ends a read-timeout streak without clearing command backoff.
+func (b *breaker) commandCompleted() {
+	b.mu.Lock()
+	b.readTimeouts = 0
+	b.mu.Unlock()
+}
+
 func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err error, immediate bool, probeID uint64) time.Duration {
 	var notify bool
 	var trans bool
@@ -350,6 +367,16 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 			}
 		}
 	}()
+	if cause == tripReadTimeout {
+		b.lastErr, b.lastAt = err, b.now()
+		b.readTimeouts = min(b.readTimeouts+1, readTimeoutTripCount)
+		if b.readTimeouts < readTimeoutTripCount {
+			return 0
+		}
+		cause = tripCommand
+	} else {
+		b.readTimeouts = 0
+	}
 	*failures++
 	if immediate && *failures < b.failThreshold {
 		*failures = b.failThreshold
@@ -420,6 +447,7 @@ func (b *breaker) authFailureProbe(probeID uint64, err error) time.Duration {
 	}
 	b.probing = false
 	b.authErr = err
+	b.readTimeouts = 0
 	b.authFails++
 	d := b.authMin
 	for i := 1; i < b.authFails && d < b.authMax; i++ {
@@ -498,6 +526,7 @@ func (b *breaker) authProbeInconclusive(err error) {
 // noteError records a non-tripping error for statistics.
 func (b *breaker) noteError(err error) {
 	b.mu.Lock()
+	b.readTimeouts = 0
 	b.lastErr, b.lastAt = err, b.now()
 	b.mu.Unlock()
 }

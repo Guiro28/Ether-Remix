@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math/big"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -89,7 +90,7 @@ func (s *sourceOffers) authorize(ctx context.Context, scope frontend.VersionScop
 		lookup = s.broker.deps.Lookup
 	}
 	title, err := lookup(core.WithLiveApp(ctx, string(scope.Protocol)), viewer, scope.Device, item)
-	if err != nil || title == nil || title.Key != item || title.Type == core.TypeShow || title.Type == core.TypeSeason || (!title.Released.IsZero() && title.Released.After(s.broker.deps.Now())) {
+	if err != nil || title == nil || title.Key != item || title.Type == core.TypeShow || title.Type == core.TypeSeason || s.broker.titleUnreleased(ctx, title) {
 		return scope, core.ErrNotFound
 	}
 	return scope, nil
@@ -99,7 +100,7 @@ func (s *sourceOffers) headerScope(scope frontend.VersionScope) capability.Heade
 	return capability.HeaderScope{Namespace: sourceOfferNamespace, ViewerID: scope.Viewer.ID, Surface: string(s.protocol), DeviceID: scope.Device.ID}
 }
 
-func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.VersionScope, target frontend.SourceOfferTarget, allowed map[string]bool) (offerSelector, int64, error) {
+func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.VersionScope, target frontend.SourceOfferTarget, allowed map[string]bool, validateOffer bool) (offerSelector, int64, error) {
 	until := s.broker.deps.Now().Add(sourceOfferTTL).UnixMilli()
 	now := s.broker.deps.Now().UnixMilli()
 	if (target.VersionHandle == "") == (target.DetailSource == "") {
@@ -109,7 +110,7 @@ func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.
 	var item, expires int64
 	if target.DetailSource != "" {
 		kind, reference, revision = "detail", normalizeVersionHandle(target.DetailSource), target.ETag
-		if reference == "" || revision == "" || len(revision) > 512 {
+		if reference == "" || revision == "" || len(revision) > 512 || target.ListedRelease != "" {
 			return offerSelector{}, 0, core.ErrNotFound
 		}
 		query := `SELECT item_id,expires FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=? AND revision=? AND expires>?`
@@ -131,8 +132,17 @@ func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.
 		}
 		// Version ids do not expire; the offer's own TTL bounds it.
 		expires = until
-		if !allowed[release] {
+		if validateOffer && !allowed[release] {
 			return offerSelector{}, 0, core.ErrNotFound
+		}
+		if target.ListedRelease != "" {
+			if s.protocol != "silo" || len(target.ListedRelease) > 512 || core.IsAutoVersionSelector(target.ListedRelease) || core.IsExplicitVersionSlotSelector(target.ListedRelease) {
+				return offerSelector{}, 0, core.ErrNotFound
+			}
+			// A version reference starts with a normalized UUID. Include the
+			// advertised release in its identity so reranking issues a new ID
+			// and leaves the previous offer usable until it expires.
+			reference += "|" + target.ListedRelease
 		}
 	}
 	if core.RatingKey(item) != target.Item {
@@ -202,7 +212,7 @@ func (s *sourceOffers) IssueBatch(ctx context.Context, scope frontend.VersionSco
 	limits.LiveAfterMillis = now
 	result := make([]frontend.SourceOffer, 0, len(targets))
 	for _, target := range targets {
-		selector, expires, err := s.selector(ctx, tx, scope, target, allowed)
+		selector, expires, err := s.selector(ctx, tx, scope, target, allowed, true)
 		if err != nil {
 			return nil, err
 		}
@@ -223,7 +233,7 @@ func (s *sourceOffers) IssueBatch(ctx context.Context, scope frontend.VersionSco
 				return nil, err
 			}
 			if count >= s.maxTotal {
-				return nil, &capability.CapacityError{Scope: "source-offers"}
+				return nil, &capability.CapacityError{Domain: "source-offer", Scope: "source-offers"}
 			}
 			token, tokenErr := randomUUID()
 			if tokenErr != nil {
@@ -254,7 +264,7 @@ func (s *sourceOffers) IssueBatch(ctx context.Context, scope frontend.VersionSco
 		if selector.kind == "detail" {
 			resolved.DetailSource, resolved.ETag = selector.reference, selector.revision
 		} else {
-			resolved.VersionHandle = selector.reference
+			resolved.VersionHandle, resolved.ListedRelease, _ = strings.Cut(selector.reference, "|")
 		}
 		result = append(result, frontend.SourceOffer{ID: strconv.FormatInt(id, 10), ExpiresAt: time.UnixMilli(expires).UTC(), Target: resolved})
 	}
@@ -291,7 +301,7 @@ func (s *sourceOffers) read(ctx context.Context, scope frontend.VersionScope, id
 	if kind == "detail" {
 		out.Target.DetailSource, out.Target.ETag = reference, revision
 	} else if kind == "version" {
-		out.Target.VersionHandle = reference
+		out.Target.VersionHandle, out.Target.ListedRelease, _ = strings.Cut(reference, "|")
 	} else {
 		return frontend.SourceOffer{}, h, frontend.ErrSourceGone
 	}
@@ -314,8 +324,11 @@ func (s *sourceOffers) Resolve(ctx context.Context, scope frontend.VersionScope,
 	if err != nil {
 		return frontend.SourceOffer{}, err
 	}
+	// Catalogue playback can recover a stale version through source admission.
+	// Plugin and personal local sources still require their current offer.
+	validateOffer := out.Target.VersionHandle != "" && s.broker.isKindKey(out.Target.Item)
 	var allowed map[string]bool
-	if out.Target.VersionHandle != "" {
+	if validateOffer {
 		h := &versionHandles{db: s.db, broker: s.broker, protocol: s.protocol}
 		_, allowed, err = h.allowedOffers(ctx, scope, out.Target.Item)
 		if err != nil {
@@ -327,7 +340,7 @@ func (s *sourceOffers) Resolve(ctx context.Context, scope frontend.VersionScope,
 		return frontend.SourceOffer{}, err
 	}
 	defer tx.Rollback()
-	if _, _, err = s.selector(ctx, tx, scope, out.Target, allowed); err != nil {
+	if _, _, err = s.selector(ctx, tx, scope, out.Target, allowed, validateOffer); err != nil {
 		return frontend.SourceOffer{}, err
 	}
 	// Recheck header revocation after policy/selector lookup before publishing.

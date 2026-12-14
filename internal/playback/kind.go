@@ -158,6 +158,7 @@ func (m *Manager) openKindCandidate(ctx context.Context, s *session, exclude []s
 	if !s.isKind() {
 		return nil, nil, fmt.Errorf("playback: session %s is not a kind session", s.id)
 	}
+	ctx = observeUsenetOpen(ctx)
 	var (
 		src core.MediaSource
 		rel core.Release
@@ -225,7 +226,11 @@ func (m *Manager) openKindCandidate(ctx context.Context, s *session, exclude []s
 		_ = src.Close()
 		return nil, res, core.ErrReleaseRejected
 	}
-	g, err := m.probeGeneration(ctx, s, res, src, finish, fallback)
+	var cached *probeCache
+	if rel.GrantedLocalFile() {
+		cached = m.externalProbeCache(s.title, rel, src.Size(), "")
+	}
+	g, err := m.probeGeneration(ctx, s, res, src, finish, fallback, cached)
 	if err != nil {
 		return nil, res, err
 	}
@@ -234,7 +239,7 @@ func (m *Manager) openKindCandidate(ctx context.Context, s *session, exclude []s
 
 // openKindInitial opens a plugin item's initial candidate and probes it into a
 // generation.
-func (m *Manager) openKindInitial(ctx context.Context, s *session) (*generation, error) {
+func (m *Manager) openKindInitial(ctx context.Context, s *session, admit func(*generation) error) (*generation, error) {
 	if !s.isKind() {
 		return nil, fmt.Errorf("playback: session %s is not a kind session", s.id)
 	}
@@ -257,15 +262,28 @@ func (m *Manager) openKindInitial(ctx context.Context, s *session) (*generation,
 		res      *core.Resolution
 		err      error
 		excluded []string
+		limitErr error
 	)
 	for attempt := 0; attempt < core.MaxVariants && ctx.Err() == nil; attempt++ {
 		g, res, err = m.openKindCandidate(ctx, s, excluded, fallback)
-		if err == nil || s.exact || res == nil || !(errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrStereoRequiresVersion)) {
+		if err == nil {
+			err = admit(g)
+			if err != nil {
+				m.dropGeneration(g)
+			}
+		}
+		if errors.Is(err, core.ErrStreamLimit) {
+			limitErr = err
+		}
+		if err == nil || s.exact || res == nil || !(errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrStereoRequiresVersion) || errors.Is(err, core.ErrStreamLimit)) {
 			break
 		}
 		excluded = append(excluded, res.Release.ID)
 	}
 	if err != nil {
+		if limitErr != nil && ctx.Err() == nil && searchExhausted(err) {
+			err = limitErr
+		}
 		if ctx.Err() == nil {
 			if errors.Is(err, core.ErrPreparing) {
 				m.recordTimeline(s, TimelineEvent{

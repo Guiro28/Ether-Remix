@@ -23,9 +23,7 @@ const (
 )
 
 func collectionPageSources() []core.RowSourceInfo {
-	media := core.RowParam{Key: "media", Label: "Titles", Type: core.ParamChoice, Default: "all", Choices: []core.ParamOption{
-		{Value: "all", Label: "Movies and series"}, {Value: "movie", Label: "Movies"}, {Value: "show", Label: "Series"},
-	}}
+	media := core.RowParam{Key: "media", Label: "Titles", Type: core.ParamText, Max: 32}
 	return []core.RowSourceInfo{
 		{Kind: collectionRecent, Title: "Recent", Group: "new", Params: []core.RowParam{
 			{Key: "date", Label: "Date to use", Type: core.ParamChoice, Default: "release", Choices: []core.ParamOption{
@@ -36,7 +34,8 @@ func collectionPageSources() []core.RowSourceInfo {
 		}},
 		{Kind: collectionPopular, Title: "Popular", Group: "top", Params: []core.RowParam{media}},
 		{Kind: collectionRated, Title: "Top rated", Group: "top", Params: []core.RowParam{
-			{Key: "rating", Label: "Minimum rating out of 10", Type: core.ParamCount, Default: "7", Min: 1, Max: 10}, media,
+			{Key: "rating", Label: "Minimum rating out of 10", Type: core.ParamCount, Default: "7", Min: 1, Max: 10},
+			{Key: "votes", Label: "Minimum votes", Type: core.ParamCount, Min: 1, Max: 2147483647}, media,
 		}},
 		{Kind: collectionGenre, Title: "Genre", Group: "browse", Params: []core.RowParam{
 			{Key: "genre", Label: "Genre", Type: core.ParamText, Required: true, Max: 80}, media,
@@ -78,6 +77,11 @@ func normalizeCollectionPage(key core.PageKey, row *core.Row) error {
 		if !ok {
 			return fmt.Errorf("row %d: choose a collection page source", i+1)
 		}
+		media := row.Source.Param("media", "all")
+		if _, isLibrary := core.ParseCollectionLibraryScope(media); !isLibrary &&
+			media != "all" && media != string(core.TypeMovie) && media != string(core.TypeShow) {
+			return fmt.Errorf("row %d: choose a library or content type", i+1)
+		}
 		if err := src.ValidateParams(row.Source.Params); err != nil {
 			return fmt.Errorf("row %d: %w", i+1, err)
 		}
@@ -111,24 +115,30 @@ func (e *Engine) CollectionPageFor(ctx context.Context, user *core.User, hc core
 }
 
 // CollectionRows arranges rows from already-authorized members of one card.
-func (e *Engine) CollectionRows(page *core.CollectionPageLayout, now time.Time, members []core.Title, added map[core.RatingKey]time.Time) []core.HomeRow {
-	return buildCollectionRows(page, now.In(e.loc), members, added, false)
+func (e *Engine) CollectionRows(ctx context.Context, page *core.CollectionPageLayout, now time.Time, members []core.Title, added map[core.RatingKey]time.Time) []core.HomeRow {
+	return e.buildCollectionRows(ctx, page, now.In(e.loc), members, added, false)
 }
 
-func buildCollectionRows(page *core.CollectionPageLayout, now time.Time, members []core.Title, added map[core.RatingKey]time.Time, preview bool) []core.HomeRow {
+func (e *Engine) buildCollectionRows(ctx context.Context, page *core.CollectionPageLayout, now time.Time, members []core.Title, added map[core.RatingKey]time.Time, preview bool) []core.HomeRow {
 	rows := make([]core.HomeRow, 0, len(page.Rows))
 	for _, spec := range page.Rows {
 		info, ok := collectionSource(spec.Source.Kind)
 		if !ok {
 			continue
 		}
-		items := collectionRowItems(spec.Source, now, members, added)
+		candidates := members
+		media := spec.Source.Param("media", "all")
+		if library, ok := core.ParseCollectionLibraryScope(media); ok {
+			candidates = e.collectionRowLibraryMembers(ctx, library, members)
+			media = "all"
+		}
+		items := collectionRowItems(spec.Source, now, candidates, added, core.MediaType(media))
 		if len(items) == 0 && !preview {
 			continue
 		}
 		row := core.HomeRow{HubID: spec.ID, RowID: spec.ID, Kind: spec.Source.Kind,
 			Title: firstNonEmptyString(spec.Name, info.Title), Items: items}
-		row.Present = presentationFor(row, nil, 0)
+		row.Present = presentationFor(row, nil, 0, "")
 		rows = append(rows, row)
 	}
 	return rows
@@ -149,7 +159,7 @@ func (e *Engine) previewCollectionPage(ctx context.Context, viewer *core.User, r
 	if !ok {
 		return nil, core.ErrNotAvailable
 	}
-	ctx, user, hc, err := e.previewContext(ctx, viewer, core.PageHome, nil, req.Device, req.At)
+	ctx, user, hc, err := e.previewContext(ctx, viewer, core.PageHome, nil, req.At)
 	if err != nil {
 		return nil, err
 	}
@@ -179,14 +189,35 @@ func (e *Engine) previewCollectionPage(ctx context.Context, viewer *core.User, r
 			}
 		}
 	}
-	return &core.CollectionPagePreview{Name: card.Title, Rows: buildCollectionRows(req.Row.CollectionPage, hc.Now, titles, added, true)}, nil
+	return &core.CollectionPagePreview{Name: card.Title, Rows: e.buildCollectionRows(ctx, req.Row.CollectionPage, hc.Now, titles, added, true)}, nil
 }
 
-func collectionRowItems(source core.RowSource, now time.Time, members []core.Title, added map[core.RatingKey]time.Time) []core.Title {
-	media := core.MediaType(source.Param("media", "all"))
+func (e *Engine) collectionRowLibraryMembers(ctx context.Context, library core.LibraryID, members []core.Title) []core.Title {
+	if e.opts.LibraryMembers == nil {
+		return nil
+	}
+	keys := make([]core.RatingKey, len(members))
+	for i, member := range members {
+		keys[i] = member.Key
+	}
+	found, _, scoped, err := e.opts.LibraryMembers(ctx, library, keys)
+	if err != nil || !scoped {
+		return nil
+	}
+	result := make([]core.Title, 0, len(found))
+	for _, member := range members {
+		if found[member.Key] {
+			result = append(result, member)
+		}
+	}
+	return result
+}
+
+func collectionRowItems(source core.RowSource, now time.Time, members []core.Title, added map[core.RatingKey]time.Time, media core.MediaType) []core.Title {
 	days, _ := strconv.Atoi(source.Param("days", "30"))
 	cutoff := now.AddDate(0, 0, -days)
 	rating, _ := strconv.Atoi(source.Param("rating", "7"))
+	votes, _ := strconv.Atoi(source.Param("votes", "0"))
 	useAdded := source.Param("date", "release") == "added"
 	genre := strings.TrimSpace(source.Param("genre", ""))
 	recentDate := func(t *core.Title) time.Time {
@@ -208,7 +239,7 @@ func collectionRowItems(source core.RowSource, now time.Time, members []core.Tit
 				continue
 			}
 		case collectionRated:
-			if t.Rating < float64(rating) {
+			if t.Rating < float64(rating) || t.VoteCount < votes {
 				continue
 			}
 		case collectionGenre:

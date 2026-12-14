@@ -26,6 +26,27 @@ func (s surfaceViewerPolicy) Allowed(u *core.User, t *core.Title) bool {
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
 	}
+	if t != nil && s.app.isPersonalLocalKey(t.Key) {
+		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowed(u, t)
+	}
+	return s.app.safety.Allowed(u, t)
+}
+
+func (s surfaceViewerPolicy) AllowedInContext(ctx context.Context, u *core.User, t *core.Title) bool {
+	if s.app == nil || s.app.safety == nil {
+		return t != nil && !t.Adult
+	}
+	if t != nil && s.app.isPersonalLocalKey(t.Key) {
+		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowed(u, t)
+	}
+	if s.app.catalog != nil {
+		if scope, scoped := core.LibraryVisibilityScope(ctx); scoped &&
+			len(scope.CatalogueSources) == 1 &&
+			(core.IsArrCatalogueSource(scope.CatalogueSources[0]) || core.IsLocalCatalogueSource(scope.CatalogueSources[0])) {
+			return s.app.catalog.VisibleForLibrary(scope, u, t) && s.app.safety.PolicyAllowed(u, t)
+		}
+		return s.app.catalog.VisibleForViewerContext(ctx, u, t) && s.app.safety.PolicyAllowed(u, t)
+	}
 	return s.app.safety.Allowed(u, t)
 }
 
@@ -33,7 +54,22 @@ func (s surfaceViewerPolicy) DiscoveryAllowed(u *core.User, t *core.Title) bool 
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
 	}
+	if t != nil && s.app.isPersonalLocalKey(t.Key) {
+		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowed(u, t)
+	}
 	return s.app.safety.DiscoveryAllowed(u, t)
+}
+
+func (s surfaceViewerPolicy) DiscoveryAllowedInLibrary(f core.Filter, u *core.User, t *core.Title) bool {
+	if t != nil && s.app != nil && s.app.isPersonalLocalKey(t.Key) {
+		return s.DiscoveryAllowed(u, t)
+	}
+	if s.app == nil || s.app.safety == nil || s.app.catalog == nil ||
+		len(f.CatalogueSources) != 1 ||
+		(!core.IsArrCatalogueSource(f.CatalogueSources[0]) && !core.IsLocalCatalogueSource(f.CatalogueSources[0])) {
+		return s.DiscoveryAllowed(u, t)
+	}
+	return s.app.catalog.DiscoveryVisibleForLibrary(f, u, t) && s.app.safety.PolicyAllowed(u, t)
 }
 
 func (s surfaceViewerPolicy) TitleFacts(u *core.User) core.TitleFacts {
@@ -95,7 +131,6 @@ func (s surfaceViewerPolicy) RemainingDailyDownloads(ctx context.Context, u *cor
 	}
 	return s.app.safety.RemainingDailyDownloads(ctx, u)
 }
-
 func (s surfaceViewerPolicy) ReconcileDownloadBytes(ctx context.Context, u *core.User, key core.RatingKey, actualBytes int64) core.DownloadLimitDecision {
 	if s.app == nil || s.app.safety == nil {
 		return core.DownloadLimitDecision{Allowed: true}
@@ -163,6 +198,7 @@ func (s surfaceViewerPolicy) BrowseShareFilter(u *core.User, typ core.MediaType)
 
 var (
 	_ frontend.ViewerPolicy               = surfaceViewerPolicy{}
+	_ frontend.ReleaseChoicePolicy        = surfaceViewerPolicy{}
 	_ frontend.PlaybackAccessPolicy       = surfaceViewerPolicy{}
 	_ frontend.PlaybackConfirmationPolicy = surfaceViewerPolicy{}
 	_ frontend.BitrateAccessPolicy        = surfaceViewerPolicy{}
@@ -173,3 +209,7 @@ var (
 	_ frontend.BrowseBlocksPolicy         = surfaceViewerPolicy{}
 	_ frontend.BrowseShareFilterPolicy    = surfaceViewerPolicy{}
 )
+
+func (s surfaceViewerPolicy) CanChooseRelease(u *core.User) bool {
+	return s.app != nil && s.app.safety != nil && s.app.safety.CanChooseRelease(u)
+}

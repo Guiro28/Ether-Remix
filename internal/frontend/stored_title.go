@@ -71,6 +71,18 @@ type SearchVisibilityCatalog interface {
 	SearchVisible(*Title) bool
 }
 
+// ScopedSearchVisibilityCatalog reports whether a search hit passes catalogue
+// search visibility rules within ctx's viewer and library scope.
+type ScopedSearchVisibilityCatalog interface {
+	SearchVisibleInScope(context.Context, *Title) bool
+}
+
+// LibraryDiscoveryVisibilityCatalog reports whether a title passes catalogue
+// discovery visibility rules within a library's browse filter.
+type LibraryDiscoveryVisibilityCatalog interface {
+	DiscoveryVisibleForLibrary(Filter, *User, *Title) bool
+}
+
 // SearchListDetailsCatalog enriches search results with list-level details in batch.
 type SearchListDetailsCatalog interface {
 	SearchListDetails(context.Context, []Title) ([]Title, error)
@@ -111,6 +123,11 @@ type TitleOpenabilityCatalog interface {
 	TitleOpenable(*Title) bool
 }
 
+// PlaybackPinsCatalog reports whether a title has an owner-selected release.
+type PlaybackPinsCatalog interface {
+	HasPlaybackPin(RatingKey) bool
+}
+
 // VisibilityRowsCatalog reads mirrored visibility rows with requested facts in one batch.
 type VisibilityRowsCatalog interface {
 	CachedVisibilityRows(context.Context, []RatingKey, TitleFacts) (map[RatingKey]Title, error)
@@ -131,9 +148,9 @@ type HomeRowLayoutGate interface {
 	HomeRowEnabled(context.Context, *User, HubContext, string) bool
 }
 
-// HomeRowBudgetSource reports the effective Home row budget for a viewer and context.
-type HomeRowBudgetSource interface {
-	HomeRowBudget(context.Context, *User, HubContext) int
+// HomeRowPositionReader reports the saved position of an active pinned Home row.
+type HomeRowPositionReader interface {
+	HomeRowPinnedPosition(context.Context, *User, HubContext, string) int
 }
 
 // PlaylistHeaderLister lists playlist headers without loading item membership.

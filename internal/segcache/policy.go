@@ -69,6 +69,13 @@ type Metrics struct {
 func (c *Cache) Metrics() Metrics  { c.mu.Lock(); defer c.mu.Unlock(); return c.metrics }
 func (c *Cache) Directory() string { return c.dir }
 
+// PassThrough reports whether the current policy disables media retention.
+func (c *Cache) PassThrough() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.policy.Mode == "off"
+}
+
 func (c *Cache) SetPolicy(p Policy) {
 	if c.passThrough {
 		return
@@ -106,10 +113,13 @@ func (c *Cache) RecordProvenance(p core.CacheProvenance) {
 		return
 	}
 	r := c.releaseLocked(p.ReleaseID)
+	r.users++
+	defer c.releaseUse(r)
 	now := c.now()
 	c.mu.Unlock()
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
+	c.loadExperience(r)
 	c.mu.Lock()
 	e := &r.experience
 	if e.CachedAt.IsZero() {
@@ -280,10 +290,7 @@ func (c *Cache) run(ctx context.Context, expire bool) {
 		return
 	}
 	if c.shared == nil {
-		if err := c.indexDisk(ctx); err != nil && ctx.Err() == nil {
-			c.logger.Warn("cache accounting directory", "err", err)
-		}
-		c.trimPool()
+		c.accountLocal(ctx)
 	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -294,6 +301,8 @@ func (c *Cache) run(ctx context.Context, expire bool) {
 		case <-t.C:
 			if c.shared != nil {
 				c.shared.heartbeat()
+			} else if !c.indexed.Load() {
+				c.accountLocal(ctx)
 			}
 			if expire {
 				_ = c.SweepContext(ctx)
@@ -302,6 +311,17 @@ func (c *Cache) run(ctx context.Context, expire bool) {
 			}
 		}
 	}
+}
+
+// accountLocal reconciles the pooled budget only after a complete walk.
+func (c *Cache) accountLocal(ctx context.Context) {
+	if err := c.indexDisk(ctx); err != nil {
+		if ctx.Err() == nil {
+			c.logger.Warn("cache accounting directory", "err", err)
+		}
+		return
+	}
+	c.trimPool()
 }
 
 // victimLocked picks the least valuable release, then its oldest segment.

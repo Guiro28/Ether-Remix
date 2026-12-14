@@ -100,12 +100,17 @@ func overlayFrom(item providerItem, base string) Overlay {
 		Summary:             strings.TrimSpace(item.Summary),
 		Tagline:             strings.TrimSpace(item.Tagline),
 		Studio:              strings.TrimSpace(item.Studio),
-		ThumbURL:            absURL(base, item.Thumb),
-		ArtURL:              absURL(base, item.Art),
+		ThumbURL:            allowedPlexImage(absURL(base, item.Thumb)),
+		ArtURL:              allowedPlexImage(absURL(base, item.Art)),
 		Rating:              item.Rating,
 		AudienceRating:      item.AudienceRating,
 		RatingImage:         strings.TrimSpace(item.RatingImage),
 		AudienceRatingImage: strings.TrimSpace(item.AudienceRatingImage),
+	}
+	// Keep scalar metadata usable even if the provider sends a malformed array.
+	var scores []Rating
+	if json.Unmarshal(item.Ratings, &scores) == nil {
+		o.Ratings = scores
 	}
 	if t, err := time.Parse("2006-01-02", item.OriginallyAvailableAt); err == nil {
 		o.AvailableAt = t
@@ -190,12 +195,13 @@ func (s *Service) getItems(ctx context.Context, path string, q url.Values, start
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		s.brk.Failure(0)
+		s.brk.Failure(0, false)
 		return nil, 0, fmt.Errorf("Plex metadata unavailable")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		s.brk.Failure(retryAfter(resp.Header.Get("Retry-After")))
+		wait, _ := retryafter.Parse(resp.Header.Get("Retry-After"), s.o.Now(), 24*time.Hour)
+		s.brk.Failure(wait, true)
 		return nil, 0, fmt.Errorf("Plex metadata HTTP %d", resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusNotFound {
@@ -203,14 +209,14 @@ func (s *Service) getItems(ctx context.Context, path string, q url.Values, start
 		return nil, 0, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		s.brk.Failure(0)
+		s.brk.Failure(0, false)
 		return nil, 0, fmt.Errorf("Plex metadata HTTP %d", resp.StatusCode)
 	}
 	var body struct {
 		Container providerPage `json:"MediaContainer"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
-		s.brk.Failure(0)
+		s.brk.Failure(0, false)
 		return nil, 0, fmt.Errorf("Plex metadata response invalid")
 	}
 	s.brk.Success()
@@ -219,11 +225,6 @@ func (s *Service) getItems(ctx context.Context, path string, q url.Values, start
 		total = body.Container.Size
 	}
 	return body.Container.Metadata, total, nil
-}
-
-func retryAfter(raw string) time.Duration {
-	d, _ := retryafter.Parse(raw, time.Now(), 24*time.Hour)
-	return d
 }
 
 // ImageHost reports whether host is a Plex artwork CDN Ether may proxy.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -23,8 +24,8 @@ func (s *Service) Explain(ctx context.Context, key core.RatingKey) (TitleEvidenc
 	if err != nil || t == nil {
 		return TitleEvidence{Code: "unknown"}, err
 	}
-	cfg := s.cfg().Availability
-	if !evidenceWindow(*t, s.now(), cfg) {
+	input := s.snapshotFor(ctx)
+	if !input.needsEvidence(*t) {
 		return TitleEvidence{Code: "outside"}, nil
 	}
 	visible := len(s.FilterDiscovery(ctx, []core.Title{*t})) == 1
@@ -47,7 +48,7 @@ func (s *Service) Explain(ctx context.Context, key core.RatingKey) (TitleEvidenc
 		out.Code = "quality"
 		return out, nil
 	}
-	if s.theatricalOnly(ctx, key) {
+	if input.availability.ModeFor(hiddenMovies) == config.ModeDigital && s.theatricalOnlyMovies(ctx, []core.RatingKey{key})[key] {
 		out.Code = "theatrical"
 		return out, nil
 	}
@@ -56,22 +57,39 @@ func (s *Service) Explain(ctx context.Context, key core.RatingKey) (TitleEvidenc
 }
 
 func (s *Service) hasPlayableObservation(ctx context.Context, key core.RatingKey) bool {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM availability_releases WHERE rating_key=? AND state<>'unavailable' AND state<>'policy'`, int64(key)).Scan(&n)
-	return err == nil && n > 0
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_releases WHERE rating_key=? AND state='verified')`, int64(key)).Scan(&ok)
+	return err == nil && ok
 }
 
-func (s *Service) theatricalOnly(ctx context.Context, key core.RatingKey) bool {
+func (s *Service) theatricalOnlyMovies(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]bool {
 	h, ok := s.d.Catalog.(interface {
-		HomeReleases(context.Context, []core.RatingKey) (map[core.RatingKey]time.Time, error)
+		TheatricalOnlyMovies(context.Context, []core.RatingKey) map[core.RatingKey]bool
 	})
 	if !ok {
+		return nil
+	}
+	return h.TheatricalOnlyMovies(ctx, keys)
+}
+
+// AwaitingDigitalRelease reports that Ether has no recorded playable source
+// for a movie with a future home date or in date-based discovery's proof window.
+func (s *Service) AwaitingDigitalRelease(ctx context.Context, t core.Title) bool {
+	if s == nil || t.Type != core.TypeMovie || t.Key.IsPluginKey() || t.Released.IsZero() {
 		return false
 	}
-	got, err := h.HomeReleases(ctx, []core.RatingKey{key})
-	if err != nil {
+	_, cfg := s.discoverySnap()
+	now := s.now()
+	futureHomeDate := t.HomeReleaseChecked && t.HomeReleased.After(now)
+	recentDigital := cfg.ModeFor(hiddenMovies) == config.ModeDigital && evidenceWindow(t, now, cfg) &&
+		now.Sub(t.Released) < time.Duration(cfg.EffectiveMovieEvidenceDays())*24*time.Hour
+	if !futureHomeDate && !recentDigital {
 		return false
 	}
-	at, known := got[key]
-	return known && at.IsZero()
+	if s.hasGateTable && s.isGateOpen(ctx, s.currentGatePolicy(), t.Key) {
+		return false
+	}
+	var verified bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_releases WHERE rating_key=? AND state='verified')`, t.Key).Scan(&verified)
+	return err == nil && !verified
 }

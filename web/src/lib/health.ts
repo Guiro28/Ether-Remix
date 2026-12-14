@@ -892,7 +892,7 @@ export function transcodeHealth(v: unknown): HealthItem | null {
 
 /**
  * The database from the "database" status section: a SQLite file's
- * integrity (checked after start and daily) or, on a cluster, the shared
+ * integrity (checked during maintenance, on demand, or after a restore) or, on a cluster, the shared
  * database's reachability. Damage links to Backups to restore. Null until
  * there is something to report.
  */
@@ -928,8 +928,7 @@ export function databaseHealth(v: unknown, now = new Date()): HealthItem | null 
       details: [],
     };
   }
-  // The first check runs a couple of minutes after start; until then there
-  // is nothing to report (and nothing to hold the overall status back).
+  // Wait for an integrity observation before adding a health item.
   const integrity = isPlainObject(v.integrity) ? v.integrity : null;
   if (!integrity) return null;
   const checked = parseTime(integrity.checked);
@@ -1214,6 +1213,10 @@ export interface NowPlaying {
   paused?: boolean;
   /** True when a long pause released conversion resources. */
   resourcesReleased?: boolean;
+  /** Active encoder lifecycle phase when transcoding (e.g. "starting", "running", "finished"). */
+  encoderPhase?: string;
+  /** True when the server reports a stalled or recovering transcode. */
+  transcodeStalled?: boolean;
   /** Viewer-experience accounting on the live session, when playback was requested. */
   startMs?: number | null;
   bufferEvents?: number | null;
@@ -1223,6 +1226,19 @@ export interface NowPlaying {
 function pick(o: Record<string, unknown>, ...keys: string[]): unknown {
   for (const k of keys) if (o[k] !== undefined && o[k] !== null) return o[k];
   return undefined;
+}
+
+export function playbackOriginLabel(origin: string): string {
+  switch (origin) {
+    case "Local file":
+      return t("Local file");
+    case "Usenet":
+      return t("Usenet");
+    case "Debrid":
+      return t("Debrid");
+    default:
+      return origin;
+  }
 }
 
 /** Sessions come from playback.Sessions() (Go field names, no JSON tags); accept camelCase too. */
@@ -1236,6 +1252,7 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
     const resolution = (pick(s, "Resolution", "resolution") ?? {}) as Record<string, unknown>;
     const releaseObj = pick(resolution, "release", "Release");
     const release = isPlainObject(releaseObj) ? releaseObj : {};
+    const source = isPlainObject(s.playbackSource) ? s.playbackSource : null;
     const expObj = pick(s, "experience", "Experience");
     const exp =
       isPlainObject(expObj) && pick(expObj, "requested", "Requested") === true ? expObj : null;
@@ -1277,6 +1294,25 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
     const liveness = str(pick(s, "liveness", "Liveness"));
     const viewerState = str(pick(s, "viewerState", "ViewerState"));
     const paused = liveness === "paused" || (!liveness && viewerState === "paused");
+    const encoder = isPlainObject(s.encoder) ? s.encoder : null;
+    const encoderPhase = encoder
+      ? str(pick(encoder, "phase", "Phase"))
+          .trim()
+          .toLowerCase()
+      : "";
+    const encoderRecoveryReason = encoder
+      ? str(pick(encoder, "recoveryReason", "RecoveryReason")).trim()
+      : "";
+    const encoderRunwayRaw = encoder ? pick(encoder, "runway", "Runway") : undefined;
+    const encoderRunway =
+      typeof encoderRunwayRaw === "number" && Number.isFinite(encoderRunwayRaw)
+        ? encoderRunwayRaw
+        : undefined;
+    const transcodeStalled = Boolean(
+      encoderRecoveryReason ||
+      (encoderPhase && encoderPhase !== "running" && encoderPhase !== "finished") ||
+      (encoderRunway !== undefined && encoderRunway <= 0 && encoderPhase !== "finished"),
+    );
     return {
       mediaClass: str(pick(s, "mediaClass", "MediaClass")),
       isMusic: s.isMusic === true,
@@ -1317,8 +1353,10 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       startedAt: parseTime(pick(s, "StartedAt", "startedAt")),
       durationMs,
       progress,
-      release: str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
-      origin: str(pick(s, "origin", "Origin")),
+      release: source
+        ? str(source.releaseName)
+        : str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
+      origin: source ? str(source.sourceOrigin) : str(pick(s, "origin", "Origin")),
       sourceIndexer: str(pick(s, "sourceIndexer", "SourceIndexer")),
       debrid: str(pick(s, "debrid", "Debrid")),
       failovers: num(pick(s, "Failovers", "failovers")),
@@ -1346,9 +1384,9 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(liveness ? { liveness } : {}),
       ...(viewerState ? { viewerState } : {}),
       ...(paused ? { paused } : {}),
-      ...(isPlainObject(s.encoder) && s.encoder.phase === "released"
-        ? { resourcesReleased: true }
-        : {}),
+      ...(encoderPhase === "released" ? { resourcesReleased: true } : {}),
+      ...(encoderPhase ? { encoderPhase } : {}),
+      ...(transcodeStalled ? { transcodeStalled: true } : {}),
       ...(exp ? { startMs, bufferEvents, bufferMs } : {}),
     };
   });
@@ -1361,6 +1399,18 @@ export function isPausedSession(
   return (
     s.paused === true || s.liveness === "paused" || (!s.liveness && s.viewerState === "paused")
   );
+}
+
+export function isPlayingSession(
+  s: Pick<NowPlaying, "paused" | "liveness" | "viewerState">,
+): boolean {
+  return s.liveness ? s.liveness === "playing" : !isPausedSession(s);
+}
+
+export function reservationLabel(s: Pick<NowPlaying, "liveness" | "protocol">): string {
+  if (s.liveness === "starting") return t("Starting");
+  if (s.liveness !== "open") return "";
+  return s.protocol === "webdav" ? t("Files (WebDAV)") : t("Open");
 }
 
 /** Selected channel, independent of the programme title. */

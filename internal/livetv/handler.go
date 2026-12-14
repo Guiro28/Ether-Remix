@@ -197,7 +197,8 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 			}
 			var data []byte
 			var ct string
-			for _, path := range []string{p.Item.Art, p.Item.Thumb} {
+			for _, original := range []string{p.Item.Art, p.Item.Thumb} {
+				path := original
 				if key, element, ok := ParseArtworkRef(path); ok && s.o.Catalog != nil {
 					path = ""
 					if title, readErr := s.o.Catalog.Get(core.WithCatalogViewer(ctx, viewer), key); readErr == nil && title != nil {
@@ -211,7 +212,11 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 					path = s.o.ImageURL(path, "w780")
 				}
 				if strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://") {
-					data, ct, _ = logos.GetUntrustedURL(ctx, path)
+					fetchCtx := ctx
+					if path == original {
+						fetchCtx = s.ProgrammeArtworkContext(ctx, p, path)
+					}
+					data, ct, _ = logos.GetUntrustedURL(fetchCtx, path)
 				}
 				if len(data) != 0 {
 					break
@@ -463,6 +468,7 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	})
 	s.guideRoutes(r)
 	s.previewRoutes(r, owner)
+	s.dvrRoutes(r)
 	r.Post("/guide.xml", func(w http.ResponseWriter, r *http.Request) { s.ServeXMLTV(w, r, owner) })
 	r.Get("/policies", func(w http.ResponseWriter, r *http.Request) { v, e := s.Policies(r.Context()); ownerResult(w, v, e) })
 	r.Get("/policies/{id}", func(w http.ResponseWriter, r *http.Request) {

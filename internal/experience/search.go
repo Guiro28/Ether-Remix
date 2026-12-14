@@ -16,8 +16,7 @@ import (
 const (
 	// DescriptiveSearchWaitBound caps how long a live search request waits for
 	// AI descriptive results before returning partial AI or keyword results.
-	// Production models answer a new query in about 12-15 s; 10 s missed them.
-	DescriptiveSearchWaitBound = 20 * time.Second
+	DescriptiveSearchWaitBound = 10 * time.Second
 	// DescriptiveSearchSettleDelay holds an uncached descriptive query briefly
 	// so search-as-you-type prefixes are superseded before starting an AI job.
 	DescriptiveSearchSettleDelay = 200 * time.Millisecond
@@ -43,6 +42,8 @@ type Search struct {
 	Details func(context.Context, []core.Title) ([]core.Title, error)
 	// PrefetchParents batches the inherited-policy reads for eligible child hits.
 	PrefetchParents func(context.Context, []core.RatingKey)
+	// CandidateParents reads local parent rows with the viewer's policy facts.
+	CandidateParents func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 
 	// WaitBound overrides DescriptiveSearchWaitBound when > 0.
 	WaitBound time.Duration
@@ -257,24 +258,42 @@ func (s Search) visibleCandidates(ctx context.Context, viewer *core.User, raw []
 	var eligible []core.Title
 	for i := range raw {
 		title := &raw[i]
-		if (len(types) == 0 || types[title.Type]) && s.Visibility.TitleAllowed(viewer, title) {
+		if (len(types) == 0 || types[title.Type]) && s.Visibility.TitleAllowedContext(ctx, viewer, title) {
 			eligible = append(eligible, *title)
 		}
 	}
 	available := s.Visibility.Available(ctx, viewer, eligible)
-	if s.PrefetchParents != nil {
-		parents := make([]core.RatingKey, 0, len(available))
-		for _, title := range available {
-			if title.ShowKey != 0 {
-				parents = append(parents, title.ShowKey)
-			}
+	vis := s.Visibility
+	var parents []core.RatingKey
+	for _, title := range available {
+		if title.ShowKey != 0 {
+			parents = append(parents, title.ShowKey)
 		}
-		if len(parents) > 0 {
+	}
+	if len(parents) > 0 {
+		var rows map[core.RatingKey]core.Title
+		if core.SearchCandidatesFrom(ctx) != nil && s.CandidateParents != nil {
+			rows, _ = s.CandidateParents(ctx, viewer, parents)
+		}
+		if rows != nil {
+			get := vis.GetTitle
+			vis.GetTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+				if parent, ok := rows[key]; ok {
+					return &parent, nil
+				}
+				// Missing, pinned and provider-only parents retain their
+				// existing lookup and policy.
+				if get == nil {
+					return nil, core.ErrNotFound
+				}
+				return get(ctx, key)
+			}
+		} else if s.PrefetchParents != nil {
 			s.PrefetchParents(ctx, parents)
 		}
 	}
 	return slices.DeleteFunc(available, func(title core.Title) bool {
-		return title.ShowKey != 0 && !s.Visibility.Playable(ctx, viewer, &title)
+		return title.ShowKey != 0 && !vis.Playable(ctx, viewer, &title)
 	})
 }
 
@@ -395,7 +414,7 @@ func HasPersonOrTitleMatch(keyword []core.Title) bool {
 // results: any query of two or more words without a strong title or full-name
 // person match is descriptive when AI descriptive search is configured.
 func IsDescriptiveQuery(query string, keyword []core.Title, aiAvailable bool) bool {
-	if !aiAvailable || core.IsShortSearch(query) || HasPersonOrTitleMatch(keyword) {
+	if !aiAvailable || core.IsShortSearch(query) || HasPersonOrTitleMatch(keyword) || namesTitle(query, keyword) {
 		return false
 	}
 	return len(strings.Fields(query)) >= 2
@@ -528,6 +547,9 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 	if !ok || !ds.DescriptiveSearchAvailable() {
 		return nil, nil, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
+	}
 	ctrl, _ := s.Vibe.Source.(core.DescriptiveSearchController)
 	client := core.SearchClientFrom(ctx)
 	slotCtx, prevQuery, superseded, release := s.flightGate().enter(viewer, client, query)
@@ -536,8 +558,7 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 		ctrl.CancelDescribeSearch(viewer, prevQuery)
 	}
 
-	localResponse := core.LocalResponse(ctx)
-	if !localResponse && (ctrl == nil || !ctrl.DescribeCached(viewer, query)) {
+	if ctrl == nil || !ctrl.DescribeCached(viewer, query) {
 		settle := s.SettleDelay
 		if settle == 0 {
 			settle = DescriptiveSearchSettleDelay
@@ -563,29 +584,24 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 	}
 
 	baseCtx := core.WithCatalogViewer(fullSearch(ctx), viewer)
-	var result core.DescriptiveResult
-	if localResponse {
+	bound := s.WaitBound
+	if bound <= 0 {
+		bound = DescriptiveSearchWaitBound
+	}
+	waitCtx, cancelWait := context.WithTimeout(baseCtx, bound)
+	stop := context.AfterFunc(slotCtx, cancelWait)
+	result, _ := ds.DescribeSearch(waitCtx, viewer, query, true)
+	stop()
+	waitExpired := waitCtx.Err() != nil
+	cancelWait()
+	if waitExpired && slotCtx.Err() == nil && ctx.Err() == nil {
+		// Read any partial answer. The job can finish in the background.
 		result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
-	} else {
-		bound := s.WaitBound
-		if bound <= 0 {
-			bound = DescriptiveSearchWaitBound
-		}
-		waitCtx, cancelWait := context.WithTimeout(baseCtx, bound)
-		stop := context.AfterFunc(slotCtx, cancelWait)
-		result, _ = ds.DescribeSearch(waitCtx, viewer, query, true)
-		stop()
-		waitExpired := waitCtx.Err() != nil
-		cancelWait()
-		if waitExpired && slotCtx.Err() == nil && ctx.Err() == nil {
-			// Read any partial answer. The job can finish in the background.
-			result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
-		}
+	}
+	if ctrl != nil && (slotCtx.Err() != nil || core.SearchWasSuperseded(ctx)) {
+		ctrl.CancelDescribeSearch(viewer, query)
 	}
 	if slotCtx.Err() != nil {
-		if ctrl != nil {
-			ctrl.CancelDescribeSearch(viewer, query)
-		}
 		return nil, nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {

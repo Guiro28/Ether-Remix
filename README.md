@@ -9,6 +9,10 @@
 
 **Films, séries, animés, musique et livres audio dans vos applications habituelles.**
 
+**Passage à Ether 0.4.0** — Dans Bibliothèques, ajoutez des dossiers locaux de films, séries ou vidéos personnelles. Les fichiers reconnus apparaissent dans les applications habituelles. Si un disque est hors ligne, ses titres restent au catalogue. Chaque compte de la console peut marquer ses collections favorites.
+
+**Avant la mise à jour**, sauvegardez le répertoire de données complet, y compris la base SQLite, la configuration et la clé des identifiants. Arrêtez le serveur pour une copie à froid. La mise à jour migre la base et importe les anciens dossiers locaux. Pour revenir à la version précédente, restaurez aussi la sauvegarde correspondante.
+
 Ether-Remix réunit vos sources distantes et vos fichiers locaux dans un serveur multimédia à la demande, basé sur [Ether](https://github.com/braedonsaunders/ether). Il ajoute un catalogue orienté français, des bibliothèques personnalisées et un suivi par spectateur. Il peut coexister avec un serveur Plex, Jellyfin ou Emby existant.
 
 **Français · [English](README.en.md)** · Docker **amd64 / arm64** · **GPL-3.0**
