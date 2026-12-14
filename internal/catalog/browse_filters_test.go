@@ -471,7 +471,10 @@ func TestEnsureUnicodeFoldIndexesAndRollbackSafety(t *testing.T) {
 		!strings.Contains(string(opts), "ENABLE_FTS5") || strings.Contains(string(opts), "ENABLE_ICU") {
 		t.Skipf("sqlite3 CLI at %s lacks FTS5 or uses ICU lower(): %v", sqlite3Bin, err)
 	}
-	checkNoFunc := exec.CommandContext(ctx, sqlite3Bin, dbPath, `SELECT unicode_lower('É');`)
+	// PSE-HOOK: the CLI defaults to zero busy timeout. Allow brief lock
+	// contention on reopen without retrying assertions or skipping writes.
+	const waitForLock = ".timeout 3000"
+	checkNoFunc := exec.CommandContext(ctx, sqlite3Bin, "-cmd", waitForLock, dbPath, `SELECT unicode_lower('É');`)
 	if out, err := checkNoFunc.CombinedOutput(); err == nil || !strings.Contains(string(out), "no such function: unicode_lower") {
 		t.Fatalf("expected sqlite3 CLI to lack unicode_lower; err=%v out=%q", err, string(out))
 	}
@@ -525,7 +528,7 @@ DELETE FROM catalog_studio_names WHERE studio = 'Direct CLI Studio É';
 
 PRAGMA integrity_check;
 `, movie2Key)
-	cmd := exec.CommandContext(ctx, sqlite3Bin, dbPath)
+	cmd := exec.CommandContext(ctx, sqlite3Bin, "-cmd", waitForLock, dbPath)
 	cmd.Stdin = strings.NewReader(rollbackSQL)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
