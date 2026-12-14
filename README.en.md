@@ -9,21 +9,11 @@
 
 **Movies, shows, anime, music and audiobooks in the applications you already use.**
 
-**Plexamp** — Queue items use 32-bit IDs. With only OpenDeezer or Audius enabled, remote tracks are advertised as MP3. OpenDeezer now retains the last audio block. The waveform stays flat.
-
-**Upgrading to Ether 0.4.0** — Add local movie, TV or personal video folders under Libraries. Matched files appear in your usual apps. If a drive goes offline, its titles stay in the catalogue. Each console account can mark favourite collections.
-
-**Profiles and libraries** — Viewers can resume movies and shows from their custom libraries without access to the main sections. Publish each library to the apps they use, including Vela and Stremio for Nuvio. Filters and age restrictions still apply. A separately published local folder requires its own permission. An unpublished folder can supply matched movies and episodes to authorised libraries.
-
-**Plex metadata** — Remix requests summaries and taglines in the catalogue language. After a language change, visiting a title refreshes its metadata. The catalogue text is shown while the refresh runs.
-
-**Before updating**, back up the entire data directory, including the SQLite database, configuration and credential key. Stop the server for a cold copy. The update migrates the database and imports legacy local folders. To roll back, restore the matching backup along with the previous image.
-
 Ether-Remix brings remote sources and local files together in an on-demand media server based on [Ether](https://github.com/braedonsaunders/ether). It adds a French-oriented catalogue, custom libraries and per-viewer tracking. It can coexist with an existing Plex, Jellyfin or Emby server.
 
 **[Français](README.md) · English** · Docker **amd64 / arm64** · **GPL-3.0**
 
-[Installation](#get-started) · [Features](#features) · [Sources](#sources) · [Apps](#apps) · [Screenshots](#screenshots) · [Documentation](#documentation)
+[Installation](#get-started) · [Updating](#updating) · [Features](#features) · [Sources](#sources) · [Apps](#apps) · [Screenshots](#screenshots) · [Documentation](#documentation)
 
 > **Remix Média includes no content sources by default.** Add your own services, accounts or folders. Debrid and Usenet support on-demand playback; other connectors download files to disk. A catalogue entry does not guarantee playback.
 
@@ -38,9 +28,17 @@ Ether-Remix brings remote sources and local files together in an on-demand media
 4. Optionally enable **Automatically search for releases** under **Indexing**, then browse **Releases**. Turning it off retains the index and its use at playback.
 5. Enable apps and connect viewers. For token-based Subsonic clients: **Apps → Subsonic / OpenSubsonic** or **Content → Music → Music clients**. **Expert** mode exposes additional settings; **Diagnostics** helps explain playback failures.
 
-### Migrate from Ether
+<a id="updating"></a>
 
-Back up the complete `/config` volume, stop Ether, then reuse its volumes with Remix. Configuration and manually configured IPTV channels are preserved. To return to Ether, restore the pre-migration backup.
+<a id="migrate-from-ether"></a>
+
+### Update Remix or migrate from Ether
+
+1. Stop the server and back up the entire `/config` volume, including the SQLite database, configuration and credential key.
+2. Start Remix with the same volumes. The upgrade to Ether 0.4.0 migrates the database and imports existing local folders. Settings and manually added IPTV channels are preserved.
+3. To roll back, restore the backup with the matching image.
+
+[Read the changelog](CHANGELOG.md)
 
 Recommendation rows imported from Ether 0.3.32 are adapted automatically to unblock Jukebox creation. Trend lists have a per-source timeout and a failed source is not retried during the same rebuild.
 
@@ -75,6 +73,8 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 
 ### <img src="docs/assets/icons/books.svg" width="24" height="24" alt=""> Build your libraries and home screen
 
+- Under **Libraries**, add local movie, TV or personal video folders. Titles stay in the catalogue when a drive is offline.
+- Each console account can mark its own **favourite collections**.
 - **Themed collections**: genres, studios, services, anime, documentaries or personal selections; genre categories in Plex.
 - **Quick setup**: JukeBox lists, Xperience imports and Stremio catalogues; adjustable collection refresh intervals.
 - **RSS catalogues**: multiple deduplicated feeds, tests before saving, Movies/Shows libraries and recommendation rows.
@@ -83,6 +83,7 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 ### <img src="docs/assets/icons/vinyl.svg" width="24" height="24" alt=""> Listen, explore and create playlists
 
 - **Your music together**: the Deezer catalogue, local files and iBroadcast accounts, depending on configured sources.
+- **Plexamp** sees remote tracks as MP3 when only OpenDeezer or Audius is enabled. The waveform stays flat. [Compatibility and limits](docs/pse/MUSIC-FLOWS.en.md#plexamp).
 - **Discovery**: genres, country charts, new releases and similar artists; optional AudioMuse and Digarr recommendations.
 - **Personal playlists**: Deezer, Spotify, ListenBrainz and CSV/XSPF imports; scheduled syncs and mixes per viewer.
 - **Subsonic access**: named credentials per viewer, individual revocation and Naviamp-compatible portraits. [Settings and compatibility](docs/pse/SUBSONIC-RADIO-SONIC.en.md).
@@ -112,6 +113,7 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 
 - **Per-viewer access**: permitted libraries, private or shared sources, parental controls and stream limits.
 - **Resume across apps**: history and Continue Watching, including new episodes of followed shows.
+- **Restricted profiles** can resume titles in custom libraries without access to the main sections. Publish each library to the apps in use, including Vela and Stremio for Nuvio. Filters and age limits still apply.
 - **External tracking**: Plex history and watched movie/episode imports, including marks without playback history; Scrob sync and per-viewer Nuvio linking.
 - **Video and music activity**: current sessions, history, trends and errors; source and debrid service shown when known. Older sessions without provenance remain marked as unknown.
 
@@ -143,6 +145,7 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 
 - Compose home and library recommendation rows, then save and reapply layout templates.
 - Remix library permissions apply to Plex, Stremio and Jellyfin. Jellyfin also supports exclusions from latest additions.
+- A separately published folder requires its own access grant. Otherwise its matched movies and episodes can appear in the viewer’s permitted libraries.
 - Local folders and iBroadcast accounts are private by default, with optional sharing. Lightweight lists load details when opening a title or starting playback.
 - Card packs, galleries and poster providers have their own requirements. Row and card presentation depends on the client.
 
@@ -199,7 +202,7 @@ Torrent, XDCC, FTP/SFTP, aMule and slskd connectors are off by default. **Priori
 
 | Access | Examples and specifics |
 | --- | --- |
-| **Plex** | Plex apps, Plexamp and Kodi with PM4K. |
+| **Plex** | Plex apps, Plexamp and Kodi with PM4K. After changing the catalogue language, open a title to refresh the Plex summary and tagline. The catalogue text appears while they load. |
 | **Jellyfin / Emby** | Infuse, Swiftfin, Findroid, Streamyfin and compatible TV clients. Emby for TV 2.x on Apple TV is not supported. |
 | **Silo** | Desktop, mobile and TV clients. |
 | **Vela** | The server installs the signed web client compatible with the Ether version integrated into Remix. |
