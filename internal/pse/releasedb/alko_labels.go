@@ -16,14 +16,20 @@ var (
 	episodeLabel = regexp.MustCompile(`(?i)^(.+?)(s?)([0-9]{2})e([0-9]{2,3})(.*)$`)
 	labelTail    = regexp.MustCompile(`(?i)^(?:$|[ ._-]+(?:\pL|(?:720|1080|2160)p\b)|(?:multi|french|final)(?:[ ._-]|$))`)
 	numericRange = regexp.MustCompile(`\d+[ ._]*[-–—][ ._]*\d+`)
-	extraNumber  = regexp.MustCompile(`(?i)(?:(?:(?:saison|[eé]pisode|season|partie|part)[ ._-]*\d)|s?\d+e\d+|\be\d+|\b(?:to|a)[ ._-]*\d|\d+x\d+|\b(?:18|19|20)\d\d\b|\b(?:et|à|and)[ ._-]*\d|[+&]\s*\d)`)
+	channels     = regexp.MustCompile(`(?i)\b(?:ddp?|eac3|ac3)?(?:[1257]\.1|2\.0)\b`)
+	extraNumber  = regexp.MustCompile(`(?i)(?:\b\d+\b|(?:saison|[eé]pisode|season|partie|part|(?:^|[^\pL\d])(?:ep?|s))[ ._-]*\d|\d+e\d+|\d+x\d+|[+&]\s*\d)`)
 	editionYear  = regexp.MustCompile(`(?i)[ ._-]+[eé]dition[ ._-]+((?:19|20)\d\d)$`)
 	titleYear    = regexp.MustCompile(`^(?:18|19|20)\d\d(?: |$)`)
 )
 
 func episodeTitle(q core.SearchRequest, r core.Release) string {
 	m := episodeLabel.FindStringSubmatch(r.Name)
-	if m == nil || !labelTail.MatchString(m[5]) || extraNumber.MatchString(m[5]) || numericRange.MatchString(m[5]) {
+	if m == nil || len(r.Info.AbsoluteEpisodes) > 0 || !labelTail.MatchString(m[5]) {
+		return ""
+	}
+	// Une résolution porte un suffixe (1080p). Hormis les canaux audio,
+	// un autre nombre isolé peut désigner un épisode ou une année.
+	if numericRange.MatchString(m[5]) || extraNumber.MatchString(channels.ReplaceAllString(m[5], " ")) {
 		return ""
 	}
 	s, _ := strconv.Atoi(m[3])
