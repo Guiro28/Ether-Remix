@@ -16,6 +16,7 @@ Le [README principal](README.md) présente Ether-Remix, ses fonctionnalités et 
 
 ## Configurer les services
 
+- [Comprendre les numéros d’épisode et les années dans les noms de fichiers Alkodiques](docs/pse/ALKODIQUES.fr.md#rapprochement-et-réévaluation)
 - [Importer les fiches Alkodiques et vérifier les homonymes](docs/pse/ALKODIQUES.fr.md#import)
 - [Plexamp et ses limites](docs/pse/MUSIC-FLOWS.fr.md#plexamp) · [Radio Internet et Sonic avec AudioMuse](docs/pse/SUBSONIC-RADIO-SONIC.fr.md)
 - [Libnup avec Prowlarr, Jackett ou NZBHydra2](docs/pse/LIBNUP.fr.md)

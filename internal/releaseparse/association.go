@@ -28,7 +28,7 @@ func AssociationReason(req core.SearchRequest, r core.Release) string {
 		if associationYearRange.MatchString(r.Name) {
 			return "ambiguous_collection"
 		}
-		if len(info.Episodes) > 0 || info.FullSeason || r.Category/1000 == 5 {
+		if r.Category/1000 == 5 || ((len(info.Episodes) > 0 || info.FullSeason) && !(r.AlkoAudioCodec && TrustedAlkoAssociation(req, r) && AlkoAudioCodec(req, r))) {
 			return "media_type_conflict"
 		}
 	} else if r.Category/1000 == 2 {
@@ -115,4 +115,24 @@ func AlkoAdjacentMovie(q core.SearchRequest, info core.ReleaseInfo) bool {
 // left out until playback confirms its numbering.
 func TrustedAlkoNumbering(method string) bool {
 	return method == "unified_tmdb_episode_title" || method == "unified_tmdb_alternate_relative_group"
+}
+
+// AlkoLabel conserve tous les mots du titre, y compris les articles et les nombres.
+func AlkoLabel(s string) string { return strings.Join(normalizeTitleFields(s), " ") }
+
+var audioCodec = regexp.MustCompile(`(?i)\b([57]\.1)x265\b`)
+
+// AlkoAudioCodec vérifie que le seul numéro apparent disparaît en séparant
+// les canaux audio du codec. Conserver le nom d'origine pour la lecture.
+func AlkoAudioCodec(q core.SearchRequest, r core.Release) bool {
+	if q.Type != core.TypeMovie || q.Year <= 0 || !audioCodec.MatchString(r.Name) {
+		return false
+	}
+	info := Parse(r.Name)
+	if info.Year != q.Year || len(info.Seasons) != 1 || info.Seasons[0] != 1 || len(info.Episodes) != 1 || info.Episodes[0] != 265 || info.FullSeason {
+		return false
+	}
+	clean := Parse(audioCodec.ReplaceAllString(r.Name, "${1}.x265"))
+	t := AlkoLabel(clean.Title)
+	return clean.Year == q.Year && t != "" && (t == AlkoLabel(q.Title) || t == AlkoLabel(q.OriginalTitle)) && !clean.FullSeason && len(clean.Episodes) == 0 && len(clean.Seasons) == 0
 }
