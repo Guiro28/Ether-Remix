@@ -21,6 +21,14 @@ func TestAlkoLabels(t *testing.T) {
 		want        bool
 	}{
 		{"Les Experts", "Les.Experts.02E05.Titre.mkv", true},
+		{"Les Experts", "Les.Experts.02E05.Titre.H.264.mkv", true},
+		{"Les Experts", "Les.Experts.02E05.Titre.H.265.mkv", true},
+		{"Les Experts", "Les.Experts.02E05.Titre.H.265.06.mkv", false},
+		{"Les Experts", "Les.Experts.02E05.Titre.Partie.7.1.mkv", false},
+		{"Les Experts", "Les.Experts.02E05.Titre.Episode.5.1.mkv", false},
+		{"Les Experts", "Les.Experts.02E05.Titre.Saison.2.0.mkv", false},
+		{"Les Experts", "Les.Experts.02E05.Titre.et.5.1.mkv", false},
+		{"Les Experts", "Les.Experts.02E05.Titre.DDP5.1.H.265.mkv", true},
 		{"Les Experts", "Les.Experts.02E05-06.mkv", false},
 		{"Les Experts", "Les.Experts.02E05.Titre.06-07.mkv", false},
 		{"Les Experts", "Les.Experts.02E05.Titre - 1071 [1080p].mkv", false},
