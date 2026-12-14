@@ -70,7 +70,8 @@ func (s *Service) refresh(ctx context.Context, k core.RatingKey) error {
 	if hex == "" {
 		return nil
 	}
-	items, _, err := s.getItems(ctx, "/library/metadata/"+url.PathEscape(hex), nil, 0)
+	lang := s.language()
+	items, _, err := s.getItems(ctx, lang, "/library/metadata/"+url.PathEscape(hex), nil, 0)
 	if err != nil {
 		return err
 	}
@@ -86,6 +87,7 @@ func (s *Service) refresh(ctx context.Context, k core.RatingKey) error {
 		found = overlayFrom(item, s.o.BaseURL)
 		break
 	}
+	found.Language = lang
 	if err := s.store(ctx, k, guid, found, now); err != nil {
 		return err
 	}
@@ -174,7 +176,7 @@ func guidHex(guid string) (hex, kind string) {
 	return "", ""
 }
 
-func (s *Service) getItems(ctx context.Context, path string, q url.Values, start int) ([]providerItem, int, error) {
+func (s *Service) getItems(ctx context.Context, lang, path string, q url.Values, start int) ([]providerItem, int, error) {
 	u := strings.TrimRight(s.o.BaseURL, "/") + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -182,6 +184,9 @@ func (s *Service) getItems(ctx context.Context, path string, q url.Values, start
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("Plex metadata request invalid")
+	}
+	if lang != "" {
+		req.Header.Set("X-Plex-Language", lang)
 	}
 	if s.o.Token != nil {
 		req.Header.Set("X-Plex-Token", s.o.Token())

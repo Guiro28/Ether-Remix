@@ -109,7 +109,8 @@ type Visibility struct {
 	JudgedOnFacts func(context.Context) func(core.Title) bool
 	Sessions      func() []*core.PlaySession
 	// PSE-HOOK: ThemeGrant ouvre un titre refusé par les sections de base quand il appartient à une bibliothèque Remix autorisée — voir docs/pse/FORK.fr.md
-	ThemeGrant func(*core.User, *core.Title) bool
+	ThemeGrant    func(*core.User, *core.Title) bool
+	CustomLibrary func(context.Context, *core.User, *core.Title) bool
 }
 
 // TitleFacts is what the access policy reads of a title beyond its row for
@@ -147,6 +148,10 @@ func (v Visibility) TitleAllowedContext(ctx context.Context, viewer *core.User, 
 	return ok && TitleAllowedContext(ctx, v.Policy, viewer, title)
 }
 
+func (v Visibility) CustomLibraryAllowed(ctx context.Context, viewer *core.User, title *core.Title) bool {
+	return v.CustomLibrary != nil && v.CustomLibrary(ctx, viewer, title)
+}
+
 func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *core.Title) (context.Context, bool) {
 	if title == nil {
 		return ctx, false
@@ -161,6 +166,14 @@ func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *co
 		return ctx, SectionAllowed(viewer, int(title.LibraryID))
 	}
 	id, ok := v.SectionFor(title.Type)
+	// If the built-in section is hidden, the first section of this kind
+	// may itself be a filtered library. Its ID alone never grants every title.
+	if ok && v.CustomLibrary != nil && !core.IsBuiltinLibrary(core.LibraryID(id)) && viewer != nil && !viewer.IsOwner && len(viewer.AllowedLibraries) > 0 {
+		return ctx, v.CustomLibraryAllowed(ctx, viewer, title) || (v.ThemeGrant != nil && v.ThemeGrant(viewer, title))
+	}
+	if (!ok || !SectionAllowed(viewer, id)) && v.CustomLibraryAllowed(ctx, viewer, title) {
+		return ctx, true
+	}
 	if !ok {
 		switch title.Type {
 		case core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode:
@@ -280,6 +293,9 @@ func (v Visibility) CollectionAllowed(viewer *core.User, c *core.Collection) boo
 		return true
 	}
 	id, ok := v.SectionFor(c.Type)
+	if v.CustomLibrary != nil && viewer != nil && !viewer.IsOwner && len(viewer.AllowedLibraries) > 0 && (!ok || !core.IsBuiltinLibrary(core.LibraryID(id)) || !SectionAllowed(viewer, id)) {
+		return c.Key.Kind() == core.KindSmart && v.CustomLibraryAllowed(context.Background(), viewer, &core.Title{Key: c.Key, Type: c.Type})
+	}
 	return !ok || SectionAllowed(viewer, id)
 }
 

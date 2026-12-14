@@ -15,6 +15,7 @@ import (
 
 // Overlay is one title's cached Plex metadata. Empty fields mean "keep TMDB".
 type Overlay struct {
+	Language            string    `json:"language,omitempty"`
 	Slug                string    `json:"slug,omitempty"`
 	ContentRating       string    `json:"contentRating,omitempty"`
 	Year                int       `json:"year,omitempty"`

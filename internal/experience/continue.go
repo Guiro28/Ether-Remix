@@ -13,6 +13,7 @@ import (
 
 // Continue coordinates resume and next-episode selection using viewer-scoped dependencies.
 type Continue struct {
+	CustomLibrary func(context.Context, *core.User, *core.Title) bool
 	// ShowOnDeck provides the surface-specific selector for history-eligible shows.
 	ShowOnDeck func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
 	// PrepareShowOnDeck batches the history candidates before selection. It

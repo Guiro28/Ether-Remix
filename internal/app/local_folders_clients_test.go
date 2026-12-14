@@ -1945,4 +1945,86 @@ func TestLocalFoldersClientsEndToEnd(t *testing.T) {
 	if got := transcoder.probes.Load(); got != 0 {
 		t.Fatalf("request-time transcoder probes = %d, want 0", got)
 	}
+	t.Run("custom_profile", func(t *testing.T) {
+		movieLib, err := a.libraries.Create(ctx, "Family movies", core.TypeMovie, nil, "show", core.Presentations{Vela: &core.VelaPresentation{Type: "movies"}, Stremio: &core.StremioPresentation{Type: "movie"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		showLib, err := a.libraries.Create(ctx, "Family shows", core.TypeShow, nil, "show", core.Presentations{Vela: &core.VelaPresentation{Type: "shows"}, Stremio: &core.StremioPresentation{Type: "series"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		local, err := identity.NewLocal(a.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kid, err := local.CreateViewerPasswordless(ctx, "video-profile")
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed, _ := json.Marshal([]core.LibraryID{movieLib.ID, showLib.ID})
+		if _, err = a.db.ExecContext(ctx, "UPDATE auth_users SET allowed_libraries=?,restricted=1 WHERE id=?", string(allowed), kid); err != nil {
+			t.Fatal(err)
+		}
+		if err = a.users.RefreshViewers(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err = a.frontends.control.Toggle(ctx, "stremio", true); err != nil {
+			t.Fatal(err)
+		}
+		cred, err := grants.Issue(ctx, kid, nil, "stremio", core.Device{ID: "custom-stremio"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, _, body := doReq(http.MethodGet, "/stremio/"+cred+"/manifest.json", "", nil)
+		var manifest struct{ Catalogs []struct{ ID string } }
+		if code != 200 || json.Unmarshal(body, &manifest) != nil || len(manifest.Catalogs) == 0 {
+			t.Errorf("empty manifest, HTTP %d", code)
+		}
+		tok, err := grants.Issue(ctx, kid, nil, "vela", velaDev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := grants.IssueRefresh(ctx, "vela", tok, velaDev); err != nil {
+			t.Fatal(err)
+		}
+		kidHeaders := map[string]string{"Authorization": "Bearer " + tok, "X-Vela-Device-Id": velaDev.ID}
+		// A separately published folder requires its own permission. Use a
+		// backing folder for these two catalogue libraries, without granting
+		// the viewer access to personal videos in the same directory.
+		if err := a.libraries.SetPresent(ctx, localLib.ID, core.Presentations{}); err != nil {
+			t.Fatal(err)
+		}
+		for idx, playGUID := range []string{matrixGUID, ids.RatingKeyGUID(bbE1Key)} {
+			status, _, _ := doReq("GET", "/vela/v0/titles/"+playGUID, "", kidHeaders)
+			if status != http.StatusOK {
+				t.Errorf("Vela detail %d HTTP %d", idx, status)
+			}
+			pCode, _, pRaw := doReq(
+				http.MethodPost,
+				"/vela/v0/playback",
+				fmt.Sprintf(`{"titleId":%q,"idempotencyKey":"kid-%d","client":{"device":{"id":"dev-vela","name":"Vela Test"},"protocolVersions":[0],"maxWidth":3840,"maxHeight":2160,"videoCodecs":["hevc","h264","mpeg4"],"audioCodecs":["truehd","eac3","aac","dts"],"containers":["mkv","matroska","mp4"],"subtitleFormats":["srt","vtt"],"hls":true}}`, playGUID, idx),
+				kidHeaders,
+			)
+
+			if pCode != http.StatusOK {
+				t.Errorf("Vela title %d HTTP %d", idx, pCode)
+				continue
+			}
+			var plan struct {
+				SessionID string
+				Paths     []struct{ URL string }
+			}
+			if json.Unmarshal(pRaw, &plan) != nil || plan.SessionID == "" || len(plan.Paths) == 0 {
+				t.Errorf("missing playback plan %d", idx)
+				continue
+			}
+			status, _, data := doReq(http.MethodGet, plan.Paths[0].URL, "", kidHeaders)
+			if status != http.StatusOK || !bytes.Equal(data, [][]byte{matrixBytes, bbE1Bytes}[idx]) {
+				t.Errorf("Vela stream %d HTTP %d bytes %d", idx, status, len(data))
+			}
+			a.playback.Stop(plan.SessionID)
+		}
+	})
+
 }

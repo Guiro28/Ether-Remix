@@ -39,6 +39,14 @@ export const REMIX_UPDATES = [
         "Marquez vos collections favorites pour les retrouver dans la console. Chaque compte a sa propre sélection.",
         "Mark favourite collections to find them in the console. Each account has its own selection.",
       ],
+      [
+        "Les profils limités à des bibliothèques personnalisées peuvent reprendre les titres autorisés sans ouvrir les sections générales.",
+        "Profiles limited to custom libraries can resume allowed titles without access to the main sections.",
+      ],
+      [
+        "Plex demande les résumés et accroches dans la langue du catalogue. Les anciennes fiches se renouvellent à la consultation.",
+        "Plex requests summaries and taglines in the catalogue language. Existing entries refresh when opened.",
+      ],
     ],
   },
   {

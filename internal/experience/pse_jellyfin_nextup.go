@@ -22,7 +22,7 @@ func (s *Service) pseJellyfinNextUpContext(ctx context.Context) context.Context 
 // Remix (PSEThemeGrant) pour un profil en mode explicite. Hors requête Jellyfin
 // marquée, le résultat est celui de SectionAllowed.
 func (c Continue) pseSectionAllowed(ctx context.Context, viewer *core.User, title *core.Title) bool {
-	if c.SectionAllowed(viewer, title.Type) {
+	if c.SectionAllowed(viewer, title.Type) || (c.CustomLibrary != nil && c.CustomLibrary(ctx, viewer, title)) {
 		return true
 	}
 	themed, _ := ctx.Value(pseThemeNextUpKey{}).(bool)

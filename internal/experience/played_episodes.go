@@ -76,6 +76,9 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 		}
 		if !library.Virtual {
 			if id, ok := s.d.Visibility.SectionFor(core.TypeEpisode); !ok || !SectionAllowed(v, id) {
+				if s.d.Visibility.CustomLibrary != nil {
+					return core.Page{}, false, nil
+				}
 				return core.Page{Items: []core.Title{}}, true, nil
 			}
 		}

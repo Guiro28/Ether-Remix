@@ -583,7 +583,7 @@ func (s *Service) allowedFilterLibraries(ctx context.Context, v *core.User) []co
 		}
 		var out []core.Library
 		for _, lib := range all {
-			if !lib.Hidden && (lib.Source == core.LibraryCatalog || lib.Source == core.LibraryLocalFolders || lib.Source == core.LibraryCollection && lib.CollectionID > 0) && v.AllowsLibrary(lib.ID) {
+			if !lib.Hidden && !lib.RulesBroken && (lib.Source == core.LibraryCatalog || lib.Source == core.LibraryLocalFolders || lib.Source == core.LibraryCollection && lib.CollectionID > 0) && v.AllowsLibrary(lib.ID) {
 				if _, _, ok := s.publishedLibrary(ctx, lib); ok {
 					out = append(out, lib)
 				}

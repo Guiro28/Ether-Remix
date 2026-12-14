@@ -211,6 +211,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	// Home, library rows, and card user-data read the mirror. Refreshing a
 	// show from a provider stays on the single-title detail and playback path.
 	vis := experienceVisibility(surfaceViewerPolicy{app: a}, a.catalog.CachedGet, filter, sessions, libs)
+	vis.CustomLibrary = a.customLibraryGrant(protocol)
 	vis.SectionFor = func(kind core.MediaType) (int, bool) {
 		return experience.LibrarySection(liveLibraries(), kind)
 	}

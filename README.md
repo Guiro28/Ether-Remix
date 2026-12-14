@@ -11,6 +11,10 @@
 
 **Passage à Ether 0.4.0** — Dans Bibliothèques, ajoutez des dossiers locaux de films, séries ou vidéos personnelles. Les fichiers reconnus apparaissent dans les applications habituelles. Si un disque est hors ligne, ses titres restent au catalogue. Chaque compte de la console peut marquer ses collections favorites.
 
+**Profils et bibliothèques** — Un profil peut reprendre les films et séries de ses bibliothèques personnalisées sans accès aux sections générales. Publiez chaque bibliothèque dans les applications utilisées, notamment Vela et Stremio pour Nuvio. Les filtres et les limites d’âge restent actifs. Un dossier local publié séparément exige sa propre autorisation. Un dossier sans publication peut alimenter les bibliothèques autorisées pour leurs films et épisodes reconnus.
+
+**Fiches Plex** — Remix demande les résumés et accroches dans la langue du catalogue. Après un changement de langue, les fiches se renouvellent à la consultation. Le texte du catalogue prend le relais pendant l’actualisation.
+
 **Avant la mise à jour**, sauvegardez le répertoire de données complet, y compris la base SQLite, la configuration et la clé des identifiants. Arrêtez le serveur pour une copie à froid. La mise à jour migre la base et importe les anciens dossiers locaux. Pour revenir à la version précédente, restaurez aussi la sauvegarde correspondante.
 
 Ether-Remix réunit vos sources distantes et vos fichiers locaux dans un serveur multimédia à la demande, basé sur [Ether](https://github.com/braedonsaunders/ether). Il ajoute un catalogue orienté français, des bibliothèques personnalisées et un suivi par spectateur. Il peut coexister avec un serveur Plex, Jellyfin ou Emby existant.

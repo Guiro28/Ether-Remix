@@ -197,7 +197,7 @@ func peopleTitleVisible(ctx context.Context, v *core.Viewer, title *core.Title, 
 		return false
 	}
 	section, ok := visibility.SectionFor(title.Type)
-	return ok && SectionAllowed(v, section) && visibility.Visible(ctx, v, title)
+	return (ok && SectionAllowed(v, section) || visibility.CustomLibraryAllowed(ctx, v, title)) && visibility.Visible(ctx, v, title)
 }
 func (s *Service) peopleTitle(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.Title, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
@@ -714,7 +714,7 @@ func (s *Service) pagedPeople(ctx context.Context, viewer *core.Viewer, q fronte
 					continue
 				}
 				section, ok := visibility.SectionFor(title.Type)
-				if !ok || !SectionAllowed(v, section) || !visibility.Playable(ctx, v, &title) {
+				if ((!ok || !SectionAllowed(v, section)) && !visibility.CustomLibraryAllowed(ctx, v, &title)) || !visibility.Playable(ctx, v, &title) {
 					continue
 				}
 				if best, err = mergeVisiblePerson(best, cr.Person, cr.Key); err != nil {

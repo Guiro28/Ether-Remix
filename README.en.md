@@ -11,6 +11,10 @@
 
 **Upgrading to Ether 0.4.0** — Add local movie, TV or personal video folders under Libraries. Matched files appear in your usual apps. If a drive goes offline, its titles stay in the catalogue. Each console account can mark favourite collections.
 
+**Profiles and libraries** — Viewers can resume movies and shows from their custom libraries without access to the main sections. Publish each library to the apps they use, including Vela and Stremio for Nuvio. Filters and age restrictions still apply. A separately published local folder requires its own permission. An unpublished folder can supply matched movies and episodes to authorised libraries.
+
+**Plex metadata** — Remix requests summaries and taglines in the catalogue language. After a language change, visiting a title refreshes its metadata. The catalogue text is shown while the refresh runs.
+
 **Before updating**, back up the entire data directory, including the SQLite database, configuration and credential key. Stop the server for a cold copy. The update migrates the database and imports legacy local folders. To roll back, restore the matching backup along with the previous image.
 
 Ether-Remix brings remote sources and local files together in an on-demand media server based on [Ether](https://github.com/braedonsaunders/ether). It adds a French-oriented catalogue, custom libraries and per-viewer tracking. It can coexist with an existing Plex, Jellyfin or Emby server.

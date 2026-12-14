@@ -21,11 +21,12 @@ func init() {
 
 // Discovery adds viewer-owned utility rows without changing Designer layout.
 type Discovery struct {
-	db      *sql.DB
-	catalog core.Catalog
-	state   core.State
-	allowed func(*core.User, *core.Title) bool
-	now     func() time.Time
+	CustomLibrary func(context.Context, *core.User, *core.Title) bool
+	db            *sql.DB
+	catalog       core.Catalog
+	state         core.State
+	allowed       func(*core.User, *core.Title) bool
+	now           func() time.Time
 	// NotInterested applies only to recommendation rows, never Continue.
 	NotInterested func(context.Context, *core.User) ([]NotInterestedSignal, error)
 	// AllowedFacts is what allowed reads of a title beyond its row for a
@@ -47,7 +48,7 @@ func discoveryIdentity(t *core.Title) core.RatingKey {
 	}
 	return t.Key
 }
-func (d *Discovery) visible(u *core.User, t *core.Title) bool {
+func (d *Discovery) visible(ctx context.Context, u *core.User, t *core.Title) bool {
 	if u == nil || t == nil || t.Adult || contentrating.Exceeds(t.ContentRating, u.MaxContentRating) {
 		return false
 	}
@@ -60,7 +61,7 @@ func (d *Discovery) visible(u *core.User, t *core.Title) bool {
 		for _, id := range u.AllowedLibraries {
 			ok = ok || id == section
 		}
-		if !ok {
+		if !ok && (d.CustomLibrary == nil || !d.CustomLibrary(ctx, u, t)) {
 			return false
 		}
 	}
@@ -128,7 +129,7 @@ func (d *Discovery) FilterContinue(ctx context.Context, u *core.User, titles []c
 	seen := map[core.RatingKey]bool{}
 	for _, t := range titles {
 		k := discoveryIdentity(&t)
-		if seen[k] || !d.visible(u, &t) || hidden[k] {
+		if seen[k] || !d.visible(ctx, u, &t) || hidden[k] {
 			continue
 		}
 		seen[k] = true
@@ -267,7 +268,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 				continue
 			}
 			t, e := title(h.Key)
-			if e != nil || !d.visible(u, t) || excluded.contains(t) {
+			if e != nil || !d.visible(ctx, u, t) || excluded.contains(t) {
 				continue
 			}
 			k := discoveryIdentity(t)
@@ -276,7 +277,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 			}
 			if k != t.Key {
 				t, e = title(k)
-				if e != nil || !d.visible(u, t) || excluded.contains(t) {
+				if e != nil || !d.visible(ctx, u, t) || excluded.contains(t) {
 					continue
 				}
 			}
@@ -394,7 +395,7 @@ func (d *Discovery) Rediscover(ctx context.Context, u *core.User, limit int) (co
 				continue
 			}
 			t, e := historyTitle(ctx, d.catalog, cached, st.Key)
-			if e != nil || !d.visible(u, t) || excluded.contains(t) {
+			if e != nil || !d.visible(ctx, u, t) || excluded.contains(t) {
 				continue
 			}
 			k := discoveryIdentity(t)
@@ -403,7 +404,7 @@ func (d *Discovery) Rediscover(ctx context.Context, u *core.User, limit int) (co
 			}
 			if k != t.Key {
 				t, e = historyTitle(ctx, d.catalog, cached, k)
-				if e != nil || !d.visible(u, t) || excluded.contains(t) {
+				if e != nil || !d.visible(ctx, u, t) || excluded.contains(t) {
 					continue
 				}
 			}

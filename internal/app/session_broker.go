@@ -375,24 +375,10 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 		if lib.MediaType != "" && string(lib.MediaType) != titleMedia(title) {
 			continue
 		}
-		published := false
-		for protocol := range libraryPresentations {
-			if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
-				continue
-			}
-			if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
-				published = true
-				break
-			}
-		}
-		if !published {
+		if !publishedFor(lib, core.Protocol(core.LiveApp(ctx))) || (lib.Source == core.LibraryCollection && lib.CollectionID <= 0) {
 			continue
 		}
-		membershipKey := libraryProfileKey(title)
-		if lib.ArrBacked() || lib.Source == core.LibraryLocalFolders {
-			membershipKey = title.Key
-		}
-		ok, err := a.catalog.TitleInFilter(core.WithCatalogViewer(ctx, v), libraryTitleAccessFilter(lib, membershipKey), membershipKey)
+		ok, err := a.libraryContainsTitle(ctx, v, lib, title)
 		if err != nil {
 			return nil, err
 		}

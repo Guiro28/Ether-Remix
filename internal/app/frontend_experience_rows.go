@@ -220,6 +220,7 @@ func (a *App) experienceContinueKind(ctx context.Context, viewer *core.User, lib
 		policy = a.safety
 	}
 	visibility := experienceVisibility(policy, cachedGet, filter, sessions, libraries)
+	visibility.CustomLibrary = surfaceVis.CustomLibrary
 	getTitles := func(ctx context.Context, keys []core.RatingKey) []core.Title {
 		if len(keys) == 0 {
 			return nil
@@ -275,6 +276,7 @@ func (a *App) experienceContinueKind(ctx context.Context, viewer *core.User, lib
 		},
 		OnError: func(err error) { loadErr = err },
 	}
+	c.CustomLibrary = visibility.CustomLibrary
 	c.PSE = pseContinueSettings // PSE-HOOK: réglages de Continuer à regarder — voir docs/pse/FORK.fr.md
 	if a.favorites != nil {
 		c.FavoriteShowsFor = a.favorites.HasTitles

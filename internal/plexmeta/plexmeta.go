@@ -41,7 +41,8 @@ const (
 
 // Options configure the background metadata cache.
 type Options struct {
-	HTTP *http.Client
+	Language func() string
+	HTTP     *http.Client
 	// ClientIdentifier is the per-install id shared with plexguid.
 	ClientIdentifier func() string
 	BaseURL          string
@@ -126,6 +127,25 @@ func (s *Service) Wait() {
 	for len(s.pending) > 0 && s.ctx.Err() == nil {
 		s.idle.Wait()
 	}
+}
+
+func (s *Service) language() string {
+	if s.o.Language == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.o.Language())
+}
+
+// Older entries used Plex's English default. Keep the enforcement rating
+// while the next visit schedules a refresh of language-dependent text.
+func (s *Service) localized(c Cached) Cached {
+	lang := s.language()
+	if strings.EqualFold(lang, c.Language) || (c.Language == "" && (strings.EqualFold(lang, "en") || strings.HasPrefix(strings.ToLower(lang), "en-"))) {
+		return c
+	}
+	c.Summary, c.Tagline = "", ""
+	c.FetchedAt = time.Time{}
+	return c
 }
 
 func (s *Service) on() bool {
@@ -214,7 +234,7 @@ func (s *Service) Cached(ctx context.Context, k core.RatingKey) (Cached, bool) {
 	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), &o)
 	}
-	return Cached{Overlay: o, GUID: guid, FetchedAt: time.Unix(at, 0)}, true
+	return s.localized(Cached{Overlay: o, GUID: guid, FetchedAt: time.Unix(at, 0)}), true
 }
 
 // CachedMany batch-loads overlays by rating key only.
@@ -271,7 +291,7 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 			if raw != "" {
 				_ = json.Unmarshal([]byte(raw), &o)
 			}
-			out[core.RatingKey(rk)] = Cached{Overlay: o, GUID: guid, FetchedAt: time.Unix(at, 0)}
+			out[core.RatingKey(rk)] = s.localized(Cached{Overlay: o, GUID: guid, FetchedAt: time.Unix(at, 0)})
 		}
 		_ = rows.Close()
 	}

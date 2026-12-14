@@ -267,7 +267,7 @@ func (s *Service) scheduledAllowed(ctx context.Context, v *core.User, title *cor
 		return false
 	}
 	id, ok := s.d.Visibility.SectionFor(title.Type)
-	if !ok || !SectionAllowed(v, id) || !s.d.Visibility.Playable(ctx, v, title) {
+	if ((!ok || !SectionAllowed(v, id)) && !s.d.Visibility.CustomLibraryAllowed(ctx, v, title)) || !s.d.Visibility.Playable(ctx, v, title) {
 		return false
 	}
 	return true

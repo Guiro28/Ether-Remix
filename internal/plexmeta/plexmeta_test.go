@@ -273,3 +273,38 @@ func TestApplyDisplayDoesNotChangeReleased(t *testing.T) {
 		t.Fatal("date-added followed Plex")
 	}
 }
+
+func TestCatalogLanguageRefresh(t *testing.T) {
+	var lang atomic.Value
+	lang.Store("")
+	s := testService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("X-Plex-Language")
+		if got == "" && len(r.Header.Values("X-Plex-Language")) > 0 {
+			t.Error("empty language header")
+		}
+		w.Write([]byte(`{"MediaContainer":{"Metadata":[{"type":"movie","summary":"text-` + got + `","tagline":"tag","contentRating":"R"}]}}`))
+	}), true)
+	s.o.Language = func() string { return lang.Load().(string) }
+	ctx := t.Context()
+	k := core.MovieKey(42)
+	for _, want := range []string{"", "fr-FR", "de-DE", ""} {
+		lang.Store(want)
+		if old, ok := s.Cached(ctx, k); ok {
+			for _, got := range []Cached{old, s.CachedMany(ctx, []core.RatingKey{k})[k]} {
+				if got.Summary != "" || got.Tagline != "" || got.ContentRating != "R" || !got.Stale(s.o.Now()) {
+					t.Fatalf("stale locale %+v", got)
+				}
+			}
+		}
+		s.Schedule(k)
+		s.Wait()
+		got, ok := s.Cached(ctx, k)
+		if !ok || got.Summary != "text-"+want || got.Language != want || got.Stale(s.o.Now()) {
+			t.Fatalf("locale %q %+v", want, got)
+		}
+	}
+	lang.Store("en-US")
+	if got, ok := s.Cached(ctx, k); !ok || got.Stale(s.o.Now()) {
+		t.Error("English default should remain fresh")
+	}
+}

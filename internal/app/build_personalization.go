@@ -62,6 +62,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		}
 		return a.playback.Sessions()
 	}, libs)
+	visibility.CustomLibrary = a.customLibraryGrant("")
 	a.favorites, err = favorites.New(favorites.Options{DB: a.db, Marked: marked, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, subject favorites.Subject) bool {
 			return a.favoriteAllowed(ctx, u, subject, visibility)

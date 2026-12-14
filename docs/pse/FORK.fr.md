@@ -1,5 +1,12 @@
 # Règles du fork PSE
 
+## Accès aux bibliothèques personnalisées
+
+Pour un profil sans les sections générales, activer les bibliothèques dans les applications utilisées. Nuvio lit le manifeste Stremio. Vérifier la publication sur Stremio et la présence de titres compatibles avec la limite d’âge si le manifeste est vide. Un fichier rangé dans un dossier publié séparément reste soumis aux droits de ce dossier. Les vidéos personnelles ne sont jamais accordées par correspondance avec un film ou une série.
+
+La découverte et la reprise vérifient l’appartenance au filtre ou à la collection. Les épisodes héritent de la série, sauf pour les sources locales et Arr qui contrôlent le fichier précis. Le serveur vérifie à nouveau les droits au démarrage de la lecture.
+
+
 « Ether-Remix » est le nom public du fork. Le code garde le préfixe historique `pse` (paquets, variables `PSE_*`, marqueurs `PSE-HOOK`) pour ne casser ni les configurations ni la synchronisation.
 
 Objectif : intégrer chaque jour Ether upstream **sans casser les ajouts de PSE**, et sans résolution de conflit automatique sur le code.
