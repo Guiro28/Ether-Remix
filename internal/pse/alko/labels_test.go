@@ -22,6 +22,9 @@ func TestAlkoLabels(t *testing.T) {
 	}{
 		{"Les Experts", "Les.Experts.02E05.Titre.mkv", true},
 		{"Les Experts", "Les.Experts.02E05-06.mkv", false},
+		{"Les Experts", "Les.Experts.02E05.Titre.06-07.mkv", false},
+		{"Les Experts", "Les.Experts.02E05.Titre.06–07.mkv", false},
+		{"Columbo", "Columbo.Edition.2023.S02E05.Titre.06-07.mkv", false},
 		{"Les Experts", "Les.Experts.02E05.E06.mkv", false},
 		{"Les Experts", "Les.Experts.02E05.S02E06.mkv", false},
 		{"Les Experts", "Les.Experts.02E05 et 06.mkv", false},
@@ -52,6 +55,7 @@ func TestAlkoLabels(t *testing.T) {
 		{"Columbo", "Columbo.Edition.1999.S02E05.mkv", false},
 		{"Columbo", "Columbo.Edition.2023.S02E05.S02E06.mkv", false},
 		{"Un film", "Un.Film.2020.DTS.5.1x265.mkv", true},
+		{"Un film", "Un.Film.2020.DTS.5.1x265 - 1071 [1080p].mkv", false},
 		{"Un film", "Un.Film.2020.TrueHD.7.1x265.mkv", true},
 		{"Un film", "Un.Film.2019.DTS.5.1x265.mkv", false},
 		{"Un film", "Autre.2020.DTS.5.1x265.mkv", false},
@@ -135,6 +139,15 @@ func TestAlkoLabelsSync(t *testing.T) {
 	exec("INSERT INTO catalog_alt_titles(key,title) VALUES(?, 'Les Experts')", other)
 	check(1)
 	exec("DELETE FROM catalog_alt_titles")
+	check(2)
+	exec("UPDATE catalog_titles SET title='Experts' WHERE type='show' AND tmdb_id=9")
+	check(1)
+	check(1)
+	exec("UPDATE catalog_titles SET title='Les Experts' WHERE type='show' AND tmdb_id=9")
+	check(2)
+	exec("UPDATE catalog_titles SET year=0 WHERE type='movie'")
+	check(1)
+	exec("UPDATE catalog_titles SET year=2020 WHERE type='movie'")
 	check(2)
 	exec("UPDATE pse_alko_files SET pub=2,pub_reason=CASE kind WHEN 'movie' THEN 'media_type_conflict' ELSE 'episode_conflict' END,label_state=0")
 	exec(retryLabelsSQL())

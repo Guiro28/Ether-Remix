@@ -15,6 +15,7 @@ import (
 var (
 	episodeLabel = regexp.MustCompile(`(?i)^(.+?)(s?)([0-9]{2})e([0-9]{2,3})(.*)$`)
 	labelTail    = regexp.MustCompile(`(?i)^(?:$|[ ._-]+(?:\pL|(?:720|1080|2160)p\b)|(?:multi|french|final)(?:[ ._-]|$))`)
+	numericRange = regexp.MustCompile(`\d+[ ._]*[-–—][ ._]*\d+`)
 	extraNumber  = regexp.MustCompile(`(?i)(?:(?:(?:saison|[eé]pisode|season|partie|part)[ ._-]*\d)|s?\d+e\d+|\be\d+|\b(?:to|a)[ ._-]*\d|\d+x\d+|\b(?:18|19|20)\d\d\b|\b(?:et|à|and)[ ._-]*\d|[+&]\s*\d)`)
 	editionYear  = regexp.MustCompile(`(?i)[ ._-]+[eé]dition[ ._-]+((?:19|20)\d\d)$`)
 	titleYear    = regexp.MustCompile(`^(?:18|19|20)\d\d(?: |$)`)
@@ -22,7 +23,7 @@ var (
 
 func episodeTitle(q core.SearchRequest, r core.Release) string {
 	m := episodeLabel.FindStringSubmatch(r.Name)
-	if m == nil || !labelTail.MatchString(m[5]) || extraNumber.MatchString(m[5]) {
+	if m == nil || !labelTail.MatchString(m[5]) || extraNumber.MatchString(m[5]) || numericRange.MatchString(m[5]) {
 		return ""
 	}
 	s, _ := strconv.Atoi(m[3])
@@ -92,6 +93,11 @@ func readLabels(ctx context.Context, db *sql.DB) (labelIndex, error) {
 }
 
 func (a *AlkoEvidence) bindLabel(ctx context.Context, db *sql.DB, q core.SearchRequest, r *core.Release) error {
+	// Une fiche temporairement incomplète doit rester éligible au rattrapage.
+	if q.Type == core.TypeEpisode && !episodeLabel.MatchString(r.Name) {
+		return nil
+	}
+	a.labelState = -1
 	if q.Year <= 0 {
 		return nil
 	}
@@ -109,7 +115,6 @@ func (a *AlkoEvidence) bindLabel(ctx context.Context, db *sql.DB, q core.SearchR
 	if title == "" {
 		return nil
 	}
-	a.labelState = -1
 	if a.labels == nil {
 		lookup, ok := ctx.Value(labelKey{}).(labelLookup)
 		if !ok {

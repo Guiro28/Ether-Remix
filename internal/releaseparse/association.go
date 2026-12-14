@@ -134,5 +134,5 @@ func AlkoAudioCodec(q core.SearchRequest, r core.Release) bool {
 	}
 	clean := Parse(audioCodec.ReplaceAllString(r.Name, "${1}.x265"))
 	t := AlkoLabel(clean.Title)
-	return clean.Year == q.Year && t != "" && (t == AlkoLabel(q.Title) || t == AlkoLabel(q.OriginalTitle)) && !clean.FullSeason && len(clean.Episodes) == 0 && len(clean.Seasons) == 0
+	return clean.Year == q.Year && t != "" && (t == AlkoLabel(q.Title) || t == AlkoLabel(q.OriginalTitle)) && !clean.FullSeason && len(clean.Episodes) == 0 && len(clean.Seasons) == 0 && len(clean.AbsoluteEpisodes) == 0
 }
