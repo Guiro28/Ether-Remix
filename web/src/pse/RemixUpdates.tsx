@@ -26,8 +26,24 @@ export function compareUpdateVersions(a: string, b: string): number | null {
 // Ajouter les nouveautés ici à chaque livraison, de la plus récente à la plus ancienne.
 export const REMIX_UPDATES = [
   {
-    id: "2026-12-14-plexamp",
+    id: "2026-12-14-alkodiques",
     version: "current",
+    date: "2026-12-14",
+    title: ["Fiches et épisodes Alkodiques", "Alkodiques titles and episodes"],
+    items: [
+      [
+        "Dans Sources → Alkodiques, activez l’import des fiches manquantes pour compléter le catalogue sans masquer vos autres sources.",
+        "Under Sources → Alkodiques, enable missing title imports to complete your catalogue while keeping other sources visible.",
+      ],
+      [
+        "Remix reconnaît les numéros de saison et d’épisode écrits en français et vérifie l’année de la saison. Pour les films, un an d’écart est admis sous conditions.",
+        "Remix recognises French season and episode labels and checks season years. Movies can match across a one-year gap under specific conditions.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-plexamp",
+    version: "0.2.37-remix.218.1",
     date: "2026-12-14",
     title: ["Files de lecture Plexamp", "Plexamp play queues"],
     items: [

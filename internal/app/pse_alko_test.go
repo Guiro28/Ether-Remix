@@ -72,3 +72,19 @@ func TestAlkoAPIReplacesPostgresPath(t *testing.T) {
 		t.Fatal("source API désactivée")
 	}
 }
+
+func TestAlkoImportWithoutFiltering(t *testing.T) {
+	for _, tc := range []struct {
+		api, imp, movie  string
+		imports, filters int
+	}{
+		{"off", "on", "on", 0, 0}, {"on", "off", "off", 0, 0}, {"on", "off", "on", 1, 1}, {"on", "on", "off", 2, 0}, {"on", "on", "on", 2, 1},
+	} {
+		restore := pseenv.Replace(map[string]string{"PSE_ALKO": tc.api, "PSE_ALKO_URL": "http://stream-fusion:8080", "PSE_ALKO_KEY": alkoTestKey, "PSE_ALKO_IMPORT_MISSING": tc.imp, "PSE_ALKO_ONLY_MOVIES": tc.movie, "PSE_ALKO_ONLY_SHOWS": "off"})
+		got, only := pseAlkoImportTypes(), pseAlkoOnlyTypes()
+		restore()
+		if len(got) != tc.imports || len(only) != tc.filters || len(got) == 2 && (got[0] != core.TypeMovie || got[1] != core.TypeShow) {
+			t.Errorf("%+v: %v %v", tc, got, only)
+		}
+	}
+}

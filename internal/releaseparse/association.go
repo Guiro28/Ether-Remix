@@ -64,7 +64,7 @@ func AssociationReason(req core.SearchRequest, r core.Release) string {
 		return "unconfirmed_title"
 	}
 	if req.Type == core.TypeMovie {
-		if info.Year != 0 && req.Year != 0 && info.Year != req.Year {
+		if info.Year != 0 && req.Year != 0 && info.Year != req.Year && !(trustedAlko && r.AlkoMovieYear == req.Year && AlkoAdjacentMovie(req, info)) {
 			return "year_conflict"
 		}
 		if !trustedAlko && (info.Year == 0 || req.Year == 0) {
@@ -99,6 +99,15 @@ func associationTitleMatches(a, b string) bool {
 func TrustedAlkoAssociation(req core.SearchRequest, r core.Release) bool {
 	return r.IndexerID == "remix-alko" && core.IsVerifiedFile(r) && r.InfoHash == "" && r.MagnetURL == "" &&
 		r.ReportedTitleIDs().TMDB > 0 && r.ReportedTitleIDs().TMDB == req.IDs.TMDB
+}
+
+// AlkoAdjacentMovie exige le titre normalisé complet et une seule année d’écart.
+func AlkoAdjacentMovie(q core.SearchRequest, info core.ReleaseInfo) bool {
+	if q.Type != core.TypeMovie || q.Year <= 0 || info.Year <= 0 || (q.Year != info.Year+1 && q.Year != info.Year-1) {
+		return false
+	}
+	n := NormalizeTitle(info.Title)
+	return n != "" && (n == NormalizeTitle(q.Title) || n == NormalizeTitle(q.OriginalTitle))
 }
 
 // TrustedAlkoNumbering reports the producer methods that establish the episode

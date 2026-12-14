@@ -188,6 +188,7 @@ func (p *AlkoPublisher) Publish(ctx context.Context, files []AlkoFile, langFR bo
 	if err != nil {
 		return res, err
 	}
+	var evidence AlkoEvidence
 	var batch []Release
 	references := map[core.RatingKey][]core.Release{}
 	touched := map[core.RatingKey]bool{}
@@ -216,6 +217,9 @@ func (p *AlkoPublisher) Publish(ctx context.Context, files []AlkoFile, langFR bo
 		request, known := AssociationRequest(requests, key, season, episode)
 		skip.Reason = "missing_catalogue_identity"
 		if known {
+			if err := evidence.Bind(ctx, p.DB, request, &rel); err != nil {
+				return res, err
+			}
 			skip.Reason = releaseparse.AssociationReason(request, rel)
 			if skip.Reason == "" {
 				skip.Reason = releaseparse.ReferenceReason(rel)

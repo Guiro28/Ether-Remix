@@ -197,6 +197,8 @@ type Release struct {
 	// (additive). See OpensOnDemand.
 	StreamOnDemand bool `json:"streamOnDemand,omitempty"`
 	StreamUncached bool `json:"streamUncached,omitempty"`
+	// Année du film confirmée après contrôle du titre et des homonymes.
+	AlkoMovieYear int `json:"alkoMovieYear,omitempty"`
 	// PSE-HOOK: saison et épisode d'un fichier Alkodiques quand ils font foi
 	// contre le nom (additif ; AlkoEpisode 0 : le nom reste contrôlé).
 	AlkoSeason  int `json:"alkoSeason,omitempty"`

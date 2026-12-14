@@ -9,6 +9,7 @@ import (
 // Status est l'état de la source pour la console. Ni adresse, ni clé, ni lien
 // n'y figurent ; l'erreur est un code générique.
 type Status struct {
+	Verified  int            `json:"verified"`
 	Pending   int            `json:"pending"`
 	Rejected  int            `json:"rejected"`
 	Reasons   map[string]int `json:"reasons,omitempty"`
@@ -35,6 +36,7 @@ func (s *Service) Status(ctx context.Context) Status {
 	if v, _ := st.get(ctx, "counts"); v != "" {
 		var c Counts
 		if json.Unmarshal([]byte(v), &c) == nil {
+			out.Verified = c.Verified
 			out.Files, out.Movies, out.Episodes, out.Published = c.Files, c.Movies, c.Episodes, c.Published
 			out.Pending, out.Rejected, out.Reasons = c.Pending, c.Rejected, c.Reasons
 		}
