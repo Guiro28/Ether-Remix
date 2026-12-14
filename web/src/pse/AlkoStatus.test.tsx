@@ -113,3 +113,8 @@ it("distinguishes pending, retained and rejected files with safe reasons", () =>
   expect(screen.getByText(/Année contradictoire : 2|Conflicting year : 2/)).toBeTruthy();
   expect(screen.getByText(/Règles de qualité : 1|Quality rules : 1/)).toBeTruthy();
 });
+
+it("reports how many mirror entries carry the identification method", () => {
+  render(<AlkoStatus status={{ active: true, state: { ...state, verified: 0 } }} />);
+  expect(screen.getByText(/StreamFusion.*0 (fichiers sur|of) 382058/)).toBeTruthy();
+});

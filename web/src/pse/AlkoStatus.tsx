@@ -40,6 +40,7 @@ export interface AlkoState {
   published: number;
   pending?: number;
   rejected?: number;
+  verified?: number;
   reasons?: Record<string, number>;
   last?: number;
   lastFull?: number;
@@ -294,6 +295,14 @@ export function AlkoStatus({ status }: { status?: Record<string, unknown> }) {
               `${state.pending ?? 0} awaiting association · ${state.rejected ?? 0} rejected`,
             )}
           </li>
+          {state.files > 0 && state.verified !== undefined ? (
+            <li className="text-fg-muted">
+              {L(
+                `Méthode d’identification fournie par StreamFusion pour ${state.verified} fichiers sur ${state.files}.`,
+                `StreamFusion provided the identification method for ${state.verified} of ${state.files} files.`,
+              )}
+            </li>
+          ) : null}
           {Object.entries(state.reasons ?? {}).map(([reason, count]) => (
             <li key={reason} className="text-fg-muted">
               {alkoRejectionText(reason)} : {count}

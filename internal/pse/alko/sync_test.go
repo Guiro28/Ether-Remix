@@ -702,3 +702,57 @@ func TestOldRulesAndSelectionChangesReevaluateWithoutFullRead(t *testing.T) {
 		t.Fatalf("restored: %+v", st)
 	}
 }
+
+func TestAlkoSearchEvidenceAndMethods(t *testing.T) {
+	e := newEnv(t)
+	e.f.put(episode(1, 9, 2, 5, "Serie.Saison.2.Épisode.5.mkv"), "I")
+	e.f.put(episode(2, 9, 2, 5, "Serie.2013.S02E05.mkv"), "I")
+	v := episode(3, 9, 2, 5, "Serie.S04E09.mkv")
+	v.VerifiedBy = "unified_tmdb_episode_title"
+	e.f.put(v, "I")
+	if _, err := e.db.Exec("INSERT INTO catalog_titles(key,type,show_tmdb,season,year) VALUES(?,'season',9,2,2013)", core.SeasonKey(9, 2)); err != nil {
+		t.Fatal(err)
+	}
+	e.mustSync()
+	e.f.srv.Close()
+	ctx := context.Background()
+	st := e.svc.Status(ctx)
+	if st.Verified != 1 || st.Files != 3 {
+		t.Fatalf("methods %d/%d", st.Verified, st.Files)
+	}
+	q := core.SearchRequest{Type: core.TypeEpisode, Year: 2010, IDs: core.IDs{TMDB: 9}, Season: 2, Episode: 5}
+	rs, err := e.svc.Search(ctx, q)
+	if err != nil || len(rs) != 3 {
+		t.Fatalf("search %d %v", len(rs), err)
+	}
+	for _, r := range rs {
+		if r.AlkoSeason != 2 || r.AlkoEpisode != 5 {
+			t.Errorf("binding %d/%d", r.AlkoSeason, r.AlkoEpisode)
+		}
+	}
+}
+
+func TestAlkoRetryConflictsMigration(t *testing.T) {
+	e := newEnv(t)
+	a := e.catalog("movie", 42, "Film")
+	b := e.catalog("show", 9, "Serie")
+	c := e.catalog("movie", 24, "Autre")
+	e.f.put(movie(1, 42, "Film.2019.mkv"), "I")
+	e.f.put(episode(2, 9, 2, 5, "Serie - Saison 2 Épisode 5.mkv"), "I")
+	e.f.put(movie(3, 24, "Autre.2020.mkv"), "I")
+	e.mustSync()
+	if _, err := e.db.Exec("UPDATE pse_alko_files SET pub=2,pub_reason=CASE kind WHEN 'movie' THEN 'year_conflict' ELSE 'episode_conflict' END WHERE tmdb<>24"); err != nil {
+		t.Fatal(err)
+	}
+	before := e.f.calls["/api/alko/v1/catalogue"]
+	if _, err := e.db.Exec(retryConflictsSQL()); err != nil {
+		t.Fatal(err)
+	}
+	if e.count("SELECT count(*) FROM pse_alko_checked WHERE title_key IN (?,?) AND checked_at=-1", a, b) != 2 || e.count("SELECT count(*) FROM pse_alko_checked WHERE title_key=? AND checked_at>0", c) != 1 || e.count("SELECT count(*) FROM pse_alko_files WHERE pub_sig=''") != 2 {
+		t.Fatal("réévaluation mal ciblée")
+	}
+	e.mustSync()
+	if st := e.svc.Status(t.Context()); st.Published != 3 || st.Rejected != 0 || before != e.f.calls["/api/alko/v1/catalogue"] {
+		t.Fatalf("rattrapage %+v", st)
+	}
+}

@@ -33,6 +33,7 @@ Réglage manuel, hors assistant :
 | `PSE_ALKO_URL` | `http://stream-fusion:8080` | Adresse de l'API (http ou https, sans identifiants, paramètres ni fragment). |
 | `PSE_ALKO_KEY` | — | Clé de lecture (en-tête `alko-key`). Masquée ; jamais journalisée. |
 | `PSE_ALKO_LANG_FR` | oui | Compatibilité : les liens Alkodiques garantissent la VF ; aucun fichier n'est écarté pour une mention FR absente. |
+| `PSE_ALKO_IMPORT_MISSING` | désactivé | Importe les fiches TMDB manquantes des films et séries sans imposer de filtre exclusif. |
 | `PSE_ALKO_INTERVAL` | 10 min | Délai entre deux synchronisations (minimum 2 min). |
 
 ## Fonctionnement
@@ -59,6 +60,14 @@ La carte affiche le nombre de fichiers (films et épisodes), les fichiers retenu
 | Vues indisponibles | Migration ALKO non appliquée côté StreamFusion. |
 | Injoignable | Adresse fausse ou réseau Docker non partagé. |
 | Journal inactif ou en retard | SFR applique des lots sans journal : Remix relit tout périodiquement (au plus toutes les 6 heures). |
+
+<a id="import"></a>
+
+## Compléter le catalogue sans filtrer les autres sources
+
+Dans **Remix → Sources → Alkodiques**, activez **Importer les fiches manquantes** puis enregistrez. Remix demande en arrière-plan les fiches TMDB des films et séries absents. Une série ne demande qu’une fiche, quel que soit le nombre d’épisodes en attente. L’import respecte les pauses pendant la lecture. Le mode exclusif inclut déjà cet import pour chaque type sélectionné.
+
+Le compteur des fiches à importer et celui des fichiers en attente mesurent donc deux choses différentes. Une fois la fiche obtenue, la synchronisation réexamine les fichiers. Les règles de visibilité et de qualité continuent de s’appliquer. Désactiver l’option arrête les nouvelles demandes hors mode exclusif et conserve les fiches déjà importées.
 
 ## Films et séries : uniquement les Alkodiques
 
@@ -120,9 +129,11 @@ Choisissez Films, Séries ou Films & séries, puis ajoutez éventuellement des c
 
 ## Rapprochement et réévaluation
 
-Pour la source API Alkodiques uniquement, le TMDB fourni par StreamFusion fait foi lorsque le titre du fichier diffère de la fiche ou que l'année est absente. Les contradictions explicites d'identifiant, d'année, de type ou de numéro d'épisode restent bloquantes, ainsi que les collections ambiguës. Les contrôles de durée et de pistes lors de la lecture restent actifs : un fichier retenu ne garantit pas une lecture réussie.
+Ces règles concernent uniquement les fichiers vérifiés de l’API Alkodiques dont l’identifiant TMDB concorde avec la fiche.
 
-**Numéro d'épisode.** StreamFusion peut indiquer comment l'épisode a été identifié (`verified_by`, migration `sfr_alko_lecture_v6` et suivantes). Quand il l'a été par le titre de l'épisode ou par une numérotation alternative TMDB, la saison et l'épisode fournis l'emportent sur ceux du nom du fichier, et le fichier ne vaut que pour cet épisode. Pour les autres méthodes, ou avec un StreamFusion qui ne transmet rien, un numéro contradictoire reste bloquant. Après la mise à jour de Remix ou de StreamFusion, le catalogue est relu en entier une fois.
+- **Film.** Un décalage d’un an est admis si le nom analysé correspond exactement au titre local ou original après normalisation et si le catalogue ne contient aucun film homonyme pour l’année du fichier.
+- **Série.** L’année de la saison est acceptée si la fiche de cette saison la confirme et si le fichier désigne précisément la saison et l’épisode attendus. Remix reconnaît aussi les formes comme "Saison 2 Épisode 6". Un nombre seul ou une plage ambiguë ne suffit pas.
+- **Méthode StreamFusion.** Le compteur du miroir indique combien de fichiers comportent une valeur `verified_by`. La vue de lecture v5 ne fournit pas ce champ. Lorsque l’API le transmet, seules les méthodes `unified_tmdb_episode_title` et `unified_tmdb_alternate_relative_group` permettent de privilégier le numéro fourni sur un nom contradictoire. Le fichier reste lié à cet épisode. Après un changement de version de StreamFusion, vérifiez que les anciennes entrées ont également été actualisées.
 
 La sélection selon les réglages du propriétaire précède la publication. Un fichier n'est marqué retenu qu'après l'enregistrement de sa référence chiffrée ; une erreur d'écriture interrompt le passage et permet sa reprise. Le miroir garde les fichiers rejetés avec leur motif, sans exposer leurs liens. Les fichiers sans fiche locale restent en attente.
 

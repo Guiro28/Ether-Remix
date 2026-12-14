@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -53,6 +54,17 @@ CREATE TABLE pse_alko_checked(
 `)
 	store.Register("pse_alko", 2, `ALTER TABLE pse_alko_files ADD COLUMN pub_reason TEXT NOT NULL DEFAULT '';`)
 	store.Register("pse_alko", 3, `ALTER TABLE pse_alko_files ADD COLUMN verified_by TEXT NOT NULL DEFAULT '';`+rereadSQL)
+	// Rejouer les refus concernés sans republier les fichiers déjà disponibles.
+	store.Register("pse_alko", 4, retryConflictsSQL())
+}
+
+// Prioriser les fiches concernées avant celles déjà programmées pour le rattrapage.
+func retryConflictsSQL() string {
+	const rejected = "pub=2 AND pub_reason IN ('year_conflict','episode_conflict')"
+	return `UPDATE pse_alko_checked SET checked_at=-1 WHERE title_key IN (
+ SELECT tmdb+CASE kind WHEN 'movie' THEN ` + core.MovieKey(0).String() + ` ELSE ` + core.ShowKey(0).String() + ` END
+ FROM pse_alko_files WHERE ` + rejected + `);
+ UPDATE pse_alko_files SET pub_sig='' WHERE ` + rejected + `;`
 }
 
 // rereadSQL fait relire tout le catalogue à la prochaine synchronisation, pour
@@ -341,6 +353,7 @@ func (s Store) forSearch(ctx context.Context, kind string, tmdb int64, season, e
 
 // Counts résume le miroir.
 type Counts struct {
+	Verified  int            `json:"verified"`
 	Pending   int            `json:"pending"`
 	Rejected  int            `json:"rejected"`
 	Reasons   map[string]int `json:"reasons,omitempty"`
@@ -352,8 +365,8 @@ type Counts struct {
 
 func (s Store) counts(ctx context.Context) (Counts, error) {
 	var c Counts
-	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN kind='movie' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN kind='episode' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN pub=1 THEN 1 ELSE 0 END),0) FROM pse_alko_files`).
-		Scan(&c.Files, &c.Movies, &c.Episodes, &c.Published)
+	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(NULLIF(verified_by,'')),COALESCE(SUM(CASE WHEN kind='movie' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN kind='episode' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN pub=1 THEN 1 ELSE 0 END),0) FROM pse_alko_files`).
+		Scan(&c.Files, &c.Verified, &c.Movies, &c.Episodes, &c.Published)
 	if err != nil {
 		return c, err
 	}

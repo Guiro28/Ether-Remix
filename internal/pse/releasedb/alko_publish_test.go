@@ -275,3 +275,52 @@ func TestAlkoPublicationSelectsBeforeRetainingAndPropagatesErrors(t *testing.T) 
 		t.Fatalf("retry: %+v %v", res, err)
 	}
 }
+
+func TestAlkoEvidence279(t *testing.T) {
+	e := newFreshEnv(t)
+	db := e.s.st.db
+	sfrCatalog(t, e, "show", core.ShowKey(9))
+	sfrCatalog(t, e, "movie", core.MovieKey(42))
+	if _, err := db.Exec("UPDATE catalog_titles SET title='Clair de lune',year=2010 WHERE type IN ('movie','show')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO catalog_titles(key,type,show_tmdb,season,year) VALUES(?,'season',9,2,2013)", core.SeasonKey(9, 2)); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name          string
+		movie, accept bool
+	}{
+		{"Clair.de.lune.2011.mkv", true, true}, {"Clair.de.lune.2009.mkv", true, true}, {"Clair.de.lune.2012.mkv", true, false}, {"Autre.2011.mkv", true, false}, {"Clair.de.lune.2011.S01E01.mkv", true, false},
+		{"Serie.2013.S02E05.mkv", false, true}, {"Serie.2012.S02E05.mkv", false, false}, {"Serie.2013.S03E05.mkv", false, false}, {"Serie.2013.S02E05-E06.mkv", false, false},
+		{"Serie - Saison 2 Épisode 5.mkv", false, true}, {"Serie.Saison.02.Episode.05.mkv", false, true}, {"Serie - Saison 2 Épisode 6.mkv", false, false}, {"Serie - Saison 2 Épisode 5-6.mkv", false, false}, {"Serie - Saison 2 Épisode 5 et 6.mkv", false, false}, {"Serie - Saison 2 Épisode 5 S02E06.mkv", false, false}, {"005 - Nom.mkv", false, false},
+	}
+	var files []AlkoFile
+	for i, c := range cases {
+		f := AlkoFile{ID: strconv.Itoa(i), Kind: "episode", TMDB: 9, Season: 2, Episode: 5, Name: c.name, URL: "https://alldebrid.com/f/test", Size: 100}
+		if c.movie {
+			f.Kind = "movie"
+			f.TMDB = 42
+			f.Season = 0
+			f.Episode = 0
+		}
+		files = append(files, f)
+	}
+	p := alkoPub(e, nil)
+	res, err := p.Publish(e.ctx, files, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range cases {
+		if st := res.States[strconv.Itoa(i)]; (st.State == AlkoPublished) != c.accept {
+			t.Errorf("%s: %+v", c.name, st)
+		}
+	}
+	if _, err := db.Exec("INSERT INTO catalog_titles(key,type,tmdb_id,year,title) VALUES(?,'movie',43,2011,'Clair de lune')", core.MovieKey(43)); err != nil {
+		t.Fatal(err)
+	}
+	res, err = p.Publish(e.ctx, files[:1], true)
+	if err != nil || res.States["0"].Reason != "year_conflict" {
+		t.Errorf("homonyme %+v %v", res, err)
+	}
+}

@@ -25,6 +25,7 @@ func (s *Service) Search(ctx context.Context, req core.SearchRequest) ([]core.Re
 	if err != nil {
 		return nil, err
 	}
+	var evidence releasedb.AlkoEvidence
 	out := make([]core.Release, 0, len(rows))
 	for _, r := range rows {
 		url, err := s.openURL(r.Sealed)
@@ -32,6 +33,9 @@ func (s *Service) Search(ctx context.Context, req core.SearchRequest) ([]core.Re
 			continue
 		}
 		if rel, ok := releasedb.AlkoRelease(releasedb.AlkoFile{ID: r.ID, Kind: kind, Name: r.Filename, URL: url, Size: r.Size, TMDB: r.TMDB, Season: req.Season, Episode: req.Episode, VerifiedBy: r.VerifiedBy}, s.Settings.LangFR); ok {
+			if err := evidence.Bind(ctx, s.DB, req, &rel); err != nil {
+				return nil, err
+			}
 			out = append(out, rel)
 		}
 	}
