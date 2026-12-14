@@ -30,6 +30,7 @@ type PSEMusicJellyfin struct {
 
 // PSEMusicPlex décrit le serveur Plex qui sert la musique.
 type PSEMusicPlex struct {
+	JSON bool
 	// Write encode un MediaContainer (internal/plex/model) au format demandé.
 	Write   func(w http.ResponseWriter, r *http.Request, v any)
 	Start   int // fenêtre X-Plex-Container-Start/Size

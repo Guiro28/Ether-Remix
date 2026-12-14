@@ -39,6 +39,16 @@ type Settings struct {
 // TorrentSource est la source « client torrent » de Remix.
 const TorrentSource = "torrent"
 
+// LossyOnly indique que tous les fournisseurs distants actifs servent du MP3.
+func (s Settings) LossyOnly() bool {
+	if !s.audiusEnabled() && !s.openDeezerEnabled() {
+		return false
+	}
+	s.Audius = "off"
+	s.OpenDeezer = false
+	return !s.Enabled()
+}
+
 // Enabled indique si l'API Subsonic doit être montée.
 func (s Settings) Enabled() bool {
 	return (s.EclipseURLs != "" || s.hasCommunity()) || s.HiFiURL != "" || (s.Debrid || s.RealDebrid || s.TorBox || s.DMM || s.Torrent || s.Peers) || s.audiusEnabled() || s.openDeezerEnabled()

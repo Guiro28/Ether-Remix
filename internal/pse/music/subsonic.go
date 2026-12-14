@@ -28,6 +28,7 @@ type Authenticator func(ctx context.Context, username, password string) (viewerI
 
 // Options configure le serveur Subsonic.
 type Options struct {
+	LossyOnly bool
 	// AudioMuse overrides the optional administrator-configured service (tests).
 	AudioMuse func() AudioMuseConfig
 	Source    Source // catalogue et flux (Deezer + Eclipse, ou HiFi API)
@@ -348,6 +349,9 @@ func pictureID(ref string) string {
 // --- conversion vers les éléments Subsonic ---
 
 func (s *Server) contentType() (mime, suffix string) {
+	if s.o.LossyOnly {
+		return "audio/mpeg", "mp3"
+	}
 	switch s.o.Quality {
 	case "HIGH", "LOW":
 		return "audio/mp4", "m4a"

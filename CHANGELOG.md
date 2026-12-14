@@ -2,6 +2,7 @@
 
 ## Ether-Remix — 2026-12-14
 
+- Plexamp (#312) utilise des identifiants d’éléments compatibles avec les entiers signés sur 32 bits. Les niveaux audio de substitution sont constants. Le serveur annonce le MP3 quand les seules sources sont OpenDeezer ou Audius et restitue le dernier bloc OpenDeezer même si la fin du flux arrive séparément.
 - Intégration d’Ether 0.4.0, dossiers vidéo locaux, collections favorites par compte et migration des deux variantes de la base Plex (#283).
 - Les profils limités à des bibliothèques personnalisées retrouvent les titres autorisés dans la découverte et la reprise de lecture. Les restrictions de publication et d’âge restent applicables (#295).
 - Plex reçoit la langue du catalogue. Les résumés et accroches enregistrés dans une autre langue sont remplacés à la consultation sans perdre la classification parentale (#308).
