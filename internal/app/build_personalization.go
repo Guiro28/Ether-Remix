@@ -62,6 +62,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		}
 		return a.playback.Sessions()
 	}, libs)
+	visibility.CustomLibrary = a.customLibraryGrant("")
 	a.favorites, err = favorites.New(favorites.Options{DB: a.db, Marked: marked, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, subject favorites.Subject) bool {
 			return a.favoriteAllowed(ctx, u, subject, visibility)
@@ -79,6 +80,9 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	a.notInterested, err = notinterested.New(notinterested.Options{DB: a.db, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, key core.RatingKey) bool {
 			return a.favoriteAllowed(ctx, u, favorites.Subject{Kind: favorites.KindTitle, ID: key.String()}, visibility)
+		},
+		AllowedTitles: func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+			return experience.FavoriteAllowedTitleKeys(ctx, u, keys, visibility, a.catalog.CachedGetMany)
 		},
 		Changed: a.notInterestedChanged,
 	})
@@ -136,13 +140,14 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	})
 	a.closers = append(a.closers, unsubMDBList)
 	a.closers = append(a.closers, a.trakt.Close)
+	a.llmHealth.SetConfig(cfg.LLM)
 	a.llm = llm.New(llm.ServiceOptions{
-		Client:  llm.NewClient(llm.ClientOptions{Config: cfg.LLM, Logger: log.With("component", "llm")}),
+		Client:  llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: cfg.LLM, Logger: log.With("component", "llm")}),
 		Catalog: a.catalog,
 		Logger:  log.With("component", "llm"),
 	})
 	// Per-viewer Homes, built in the background and served to Plex.
-	librarySections := func(ctx context.Context) map[int]core.MediaType {
+	catalogueLibrarySections := func(ctx context.Context) map[int]core.MediaType {
 		if a.libraries == nil {
 			return nil
 		}
@@ -152,14 +157,31 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		}
 		out := make(map[int]core.MediaType, len(listed))
 		for _, l := range listed {
-			if l.Source != core.LibraryPlugin && (l.MediaType == core.TypeMovie || l.MediaType == core.TypeShow) {
+			if !l.IsPluginBacked() && (l.MediaType == core.TypeMovie || l.MediaType == core.TypeShow || l.Source == core.LibraryLocalFolders) {
 				out[int(l.ID)] = l.MediaType
+			}
+		}
+		return out
+	}
+	collectionLibrarySections := func(ctx context.Context) map[int]core.MediaType {
+		if a.libraries == nil {
+			return nil
+		}
+		listed, err := a.libraries.List(ctx)
+		if err != nil {
+			return nil
+		}
+		out := make(map[int]core.MediaType, len(listed))
+		for _, l := range listed {
+			if ck := core.MediaType(l.ContentKind()); ck != "" || l.Source == core.LibraryLocalFolders {
+				out[int(l.ID)] = ck
 			}
 		}
 		return out
 	}
 	a.built = make(chan struct{})
 	personalizeOptions := personalize.Options{
+		CatalogRegion:                 func() string { return a.cfg.Read().Catalog.Region },
 		ScheduleMaintenanceExternally: true,
 		Ready:                         a.built,
 		PersonalWatchlist: func(ctx context.Context, u *core.User) ([]core.Title, error) {
@@ -173,6 +195,12 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			}
 			return titles, err
 		},
+		WatchlistHubs: func(ctx context.Context, u *core.User, rows []core.Row, limit int) ([]core.Hub, error) {
+			if a.watchlist == nil {
+				return nil, nil
+			}
+			return a.watchlist.ScopedHubs(ctx, u, limit, "", rows, nil)
+		},
 		PersonalCollections: func(ctx context.Context, u *core.User, key core.RatingKey) ([]core.Title, error) {
 			if a.collections == nil {
 				return nil, nil
@@ -180,10 +208,11 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			page, err := a.collections.Items(ctx, u, key, 0, 500)
 			return page.Items, err
 		},
-		Now:          a.fixtureClock(),
-		RefreshEvery: parityRefreshEvery(),
-		Ranker:       parityRankerOptions(),
-		DB:           a.db, Catalog: a.catalog, State: a.state, Events: a.state, Users: a.users,
+		PersonalRecent: a.personalRecentTitles,
+		Now:            a.fixtureClock(),
+		RefreshEvery:   parityRefreshEvery(),
+		Ranker:         parityRankerOptions(),
+		DB:             a.db, Catalog: a.catalog, State: a.state, Events: a.state, Users: a.users,
 		FilterAvailable: func(ctx context.Context, ts []core.Title) []core.Title {
 			// PSE-HOOK: filtre français et lisible — voir docs/pse/FORK.fr.md
 			ts = a.catalog.PSEDiscovery(ctx, a.catalog.FilterVisibility(ctx, ts))
@@ -195,10 +224,22 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		CatalogRulesRevision: a.catalog.ViewerRulesRevision,
 		// A custom library's Recommended rows are scoped to that library's
 		// membership — the same filter its All browse runs (#549).
-		LibraryMembers:  a.libraryRecommendationMembers,
-		LibrarySections: librarySections,
-		LibraryRowsTab:  a.libraryRowsTab,
-		PageLibraries:   a.pageLibraries,
+		LibraryMembers:    a.libraryRecommendationMembers,
+		LibraryGeneration: a.libraries.Generation,
+		LibrarySections:   catalogueLibrarySections,
+		LibraryRowsTab:    a.libraryRowsTab,
+		PageLibraries:     a.pageLibraries,
+		BrowsePageLibrary: func(ctx context.Context, id core.LibraryID, q core.BrowseQuery) (core.Page, error) {
+			lib, err := a.libraries.Get(ctx, id)
+			if err != nil {
+				return core.Page{}, err
+			}
+			if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+				return core.Page{}, nil
+			}
+			q.Filter = libraryScopeFilter(lib, q.Filter)
+			return a.catalog.Browse(ctx, q)
+		},
 		Surfaces:        a.recommendationSurfaces,
 		PageCandidates:  a.pluginPageCandidates,
 		AppPageRows:     a.recommendationAppRows,
@@ -208,12 +249,12 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		ExtraHomeRows:   a.extraHomeRows,
 		PreviewContinue: a.previewContinue,
 		Dependencies: func(scorer core.PersonalScorer) (core.Recommender, core.CollectionLayoutSource, error) {
-			exclusions := newLibraryPageExclusionsFor(a, nil)
+			exclusions := newLibraryPageExclusionsFor(a, nil, "")
 			cardFilter := collections.WithCollectionCardFilter(func(ctx context.Context, u *core.User, typ core.MediaType) (core.Filter, bool, error) {
 				if !u.IsOwner && len(u.AllowedLibraries) != 0 {
 					allowed := false
-					for id, sectionType := range librarySections(ctx) {
-						if sectionType == typ && u.AllowsLibrary(core.LibraryID(id)) {
+					for id, sectionType := range collectionLibrarySections(ctx) {
+						if (sectionType == typ || sectionType == "") && u.AllowsLibrary(core.LibraryID(id)) {
 							allowed = true
 							break
 						}
@@ -224,7 +265,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 				}
 				return experience.CollectionCardFilter(u, exclusions(ctx, u, typ), typ)
 			})
-			opts := append(a.collectionOptions(cfg), cardFilter, collections.WithState(a.state), collections.WithAuth(a.users), collections.WithScorer(scorer), collections.WithLibrarySections(librarySections))
+			opts := append(a.collectionOptions(cfg), cardFilter, collections.WithBackground(&a.background), collections.WithState(a.state), collections.WithAuth(a.users), collections.WithScorer(scorer), collections.WithLibrarySections(collectionLibrarySections))
 			var err error
 			a.collections, err = collections.New(a.db, a.catalog, log.With("component", "collections"), opts...)
 			if err != nil {
@@ -270,6 +311,10 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	// pages (rows-pages-v1).
 	if err := a.migrateRowsPages(ctx); err != nil {
 		a.log.Warn("recommendations: could not move the Home layout onto Recommendations pages; retrying next start", "err", err)
+	}
+	if err := a.migrateFeaturedBannerSetting(ctx); err != nil {
+		a.personalize.Close()
+		return fmt.Errorf("featured banner setting: %w", err)
 	}
 	if err := a.personalize.InitializeEtherCollections(ctx); err != nil {
 		a.personalize.Close()

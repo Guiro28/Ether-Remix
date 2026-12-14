@@ -135,7 +135,7 @@ func (s *Service) enrichPersonDetail(ctx context.Context, viewer *core.Viewer, d
 					continue
 				}
 				section, ok := visibility.SectionFor(title.Type)
-				if !ok || !SectionAllowed(v, section) || !visibility.Playable(ctx, v, &title) {
+				if ((!ok || !SectionAllowed(v, section)) && !visibility.CustomLibraryAllowed(ctx, v, &title)) || !visibility.Playable(ctx, v, &title) {
 					continue
 				}
 				dept := creditDepartment(cr.Kind)

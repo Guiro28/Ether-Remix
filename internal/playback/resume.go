@@ -57,9 +57,13 @@ CREATE INDEX playback_resume_hash ON playback_resume(nzb_hash);
 	user_id INTEGER NOT NULL, rating_key INTEGER NOT NULL, release_id TEXT NOT NULL,
 	points_json TEXT NOT NULL, PRIMARY KEY (user_id, rating_key, release_id)
 );`)
+	store.Register("playback_index", 2, `ALTER TABLE playback_index ADD COLUMN source TEXT NOT NULL DEFAULT '';`)
 }
 
-const maxResumeKeyframes = 8192
+// maxResumeKeyframes caps persisted keyframe indexes while still fitting full
+// feature-length UHD Blu-ray remuxes (1s GOP -> ~9k-15k stss entries) without
+// truncating them and losing exact mp4_stss provenance.
+const maxResumeKeyframes = 32768
 
 // ResumePoint is the release that last served a user's title, so a resume
 // (or a prefetched next episode) opens the same release and hits cached
@@ -110,11 +114,7 @@ func (p *ResumePoint) ReleaseID() string { return p.Release.ID }
 // have no SelectionKey: fall back to the same canonical hash of the
 // object's own fields. Release rules are included in that hash.
 func profileKey(p core.QualityProfile) string {
-	key := p.SelectionKey
-	if key == "" {
-		key = p.ComputeSelectionKey()
-	}
-	return p.Name + "|" + key
+	return p.SelectionIdentity()
 }
 
 // profileName is the bare profile name of a stored profile value.
@@ -149,6 +149,7 @@ type resumeRecord struct {
 	releaseID        string
 	release          core.Release
 	nzbHash          string
+	previousHash     string // set only when updating the target of a playing add-on
 	profile          string
 	originalLanguage string
 	versionSelector  string
@@ -222,6 +223,7 @@ type resumeFresh struct {
 	healthVerified   bool
 	probe            bool
 	points           int
+	pointsSource     core.KeyframeIndexSource
 }
 
 type resumeKey struct {
@@ -251,6 +253,13 @@ func (s *resumeStore) hold(avail *store.Availability, log *slog.Logger) {
 		Name: "playback resume", Availability: avail, Logger: log, Cap: maxHeldResumes,
 		Timeout: 3 * time.Second,
 		Merge: func(old, new resumeWrite) resumeWrite {
+			if new.rec.previousHash != "" {
+				if new.rec.previousHash != old.lease.hash || old.rec.updatedAt.After(new.rec.updatedAt) {
+					s.payload.queueRelease(new.lease.owner)
+					return old
+				}
+				new.rec.previousHash = old.rec.previousHash
+			}
 			s.payload.queueRelease(old.lease.owner)
 			return new
 		},
@@ -284,8 +293,9 @@ func (s *resumeStore) putWithProbe(ctx context.Context, rec resumeRecord, nzb []
 		return errors.New("playback: empty nzb")
 	}
 	hash := nzbHash(nzb)
-	if s.resumeCurrent(ctx, rec, hash, probe, len(points)) {
-		s.rememberFresh(rec, hash, probe, len(points))
+	pointsSource := persistedIndexSource(points, probe.KeyframesSource)
+	if s.resumeCurrent(ctx, rec, hash, probe, len(points), pointsSource) {
+		s.rememberFresh(rec, hash, probe, len(points), pointsSource)
 		return nil
 	}
 	lease, err := s.acquireNZB(ctx, rec, nzb)
@@ -303,8 +313,8 @@ func (s *resumeStore) putWithProbe(ctx context.Context, rec resumeRecord, nzb []
 	if !errors.Is(err, errResumeCommitUnknown) {
 		s.releaseNZB(lease)
 	}
-	if err == nil {
-		s.rememberFresh(rec, hash, probe, len(points))
+	if err == nil && rec.previousHash == "" {
+		s.rememberFresh(rec, hash, probe, len(points), pointsSource)
 	}
 	return err
 }
@@ -427,8 +437,8 @@ func (s *resumeStore) readNZB(hash string) ([]byte, error) {
 // resumeCurrent reports that this resume row, and any persistable probe or
 // keyframe index, is already stored. A matching row with no probe yet must
 // still be written so the next start can skip the container probe.
-func (s *resumeStore) resumeCurrent(ctx context.Context, rec resumeRecord, hash string, probe core.MediaInfo, points int) bool {
-	if s.freshHit(rec, hash, probe, points) {
+func (s *resumeStore) resumeCurrent(ctx context.Context, rec resumeRecord, hash string, probe core.MediaInfo, points int, pointsSource core.KeyframeIndexSource) bool {
+	if s.freshHit(rec, hash, probe, points, pointsSource) {
 		return true
 	}
 	got, err := s.get(ctx, rec.userID, rec.key)
@@ -438,23 +448,33 @@ func (s *resumeStore) resumeCurrent(ctx context.Context, rec resumeRecord, hash 
 	if got.nzbHash != hash || got.release.ID != rec.release.ID || got.profile != rec.profile || got.originalLanguage != rec.originalLanguage || got.versionSelector != rec.versionSelector || got.size != rec.size || got.duration != rec.duration || got.healthVerified != rec.healthVerified {
 		return false
 	}
-	if _, ok := persistedProbeFacts(probe); ok {
-		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM playback_probe WHERE user_id=? AND rating_key=? AND release_id=? AND nzb_hash=?`, rec.userID, int64(rec.key), rec.release.ID, hash).Scan(&n); err != nil || n == 0 {
+	if facts, ok := persistedProbeFacts(probe); ok {
+		var (
+			raw  string
+			size int64
+		)
+		if err := s.db.QueryRowContext(ctx, `SELECT size, info_json FROM playback_probe WHERE user_id=? AND rating_key=? AND release_id=? AND nzb_hash=?`, rec.userID, int64(rec.key), rec.release.ID, hash).Scan(&size, &raw); err != nil {
+			return false
+		}
+		stored := decodeStoredProbeRow(rec.release.ID, hash, size, raw)
+		if stored == nil || stored.info.Size != facts.Size {
 			return false
 		}
 	}
 	if points > 0 {
-		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM playback_index WHERE user_id=? AND rating_key=? AND release_id=?`, rec.userID, int64(rec.key), rec.release.ID).Scan(&n); err != nil || n == 0 {
+		var storedSource string
+		if err := s.db.QueryRowContext(ctx, `SELECT source FROM playback_index WHERE user_id=? AND rating_key=? AND release_id=?`, rec.userID, int64(rec.key), rec.release.ID).Scan(&storedSource); err != nil {
+			return false
+		}
+		if validKeyframeIndexSource(core.KeyframeIndexSource(storedSource)) != pointsSource {
 			return false
 		}
 	}
-	s.rememberFresh(rec, hash, probe, points)
+	s.rememberFresh(rec, hash, probe, points, pointsSource)
 	return true
 }
 
-func (s *resumeStore) freshHit(rec resumeRecord, hash string, probe core.MediaInfo, points int) bool {
+func (s *resumeStore) freshHit(rec resumeRecord, hash string, probe core.MediaInfo, points int, pointsSource core.KeyframeIndexSource) bool {
 	s.freshMu.Lock()
 	defer s.freshMu.Unlock()
 	got, ok := s.fresh[resumeKey{rec.userID, rec.key}]
@@ -464,10 +484,10 @@ func (s *resumeStore) freshHit(rec resumeRecord, hash string, probe core.MediaIn
 	if _, ok := persistedProbeFacts(probe); ok && !got.probe {
 		return false
 	}
-	return points <= 0 || got.points > 0
+	return points <= 0 || (got.points > 0 && got.pointsSource == pointsSource)
 }
 
-func (s *resumeStore) rememberFresh(rec resumeRecord, hash string, probe core.MediaInfo, points int) {
+func (s *resumeStore) rememberFresh(rec resumeRecord, hash string, probe core.MediaInfo, points int, pointsSource core.KeyframeIndexSource) {
 	_, probeOK := persistedProbeFacts(probe)
 	s.freshMu.Lock()
 	defer s.freshMu.Unlock()
@@ -476,7 +496,7 @@ func (s *resumeStore) rememberFresh(rec resumeRecord, hash string, probe core.Me
 	}
 	s.fresh[resumeKey{rec.userID, rec.key}] = resumeFresh{
 		hash: hash, release: rec.release.ID, profile: rec.profile, originalLanguage: rec.originalLanguage,
-		versionSelector: rec.versionSelector, size: rec.size, duration: rec.duration, healthVerified: rec.healthVerified, probe: probeOK, points: points,
+		versionSelector: rec.versionSelector, size: rec.size, duration: rec.duration, healthVerified: rec.healthVerified, probe: probeOK, points: points, pointsSource: pointsSource,
 	}
 }
 
@@ -491,6 +511,7 @@ func (s *resumeStore) bumpLiveGenLocked(k resumeKey) uint64 {
 func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, probe ...*probeCache) {
 	res := &core.Resolution{
 		Title:           rec.key,
+		ProfileIdentity: rec.profile,
 		Release:         rec.release,
 		NZB:             append([]byte(nil), nzb...),
 		HealthVerified:  rec.healthVerified,
@@ -502,9 +523,16 @@ func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, probe ...*pr
 	}
 	k := resumeKey{rec.userID, rec.key}
 	var pc *probeCache
+	prev, hasPrev := s.live[k]
 	if len(probe) > 0 && probe[0] != nil {
 		pc = probe[0]
-	} else if prev, ok := s.live[k]; ok && prev.releaseID == rec.release.ID {
+		if len(pc.points) == 0 && hasPrev && prev.releaseID == rec.release.ID && prev.probe != nil && len(prev.probe.points) > 0 {
+			cp := cloneProbeCache(pc)
+			cp.points = append([]IndexPoint(nil), prev.probe.points...)
+			cp.pointsSource = prev.probe.pointsSource
+			pc = cp
+		}
+	} else if hasPrev && prev.releaseID == rec.release.ID {
 		pc = prev.probe
 	}
 	s.live[k] = resumeLive{
@@ -515,11 +543,45 @@ func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, probe ...*pr
 
 // noteLive publishes a resume for the next prepare immediately. It supersedes
 // any save that has not published yet.
-func (s *resumeStore) noteLive(rec resumeRecord, nzb []byte, probe ...*probeCache) {
+func (s *resumeStore) noteLive(rec resumeRecord, nzb []byte, probe ...*probeCache) uint64 {
 	s.freshMu.Lock()
 	defer s.freshMu.Unlock()
-	s.bumpLiveGenLocked(resumeKey{rec.userID, rec.key})
+	gen := s.bumpLiveGenLocked(resumeKey{rec.userID, rec.key})
 	s.storeLiveLocked(rec, nzb, probe...)
+	return gen
+}
+
+func (s *resumeStore) refreshLiveTarget(gen uint64, rec resumeRecord, nzb []byte) bool {
+	s.freshMu.Lock()
+	defer s.freshMu.Unlock()
+	k := resumeKey{rec.userID, rec.key}
+	if s.liveGen[k] != gen {
+		return false
+	}
+	probe := cloneProbeCache(s.live[k].probe)
+	if probe != nil {
+		probe.nzbHash = nzbHash(nzb)
+	}
+	s.storeLiveLocked(rec, nzb, probe)
+	return true
+}
+
+func (s *resumeStore) noteLiveIndex(userID int64, key core.RatingKey, releaseID string, points []IndexPoint, source core.KeyframeIndexSource) {
+	if s == nil || len(points) == 0 || releaseID == "" {
+		return
+	}
+	s.freshMu.Lock()
+	defer s.freshMu.Unlock()
+	k := resumeKey{userID, key}
+	got, ok := s.live[k]
+	if !ok || got.probe == nil || got.releaseID != releaseID {
+		return
+	}
+	cp := cloneProbeCache(got.probe)
+	cp.points = append([]IndexPoint(nil), points...)
+	cp.pointsSource = validKeyframeIndexSource(source)
+	got.probe = cp
+	s.live[k] = got
 }
 
 // liveProbeHash is liveProbe for the payload with this hash ("" matches any).
@@ -541,6 +603,7 @@ func (s *resumeStore) liveProbeHash(userID int64, key core.RatingKey, releaseID,
 		releaseID:    got.probe.releaseID,
 		info:         copyInfo,
 		points:       append([]IndexPoint(nil), got.probe.points...),
+		pointsSource: got.probe.pointsSource,
 		needsAugment: got.probe.needsAugment,
 		nzbHash:      got.probe.nzbHash,
 	}
@@ -614,11 +677,14 @@ func (s *resumeStore) livePoint(userID int64, key core.RatingKey) *ResumePoint {
 
 func (s *resumeStore) forgetFresh(user int64, key core.RatingKey) {
 	s.freshMu.Lock()
-	k := resumeKey{user, key}
+	s.forgetFreshLocked(resumeKey{user, key})
+	s.freshMu.Unlock()
+}
+
+func (s *resumeStore) forgetFreshLocked(k resumeKey) {
 	s.bumpLiveGenLocked(k)
 	delete(s.fresh, k)
 	delete(s.live, k)
-	s.freshMu.Unlock()
 }
 
 func (s *resumeStore) forgetFreshKey(key core.RatingKey) {
@@ -939,14 +1005,20 @@ func (s *resumeStore) delete(ctx context.Context, userID int64, key core.RatingK
 		return err
 	}
 	s.gcNZB(ctx, hash)
-	s.forgetFresh(userID, key)
 	return nil
 }
 
 // deleteRows deletes a viewer's resume row for a title and, with caches, the
 // keyframe indexes and probes of every release of it.
 func (s *resumeStore) deleteRows(ctx context.Context, userID int64, key core.RatingKey, caches bool) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM playback_resume WHERE user_id=? AND rating_key=?`, userID, int64(key)); err != nil {
+	// A concurrent sweep can see the SQL row disappear as soon as the
+	// delete commits, so drop the live choice before the delete as well as
+	// after it. Never hold freshMu across SQL: live readers sit on client
+	// request paths.
+	s.forgetFresh(userID, key)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM playback_resume WHERE user_id=? AND rating_key=?`, userID, int64(key))
+	s.forgetFresh(userID, key)
+	if err != nil {
 		return err
 	}
 	if !caches {
@@ -955,7 +1027,7 @@ func (s *resumeStore) deleteRows(ctx context.Context, userID int64, key core.Rat
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM playback_index WHERE user_id=? AND rating_key=?`, userID, int64(key)); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM playback_probe WHERE user_id=? AND rating_key=?`, userID, int64(key))
+	_, err = s.db.ExecContext(ctx, `DELETE FROM playback_probe WHERE user_id=? AND rating_key=?`, userID, int64(key))
 	return err
 }
 
@@ -1003,7 +1075,6 @@ func (s *resumeStore) invalidateTitle(ctx context.Context, key core.RatingKey, s
 		if err := s.deleteRows(ctx, rec.userID, rec.key, !sessions[resumeKey{rec.userID, rec.key}]); err != nil {
 			return err
 		}
-		s.forgetFresh(rec.userID, rec.key)
 		if rec.nzbHash != "" {
 			hashes[rec.nzbHash] = true
 		}
@@ -1043,13 +1114,39 @@ func (rec *resumeRecord) point(nzb []byte) *ResumePoint {
 	}
 }
 
-func (s *resumeStore) saveIndex(ctx context.Context, userID int64, key core.RatingKey, releaseID string, points []core.KeyframePoint) error {
-	return saveIndexWith(ctx, s.db, userID, key, releaseID, points)
+func validKeyframeIndexSource(source core.KeyframeIndexSource) core.KeyframeIndexSource {
+	switch source {
+	case core.KeyframeIndexMP4STSS, core.KeyframeIndexMP4SIDX, core.KeyframeIndexMKVCues:
+		return source
+	default:
+		return ""
+	}
 }
-func saveIndexWith(ctx context.Context, exec resumeExecer, userID int64, key core.RatingKey, releaseID string, points []core.KeyframePoint) error {
+
+func persistedIndexSource(points []core.KeyframePoint, source core.KeyframeIndexSource) core.KeyframeIndexSource {
+	if len(points) == 0 || len(points) > maxResumeKeyframes {
+		return ""
+	}
+	return validKeyframeIndexSource(source)
+}
+
+func (s *resumeStore) saveIndex(ctx context.Context, userID int64, key core.RatingKey, releaseID string, points []core.KeyframePoint, source core.KeyframeIndexSource) error {
+	if err := saveIndexWith(ctx, s.db, userID, key, releaseID, points, source); err != nil {
+		return err
+	}
+	s.freshMu.Lock()
+	delete(s.fresh, resumeKey{userID, key})
+	s.freshMu.Unlock()
+	return nil
+}
+
+func saveIndexWith(ctx context.Context, exec resumeExecer, userID int64, key core.RatingKey, releaseID string, points []core.KeyframePoint, source core.KeyframeIndexSource) error {
 	if len(points) == 0 || releaseID == "" {
 		return nil
 	}
+	// Truncating an index drops tail keyframes, which invalidates exact
+	// per-keyframe provenance (such as mp4_stss).
+	persistedSource := persistedIndexSource(points, source)
 	if len(points) > maxResumeKeyframes {
 		points = points[:maxResumeKeyframes]
 	}
@@ -1057,28 +1154,34 @@ func saveIndexWith(ctx context.Context, exec resumeExecer, userID int64, key cor
 	if err != nil {
 		return err
 	}
-	_, err = exec.ExecContext(ctx, `INSERT INTO playback_index(user_id,rating_key,release_id,points_json) VALUES(?,?,?,?)
-ON CONFLICT(user_id,rating_key,release_id) DO UPDATE SET points_json=excluded.points_json`, userID, int64(key), releaseID, string(b))
+	_, err = exec.ExecContext(ctx, `INSERT INTO playback_index(user_id,rating_key,release_id,points_json,source) VALUES(?,?,?,?,?)
+ON CONFLICT(user_id,rating_key,release_id) DO UPDATE SET points_json=excluded.points_json, source=excluded.source`, userID, int64(key), releaseID, string(b), string(persistedSource))
 	return err
 }
 
 func (s *resumeStore) loadIndex(ctx context.Context, userID int64, key core.RatingKey, releaseID string) ([]core.KeyframePoint, error) {
-	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT points_json FROM playback_index WHERE user_id=? AND rating_key=? AND release_id=?`, userID, int64(key), releaseID).Scan(&raw)
+	points, _, err := s.loadIndexWithSource(ctx, userID, key, releaseID)
+	return points, err
+}
+
+func (s *resumeStore) loadIndexWithSource(ctx context.Context, userID int64, key core.RatingKey, releaseID string) ([]core.KeyframePoint, core.KeyframeIndexSource, error) {
+	var raw, rawSource string
+	err := s.db.QueryRowContext(ctx, `SELECT points_json, source FROM playback_index WHERE user_id=? AND rating_key=? AND release_id=?`, userID, int64(key), releaseID).Scan(&raw, &rawSource)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, "", nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var points []core.KeyframePoint
 	if err := json.Unmarshal([]byte(raw), &points); err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	source := persistedIndexSource(points, core.KeyframeIndexSource(rawSource))
 	if len(points) > maxResumeKeyframes {
 		points = points[:maxResumeKeyframes]
 	}
-	return points, nil
+	return points, source, nil
 }
 
 // FinishStartup performs optional orphan housekeeping after listening.

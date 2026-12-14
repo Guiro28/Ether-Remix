@@ -32,7 +32,7 @@ func (a *App) startOwnedMedia() {
 	a.ownedMedia()
 	rt := pseRuntimeOf(a)
 	run := func(kick <-chan struct{}, fn func(context.Context) error) {
-		a.background.start(func(ctx context.Context) {
+		a.background.Start(func(ctx context.Context) {
 			timer := time.NewTicker(time.Hour)
 			defer timer.Stop()
 			for {

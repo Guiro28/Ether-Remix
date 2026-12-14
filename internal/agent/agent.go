@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/llm"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 const systemPrompt = `You are Ask Ether, the assistant inside Ether, a self-hosted media server that presents a TMDB catalogue to official Plex apps and streams titles on demand. You help the server owner understand and run their server: playback problems, releases, sources, collections, Live TV, viewers and plugins.
@@ -66,8 +67,9 @@ type Service struct {
 	turns map[string]context.CancelFunc
 	busy  map[string]bool // threads with a turn in flight
 	// detached counts turns running past their request (detachedRoutes).
-	detached int
-	secrets  map[string]func(ctx context.Context, value string) error
+	detached        int
+	secrets         map[string]func(ctx context.Context, value string) error
+	secretLifetimes map[string]secretLifetime
 }
 
 // New builds a Service.
@@ -101,7 +103,7 @@ func New(opts Options) *Service {
 	return &Service{
 		model: opts.Model, catalogue: opts.Catalogue, store: opts.Store, log: log,
 		maxSteps: steps, timeout: timeout, budget: budget, heartbeat: heartbeat,
-		turns: map[string]context.CancelFunc{}, busy: map[string]bool{}, secrets: map[string]func(ctx context.Context, value string) error{},
+		turns: map[string]context.CancelFunc{}, busy: map[string]bool{}, secrets: map[string]func(ctx context.Context, value string) error{}, secretLifetimes: map[string]secretLifetime{},
 	}
 }
 
@@ -111,8 +113,9 @@ type TurnContext struct {
 	Draft json.RawMessage `json:"draft,omitempty"`
 	// MediaType is the kind of titles the owner picked on pages that ask
 	// (movie, show or mixed); empty elsewhere.
-	MediaType string `json:"mediaType,omitempty"`
-	Record    *struct {
+	MediaType    string   `json:"mediaType,omitempty"`
+	ContentScope []string `json:"contentScope,omitempty"`
+	Record       *struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`
 	} `json:"record,omitempty"`
@@ -286,7 +289,7 @@ const (
 
 func truncateOutput(b []byte) string {
 	if len(b) > maxToolOutputBytes {
-		return string(b[:maxToolOutputBytes]) + "…[truncated]"
+		return string(textclip.Bytes(b, maxToolOutputBytes)) + "…[truncated]"
 	}
 	return string(b)
 }
@@ -296,7 +299,7 @@ func truncateOutput(b []byte) string {
 func truncateToolOutput(toolName string, b []byte) string {
 	if toolName == "look_draft" || toolName == "livetv_look_draft" {
 		if len(b) > maxStyleToolOutputBytes {
-			return string(b[:maxStyleToolOutputBytes]) + "…[truncated]"
+			return string(textclip.Bytes(b, maxStyleToolOutputBytes)) + "…[truncated]"
 		}
 		return string(b)
 	}
@@ -352,13 +355,19 @@ var ErrThreadBusy = errors.New("a turn is already running in this conversation")
 // the agent picks up with the owner's decision. It is skipped when another
 // turn is already running in the conversation.
 func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) (bool, error) {
-	if s.model == nil || s.store == nil || s.catalogue == nil || appr.ThreadID == "" {
-		return false, nil
-	}
-	if !s.claimThread(appr.ThreadID) {
+	if !s.claimApprovalFollowup(appr) {
 		return false, nil
 	}
 	defer s.releaseThread(appr.ThreadID)
+	err := s.runApprovalFollowup(ctx, p, appr, tc)
+	return err == nil, err
+}
+
+func (s *Service) claimApprovalFollowup(appr Approval) bool {
+	return s.model != nil && s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.claimThread(appr.ThreadID)
+}
+
+func (s *Service) runApprovalFollowup(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) error {
 	ctx, cancel := context.WithTimeout(ctx, s.turnTimeout(tc))
 	defer cancel()
 	verb := "approved"
@@ -370,7 +379,7 @@ func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, 
 		nudge += "\nOwner note: " + appr.DecisionNote
 	}
 	_, err := s.runAssistant(ctx, p, appr.ThreadID, "", tc, []llm.StreamMessage{{Role: "user", Content: nudge}}, func(Chunk) error { return nil })
-	return err == nil, err
+	return err
 }
 
 func (s *Service) claimThread(id string) bool {
@@ -486,8 +495,8 @@ func providerLabel(model Model) string {
 
 func threadTitle(prompt string) string {
 	t := strings.TrimSpace(prompt)
-	if len(t) > 80 {
-		t = strings.TrimSpace(t[:80]) + "…"
+	if prefix := textclip.Runes(t, 80); len(prefix) < len(t) {
+		t = strings.TrimSpace(prefix) + "…"
 	}
 	if t == "" {
 		t = "New conversation"

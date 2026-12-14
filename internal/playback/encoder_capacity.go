@@ -92,20 +92,30 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		req := core.ResolveRequest{Title: s.title, Client: s.caps, User: &user, Exclude: tried}
 		alternates = ranked.PlaybackAlternates(ctx, req, profile, primary.res)
 	}
+	alternates = s.orderFallbackQuality(alternates)
+	pool := make([]core.Release, 0, len(alternates))
+	m.mu.Lock()
+	for _, alt := range alternates {
+		if alt.ID != "" && alt.ID != primary.releaseID() && !alt.OpensOnDemand() &&
+			!slices.Contains(tried, alt.ID) && !m.openFailures[s.ident.key][alt.ID] {
+			pool = append(pool, alt)
+		}
+	}
+	m.mu.Unlock()
+	if batcher, ok := m.deps.Resolver.(core.ReleaseBatchBlockChecker); ok && len(pool) > 0 {
+		ids := make([]string, 0, len(pool))
+		for _, alt := range pool {
+			ids = append(ids, alt.ID)
+		}
+		if blocked, err := batcher.ReleasesBlocked(ctx, ids); err == nil {
+			ctx = withPreloadedBlocks(ctx, blocked)
+		}
+	}
+	ctx = m.withPreloadedReleaseProbes(ctx, pool)
 	var candidates []core.Release
-	for _, alt := range s.orderFallbackQuality(alternates) {
+	for _, alt := range pool {
 		if ctx.Err() != nil || len(candidates) >= failoverRaceWidth {
 			break
-		}
-		if alt.ID == "" || alt.ID == primary.releaseID() || alt.OpensOnDemand() ||
-			slices.Contains(tried, alt.ID) {
-			continue
-		}
-		m.mu.Lock()
-		failed := m.openFailures[s.ident.key][alt.ID]
-		m.mu.Unlock()
-		if failed {
-			continue
 		}
 		facts, probed := m.cachedReleaseProbe(ctx, alt)
 		if probed && keepPreferredAudio && !preferredAudio(facts) {
@@ -117,7 +127,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 			}
 			facts = estimator.EstimateReleaseMedia(s.title, alt, s.user.AudioLanguages)
 		}
-		if !canCopy(facts, &core.Resolution{Release: alt}) || !releaseMatchesTitle(alt, s.title) {
+		if !canCopy(facts, &core.Resolution{Release: alt}) || !m.releaseMatchesTitle(ctx, alt, s.title) {
 			continue
 		}
 		if m.releaseBlocked(ctx, alt.ID) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
@@ -145,7 +155,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 			return errors.New("alternate has hardcoded subtitles")
 		case probedRequiredAudioRejection(profile, s.title, g.res.Release, info, false) != "":
 			return errors.New("alternate lacks profile-required audio")
-		case keepPreferredAudio && !preferredAudio(info):
+		case keepPreferredAudio && !info.StreamListIncomplete && !preferredAudio(info):
 			return errors.New("alternate lacks the primary's preferred audio language")
 		case !m.probedAudioAcceptable(s, profile, info):
 			return errors.New("alternate lacks viewer audio language")
@@ -154,7 +164,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		}
 	}
 	fallback := func(size int64) core.MediaInfo { return core.MediaInfo{Size: size, Estimated: true} }
-	g, _, err := m.raceGenerations(ctx, s, tried, candidates, fallback, failoverRaceWidth, verify, nil, false)
+	g, _, err := m.raceGenerations(ctx, s, tried, candidates, fallback, failoverRaceWidth, verify, nil, false, nil)
 	if g == nil {
 		m.log.Warn("starting video encode after copy alternate check", "session", s.id, "candidates", len(candidates), "err", err, "reason", d.Reason)
 		return nil

@@ -83,13 +83,6 @@ export function IPTVProviders({ sourceParam = "source" }: { sourceParam?: string
         <p className="text-sm text-fg-muted">{t("No channel sources yet")}</p>
       ) : (
         <div className="space-y-3">
-          {sources.filter(isChannelSource).length > 1 ? (
-            <p className="text-xs text-fg-muted">
-              {t(
-                "Drag providers to set failover priority when channels merge feeds across sources.",
-              )}
-            </p>
-          ) : null}
           <SortableList
             items={sources}
             getId={(s) => s.id}

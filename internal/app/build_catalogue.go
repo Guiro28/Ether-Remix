@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -63,6 +64,14 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 		catalog.WithTMDBDemand(a.tmdbLibraryDemand),
 	)
 	opts = append(opts, parityCatalogueOptions()...)
+	if a.sqliteMonitor != nil {
+		reader, err := store.OpenSQLiteReader(filepath.Join(a.opts.DataDir, "ether.db"), 8)
+		if err != nil {
+			return fmt.Errorf("open catalogue readers: %w", err)
+		}
+		a.closers = append(a.closers, func() { _ = reader.Close() })
+		opts = append(opts, catalog.WithMetadataReader(reader))
+	}
 	if len(parityTMDBOptions()) == 0 {
 		// The daily ID exports are the title list; fixture builds point
 		// TMDB at a fake and walk its /discover instead.
@@ -73,6 +82,10 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	}
 	if a.catalog, err = catalog.New(a.db, a.tmdb, cfg.Catalog, log.With("component", "catalog"), opts...); err != nil {
 		return fmt.Errorf("catalog: %w", err)
+	}
+
+	if err := a.catalog.RefreshLibraryMembership(ctx, ""); err != nil {
+		return fmt.Errorf("load library membership: %w", err)
 	}
 
 	var stopJobs context.CancelFunc

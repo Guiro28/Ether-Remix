@@ -3,6 +3,7 @@ package resolver
 import (
 	"fmt"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -344,7 +345,8 @@ func repostGroupCompatible(a, b candidate) bool {
 			return false
 		}
 	}
-	if a.rel.Info.FullSeason != b.rel.Info.FullSeason || a.rel.Info.Edition != b.rel.Info.Edition {
+	if a.rel.Info.FullSeason != b.rel.Info.FullSeason || a.rel.Info.Edition != b.rel.Info.Edition ||
+		releaseparse.IsStereo(a.rel.Info.Stereo3D) != releaseparse.IsStereo(b.rel.Info.Stereo3D) {
 		return false
 	}
 	if a.policy.Fallback != b.policy.Fallback ||
@@ -386,6 +388,13 @@ func repostCandidatesMatch(a, b candidate) bool {
 	sigA := parsedRepostSignature(a.rel)
 	sigB := parsedRepostSignature(b.rel)
 	return sigA != "" && sigA == sigB
+}
+
+// sameIndexedNZB matches the name-and-size key used to merge search results.
+func sameIndexedNZB(a, b core.Release) bool {
+	return a.Protocol == core.ProtocolUsenet && b.Protocol == core.ProtocolUsenet &&
+		a.IndexerID != b.IndexerID && a.Size == b.Size &&
+		strings.EqualFold(strings.TrimSpace(a.Name), strings.TrimSpace(b.Name))
 }
 
 // groupRepostCandidates collapses near-duplicate reposts in ranked order: the
@@ -483,6 +492,28 @@ func groupRepostCandidates(cands []candidate, protectedIDs ...string) []candidat
 			bk := bucketKey{key: attrKey, bucket: bucket}
 			byAttr[bk] = append(byAttr[bk], idx)
 		}
+	}
+	for i := range leaders {
+		lead := &leaders[i]
+		// Keep the group's ranking against other releases. Within copies of the
+		// same NZB, try the lower Priority number before any other indexer.
+		for j, fallback := range lead.fallbacks {
+			if sameIndexedNZB(lead.rel, fallback.rel) && fallback.keys.priority < lead.keys.priority {
+				alternates := lead.fallbacks
+				lead.fallbacks = nil
+				alternates[j] = *lead
+				*lead = fallback
+				lead.fallbacks = alternates
+			}
+		}
+		sort.SliceStable(lead.fallbacks, func(i, j int) bool {
+			a, b := lead.fallbacks[i], lead.fallbacks[j]
+			aExact, bExact := sameIndexedNZB(lead.rel, a.rel), sameIndexedNZB(lead.rel, b.rel)
+			if aExact != bExact {
+				return aExact
+			}
+			return aExact && a.keys.priority < b.keys.priority
+		})
 	}
 	return leaders
 }

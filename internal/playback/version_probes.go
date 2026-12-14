@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,6 +152,28 @@ func (m *Manager) preloadReleaseProbes() {
 	m.releaseProbeMu.Unlock()
 }
 
+// mergeKnownTrailerFacts preserves deferred trailer facts (chapters and
+// per-track bitrates) already stored for the same content key so an async
+// pre-trailer resume save cannot clobber a completed trailer fill.
+func mergeKnownTrailerFacts(dst *core.MediaInfo, prev core.MediaInfo) {
+	if prev.Size != dst.Size || prev.Duration != dst.Duration {
+		return
+	}
+	if prev.ChaptersProbed && !dst.ChaptersProbed {
+		dst.Chapters = append([]core.Chapter(nil), prev.Chapters...)
+		dst.ChaptersProbed = true
+	}
+	for i := range dst.Streams {
+		if dst.Streams[i].BitrateKbps == 0 && i < len(prev.Streams) &&
+			prev.Streams[i].Index == dst.Streams[i].Index &&
+			prev.Streams[i].Type == dst.Streams[i].Type &&
+			prev.Streams[i].Codec == dst.Streams[i].Codec &&
+			prev.Streams[i].BitrateKbps > 0 {
+			dst.Streams[i].BitrateKbps = prev.Streams[i].BitrateKbps
+		}
+	}
+}
+
 // noteReleaseProbeMemory updates the in-memory content-ID probe cache without
 // performing any disk or database I/O (safe on the play path).
 func (m *Manager) noteReleaseProbeMemory(rel core.Release, rawPayload []byte, info core.MediaInfo) (core.MediaInfo, []string, bool) {
@@ -168,6 +191,11 @@ func (m *Manager) noteReleaseProbeMemory(rel core.Release, rawPayload []byte, in
 	}
 	if m.releaseProbeKeys == nil {
 		m.releaseProbeKeys = make(map[string]string)
+	}
+	for _, k := range keys {
+		if prev, exists := m.releaseProbes[k]; exists {
+			mergeKnownTrailerFacts(&facts, prev)
+		}
 	}
 	for _, k := range keys {
 		if _, exists := m.releaseProbes[k]; !exists && len(m.releaseProbes) >= maxReleaseProbeCache {
@@ -342,7 +370,10 @@ func (m *Manager) noteItemProbeMemory(key core.RatingKey, info core.MediaInfo) (
 	if m.releaseProbes == nil {
 		m.releaseProbes = make(map[string]core.MediaInfo)
 	}
-	if _, exists := m.releaseProbes[ck]; exists || len(m.releaseProbes) < maxReleaseProbeCache {
+	if prev, exists := m.releaseProbes[ck]; exists {
+		mergeKnownTrailerFacts(&facts, prev)
+		m.releaseProbes[ck] = core.CloneMediaInfo(facts)
+	} else if len(m.releaseProbes) < maxReleaseProbeCache {
 		m.releaseProbes[ck] = core.CloneMediaInfo(facts)
 	} else {
 		m.releaseProbesLoaded = false
@@ -443,6 +474,58 @@ func (m *Manager) CachedReleaseProbe(rel core.Release) (core.MediaInfo, bool) {
 	return m.cachedReleaseProbe(context.Background(), rel)
 }
 
+type preloadedReleaseProbesKey struct{}
+
+// withPreloadedReleaseProbes batches cold durable probe reads for a candidate
+// pool. Live and vault tracks still take precedence in cachedReleaseProbe.
+func (m *Manager) withPreloadedReleaseProbes(ctx context.Context, pool []core.Release) context.Context {
+	m.releaseProbeMu.RLock()
+	complete := m.releaseProbesLoaded
+	m.releaseProbeMu.RUnlock()
+	if complete || m.deps.DB == nil {
+		return ctx
+	}
+	probes := make(map[string]core.MediaInfo)
+	var keys []string
+	for _, rel := range pool {
+		for _, key := range releaseProbeContentKeys(rel, nil, m.deps.ContentIDOf) {
+			if _, ok := probes[key]; !ok {
+				probes[key] = core.MediaInfo{}
+				keys = append(keys, key)
+			}
+		}
+	}
+	for chunk := range store.Chunks(keys, 500) {
+		args := make([]any, 0, len(chunk))
+		for _, key := range chunk {
+			args = append(args, key)
+		}
+		rows, err := m.deps.DB.QueryContext(ctx, `SELECT content_key, info_json FROM release_probes WHERE content_key IN (`+store.Placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return ctx
+		}
+		for rows.Next() {
+			var key, raw string
+			if err = rows.Scan(&key, &raw); err != nil {
+				break
+			}
+			if len(raw) <= maxPersistedProbeBytes {
+				if info, ok := decodePersistedProbe(raw); ok {
+					if facts, ok := persistedProbeFacts(info); ok {
+						probes[key] = facts
+					}
+				}
+			}
+		}
+		scanErr := rows.Err()
+		rows.Close()
+		if err != nil || scanErr != nil {
+			return ctx
+		}
+	}
+	return context.WithValue(ctx, preloadedReleaseProbesKey{}, probes)
+}
+
 func (m *Manager) cachedReleaseProbe(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
 	if m == nil {
 		return core.MediaInfo{}, false
@@ -474,7 +557,14 @@ func (m *Manager) cachedReleaseProbe(ctx context.Context, rel core.Release) (cor
 		}
 	}
 	if !complete && m.deps.DB != nil && len(keys) > 0 {
+		preloaded, _ := ctx.Value(preloadedReleaseProbesKey{}).(map[string]core.MediaInfo)
 		for _, k := range keys {
+			if info, ok := preloaded[k]; ok {
+				if len(info.Streams) > 0 {
+					return core.CloneMediaInfo(info), true
+				}
+				continue
+			}
 			var raw string
 			if err := m.deps.DB.QueryRowContext(ctx, `SELECT info_json FROM release_probes WHERE content_key=?`, k).Scan(&raw); err == nil && len(raw) <= maxPersistedProbeBytes {
 				if info, ok := decodePersistedProbe(raw); ok {
@@ -544,6 +634,7 @@ func enrichEstimatedFromDebridMeta(v *core.ReleaseVariant, title *core.Title, fi
 	if len(extra) == 0 {
 		return
 	}
+	v.Info.Streams = slices.Clone(v.Info.Streams)
 	existing := map[string]bool{}
 	var template core.StreamInfo
 	hasTemplate := false
@@ -560,7 +651,7 @@ func enrichEstimatedFromDebridMeta(v *core.ReleaseVariant, title *core.Title, fi
 			template = st
 			hasTemplate = true
 		}
-		if st.Language == "" {
+		if st.Language == "" || strings.EqualFold(st.Language, "und") {
 			if unknownIdx < 0 {
 				unknownIdx = i
 			}
@@ -724,11 +815,12 @@ func (m *Manager) versionProbeRequest(ctx context.Context, user *core.User, titl
 		User:   user,
 		Client: caps,
 	}
-	if _, rel, sel, ok := m.ResumedVersion(ctx, user, title.Key, caps); ok {
+	if _, rel, sel, ok := m.ResumedVersionForTitle(ctx, user, title, caps); ok {
 		req.PlayedRelease = rel.ID
 		req.PlayedSelector = sel
 		relCopy := rel
 		req.PlayedReleaseRecord = &relCopy
+		req.ResumePlayback = m.ResumeInProgress(ctx, user.ID, title.Key)
 	}
 	return req
 }

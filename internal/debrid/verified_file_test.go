@@ -109,7 +109,7 @@ func TestVerifiedFileEngineReadsAndReusesPayload(t *testing.T) {
 	if p.callCount("link") != 1 {
 		t.Fatal("cached payload unlocked again")
 	}
-	engine := NewEngine(h.svc, EngineOptions{Cache: newMemCache(), Inner: &fakeInner{}, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	engine := newFixtureEngine(h.svc, EngineOptions{Cache: newMemCache(), Inner: &fakeInner{}, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer engine.Close()
 	src, err := engine.Open(ctx, r.ID, data)
 	if err != nil {

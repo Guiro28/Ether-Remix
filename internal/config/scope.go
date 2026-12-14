@@ -52,6 +52,7 @@ var sectionScopes = map[string]Scope{
 	"updates":        Shared, // incl. maxDrain: every node drains the same way
 	"markers":        Shared,
 	"remuxdb":        Shared,
+	"telemetry":      Shared, // one collector for the cluster
 	"personalize":    Shared,
 	"clients":        Shared,
 	"setupComplete":  Shared,
@@ -72,6 +73,7 @@ var sectionScopes = map[string]Scope{
 // and node-local settings.
 var mixedSections = map[string]map[string]Scope{
 	"server": {
+		"mediaDelivery":            Shared,
 		"trustedProxyCIDRs":        Local,
 		"homeNetworks":             Local,
 		"port":                     Local,
@@ -84,6 +86,7 @@ var mixedSections = map[string]map[string]Scope{
 		"resumeAfterSeconds":       Shared,
 		"pausedStreamMinutes":      Shared,
 		"webFrameOrigins":          Shared,
+		"contact":                  Shared,
 		"allowRemoteConsole":       Shared,
 		"startupAnimation":         Shared, // console preference, the same on every node
 		"machineIdentifier":        Shared, // one server identity for the cluster
@@ -111,8 +114,8 @@ var mixedSections = map[string]map[string]Scope{
 		"certHash":                   Shared,
 		"secureConnections":          Shared,
 		"usePlexMetadata":            Shared,
+		"showUnwatchedEpisodeCounts": Shared,
 		"disableWebhooks":            Shared,
-		"delivery":                   Shared,
 		// Each node is reached through its own port forward.
 		"useUpnp":    Local,
 		"publicPort": Local,
@@ -126,6 +129,7 @@ var mixedSections = map[string]map[string]Scope{
 		"storage":                  Local,
 		"dir":                      Local,
 		"budgetBytes":              Local,
+		"memoryBytes":              Local, // playback retention is sized to this node's RAM
 		"libraryBudgetBytes":       Local, // release library (NZB vault) cap, sized to this node's disk
 		"mode":                     Local,
 		"preloadEnabled":           Local,
@@ -238,6 +242,7 @@ var mixedSections = map[string]map[string]Scope{
 		"removeUncached":              Shared,
 		"realDebridAddSpacingSeconds": Shared,
 		"playbackRelink":              Shared,
+		"realDebridSkipAddNames":      Shared,
 		// Range-request tuning follows this node's network.
 		"chunkBytes":      Local,
 		"readAheadChunks": Local,
@@ -395,6 +400,7 @@ func mergeShared(local Config, sharedJSON []byte) (Config, []string, error) {
 	upgradeFrontendPublishedAddresses(shared)
 	keepStoredAutoUpdate(shared)
 	migrateExtrasDefaultOn(shared)
+	migrateMediaDelivery(shared)
 	resetPreStandardQuality(shared)
 	settled := normalizeSharedDocument(shared)
 	base, _ := splitDoc(toDoc(Defaults("")))

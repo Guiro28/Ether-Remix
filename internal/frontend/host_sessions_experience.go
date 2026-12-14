@@ -37,6 +37,13 @@ type AccessPolicy interface {
 
 // TitleAllowed applies the mandatory content guards and the owner's policy.
 func TitleAllowed(policy AccessPolicy, viewer *core.User, title *core.Title) bool {
+	return TitleAllowedContext(context.Background(), policy, viewer, title)
+}
+
+// TitleAllowedContext applies the mandatory content guards and the owner's
+// policy using ctx when the policy supports context-aware checks (such as
+// request cancellation or an Arr library visibility scope).
+func TitleAllowedContext(ctx context.Context, policy AccessPolicy, viewer *core.User, title *core.Title) bool {
 	if title == nil || title.Adult {
 		return false
 	}
@@ -46,7 +53,30 @@ func TitleAllowed(policy AccessPolicy, viewer *core.User, title *core.Title) boo
 			return false
 		}
 	}
-	return policy == nil || policy.Allowed(viewer, title)
+	if policy == nil {
+		return true
+	}
+	if scoped, ok := policy.(interface {
+		AllowedInContext(context.Context, *core.User, *core.Title) bool
+	}); ok {
+		return scoped.AllowedInContext(ctx, viewer, title)
+	}
+	return policy.Allowed(viewer, title)
+}
+
+// PlaybackRatingBlocked checks the viewer's rating ceiling, including an inherited show rating.
+func PlaybackRatingBlocked(ctx context.Context, viewer *core.User, title *core.Title, get func(context.Context, core.RatingKey) (*core.Title, error)) bool {
+	if viewer == nil || viewer.MaxContentRating == "" || title == nil {
+		return false
+	}
+	if !TitleAllowed(nil, viewer, title) && !title.Adult {
+		return true
+	}
+	if title.ShowKey != 0 && get != nil {
+		show, err := get(ctx, title.ShowKey)
+		return err == nil && show != nil && !show.Adult && !TitleAllowed(nil, viewer, show)
+	}
+	return false
 }
 
 // SectionAllowed applies a viewer's library restrictions to an existing section.
@@ -66,8 +96,11 @@ func SectionAllowed(viewer *core.User, id int) bool {
 // Visibility applies content, library and inherited show restrictions. The
 // section lookup returns false for media types with no configured library.
 type Visibility struct {
-	Policy          AccessPolicy
-	SectionFor      func(core.MediaType) (int, bool)
+	Policy     AccessPolicy
+	SectionFor func(core.MediaType) (int, bool)
+	// TitleScope, when set, replaces the type-based section check and can
+	// supply the library scope used when evaluating title policy.
+	TitleScope      func(context.Context, *core.User, *core.Title) (context.Context, bool)
 	GetTitle        func(context.Context, core.RatingKey) (*core.Title, error)
 	FilterAvailable func(context.Context, []core.Title) []core.Title
 	// JudgedOnFacts returns, for one request, whether FilterAvailable judges
@@ -76,7 +109,8 @@ type Visibility struct {
 	JudgedOnFacts func(context.Context) func(core.Title) bool
 	Sessions      func() []*core.PlaySession
 	// PSE-HOOK: ThemeGrant ouvre un titre refusé par les sections de base quand il appartient à une bibliothèque Remix autorisée — voir docs/pse/FORK.fr.md
-	ThemeGrant func(*core.User, *core.Title) bool
+	ThemeGrant    func(*core.User, *core.Title) bool
+	CustomLibrary func(context.Context, *core.User, *core.Title) bool
 }
 
 // TitleFacts is what the access policy reads of a title beyond its row for
@@ -106,26 +140,54 @@ func (v Visibility) FactJudge(ctx context.Context) (func(core.Title) bool, bool)
 }
 
 func (v Visibility) TitleAllowed(viewer *core.User, title *core.Title) bool {
-	if !TitleAllowed(v.Policy, viewer, title) {
-		return false
+	return v.TitleAllowedContext(context.Background(), viewer, title)
+}
+
+func (v Visibility) TitleAllowedContext(ctx context.Context, viewer *core.User, title *core.Title) bool {
+	ctx, ok := v.titleScope(ctx, viewer, title)
+	return ok && TitleAllowedContext(ctx, v.Policy, viewer, title)
+}
+
+func (v Visibility) CustomLibraryAllowed(ctx context.Context, viewer *core.User, title *core.Title) bool {
+	return v.CustomLibrary != nil && v.CustomLibrary(ctx, viewer, title)
+}
+
+func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *core.Title) (context.Context, bool) {
+	if title == nil {
+		return ctx, false
+	}
+	if v.TitleScope != nil {
+		return v.TitleScope(ctx, viewer, title)
 	}
 	if v.SectionFor == nil {
-		return true
+		return ctx, true
+	}
+	if title.Key.IsLocalPersonalKey() && title.LibraryID > 0 {
+		return ctx, SectionAllowed(viewer, int(title.LibraryID))
 	}
 	id, ok := v.SectionFor(title.Type)
+	// If the built-in section is hidden, the first section of this kind
+	// may itself be a filtered library. Its ID alone never grants every title.
+	if ok && v.CustomLibrary != nil && !core.IsBuiltinLibrary(core.LibraryID(id)) && viewer != nil && !viewer.IsOwner && len(viewer.AllowedLibraries) > 0 {
+		return ctx, v.CustomLibraryAllowed(ctx, viewer, title) || (v.ThemeGrant != nil && v.ThemeGrant(viewer, title))
+	}
+	if (!ok || !SectionAllowed(viewer, id)) && v.CustomLibraryAllowed(ctx, viewer, title) {
+		return ctx, true
+	}
 	if !ok {
 		switch title.Type {
 		case core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode:
-			return v.ThemeGrant != nil && v.ThemeGrant(viewer, title)
+			return ctx, v.ThemeGrant != nil && v.ThemeGrant(viewer, title)
 		}
 	}
-	return !ok || SectionAllowed(viewer, id) || (v.ThemeGrant != nil && v.ThemeGrant(viewer, title))
+	return ctx, !ok || SectionAllowed(viewer, id) || (v.ThemeGrant != nil && v.ThemeGrant(viewer, title))
 }
 
 // Playable checks inherited show policy without requiring discovery evidence.
 func (v Visibility) Playable(ctx context.Context, viewer *core.User, title *core.Title) bool {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	if !v.TitleAllowed(viewer, title) {
+	ctx, ok := v.titleScope(ctx, viewer, title)
+	if !ok || !TitleAllowedContext(ctx, v.Policy, viewer, title) {
 		return false
 	}
 	if title.ShowKey == 0 {
@@ -135,19 +197,27 @@ func (v Visibility) Playable(ctx context.Context, viewer *core.User, title *core
 		return false
 	}
 	show, err := v.GetTitle(ctx, title.ShowKey)
-	return err == nil && v.TitleAllowed(viewer, show)
+	return err == nil && v.TitleAllowedContext(ctx, viewer, show)
 }
 
 // Visible includes availability in addition to the playback policy.
 func (v Visibility) Visible(ctx context.Context, viewer *core.User, title *core.Title) bool {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	if !v.TitleAllowed(viewer, title) {
+	ctx, ok := v.titleScope(ctx, viewer, title)
+	if !ok || !TitleAllowedContext(ctx, v.Policy, viewer, title) {
 		return false
 	}
 	if len(v.Available(ctx, viewer, []core.Title{*title})) == 0 {
 		return false
 	}
-	return v.Playable(ctx, viewer, title)
+	if title.ShowKey == 0 {
+		return true
+	}
+	if v.GetTitle == nil {
+		return false
+	}
+	show, err := v.GetTitle(ctx, title.ShowKey)
+	return err == nil && v.TitleAllowedContext(ctx, viewer, show)
 }
 
 // RowTitle checks policy for entries already selected from a trusted row.
@@ -162,18 +232,32 @@ func (v Visibility) RowTitle(ctx context.Context, viewer *core.User, title *core
 // Available filters discovery evidence, retaining a viewer's open sources.
 // Callers must separately enforce title policy.
 func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
-	if policy, ok := v.Policy.(interface {
-		DiscoveryAllowed(*core.User, *core.Title) bool
-	}); ok && !core.DiscoveryRulesWaived(ctx) {
-		out := make([]core.Title, 0, len(titles))
-		for _, title := range titles {
-			if policy.DiscoveryAllowed(viewer, &title) {
-				out = append(out, title)
+	if !core.DiscoveryRulesWaived(ctx) {
+		var allowed func(*core.User, *core.Title) bool
+		if policy, ok := v.Policy.(interface {
+			DiscoveryAllowed(*core.User, *core.Title) bool
+		}); ok {
+			allowed = policy.DiscoveryAllowed
+		}
+		if scope, scoped := core.LibraryVisibilityScope(ctx); scoped {
+			if policy, ok := v.Policy.(interface {
+				DiscoveryAllowedInLibrary(core.Filter, *core.User, *core.Title) bool
+			}); ok {
+				allowed = func(viewer *core.User, title *core.Title) bool {
+					return policy.DiscoveryAllowedInLibrary(scope, viewer, title)
+				}
 			}
 		}
-		titles = out
+		if allowed != nil {
+			out := make([]core.Title, 0, len(titles))
+			for _, title := range titles {
+				if allowed(viewer, &title) {
+					out = append(out, title)
+				}
+			}
+			titles = out
+		}
 	}
-
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if v.FilterAvailable == nil {
 		return titles
@@ -209,6 +293,9 @@ func (v Visibility) CollectionAllowed(viewer *core.User, c *core.Collection) boo
 		return true
 	}
 	id, ok := v.SectionFor(c.Type)
+	if v.CustomLibrary != nil && viewer != nil && !viewer.IsOwner && len(viewer.AllowedLibraries) > 0 && (!ok || !core.IsBuiltinLibrary(core.LibraryID(id)) || !SectionAllowed(viewer, id)) {
+		return c.Key.Kind() == core.KindSmart && v.CustomLibraryAllowed(context.Background(), viewer, &core.Title{Key: c.Key, Type: c.Type})
+	}
 	return !ok || SectionAllowed(viewer, id)
 }
 
@@ -257,9 +344,14 @@ func (v Visibility) UpcomingItems(ctx context.Context, viewer *core.User, items 
 
 // TitlesAllowed filters the title/section guard without discovery filtering.
 func (v Visibility) TitlesAllowed(viewer *core.User, titles []core.Title) []core.Title {
+	return v.TitlesAllowedContext(context.Background(), viewer, titles)
+}
+
+// TitlesAllowedContext filters the title/section guard using ctx.
+func (v Visibility) TitlesAllowedContext(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
 	out := make([]core.Title, 0, len(titles))
 	for i := range titles {
-		if v.TitleAllowed(viewer, &titles[i]) {
+		if v.TitleAllowedContext(ctx, viewer, &titles[i]) {
 			out = append(out, titles[i])
 		}
 	}
@@ -488,10 +580,12 @@ func DecodeQueue(id, userID, rev, updated int64, data string) (*PlayQueue, error
 	if err := json.Unmarshal([]byte(data), &sq); err != nil {
 		return nil, err
 	}
-	return &PlayQueue{ID: id, UserID: userID, ClientID: sq.ClientID, Items: fromStored(sq.Items),
+	q := &PlayQueue{ID: id, UserID: userID, ClientID: sq.ClientID, Items: fromStored(sq.Items),
 		Original: fromStored(sq.Original), Selected: sq.Selected, BaseOffset: sq.BaseOffset, TailCount: sq.TailCount, Shuffled: sq.Shuffled, SourceURI: sq.SourceURI,
 		PlaylistID: sq.PlaylistID, PlaylistTitle: sq.PlaylistTitle, Version: sq.Version, LastAdded: sq.LastAdded, LiveSession: sq.LiveSession,
-		UpdatedAt: time.UnixMilli(updated), Rev: rev}, nil
+		UpdatedAt: time.UnixMilli(updated), Rev: rev}
+	q.repairAddedAnchor()
+	return q, nil
 }
 
 func ShuffleQueue(p *PlayQueue) {
@@ -598,10 +692,12 @@ type DownloadItem struct {
 }
 
 type DownloadQueue struct {
-	ID       int64
-	UserID   int64
-	ClientID string
-	Items    []*DownloadItem
+	// Admission serializes queue edits while quota is checked outside the store lock.
+	Admission sync.Mutex
+	ID        int64
+	UserID    int64
+	ClientID  string
+	Items     []*DownloadItem
 }
 
 type DownloadStart struct {
@@ -747,13 +843,20 @@ func (q *PlayQueue) Snapshot() PlayQueue {
 	return cp
 }
 
-// writePlayQueue renders a queue window around the selected item.
+// ReanchorAdded refreshes the explicit append anchor after reordering.
 func (q *PlayQueue) ReanchorAdded() {
 	if q.LastAdded == 0 {
 		return
 	}
 	for i := max(0, q.Selected+1); i < len(q.Items) && q.Items[i].Added; i++ {
 		q.LastAdded = q.Items[i].ID
+	}
+	q.repairAddedAnchor()
+}
+
+func (q *PlayQueue) repairAddedAnchor() {
+	if q.LastAdded != 0 && QueueItemIndex(q.Items, q.LastAdded) < 0 {
+		q.LastAdded = 0
 	}
 }
 
@@ -1004,7 +1107,7 @@ type PlayQueues interface {
 	Persistent() bool
 	Len() int
 	FollowingPlayable(userID int64, key core.RatingKey, playable func(core.RatingKey) bool) core.RatingKey
-	TimelineQueue(user int64, client string, key core.RatingKey, raw string, present bool) core.RatingKey
+	TimelineQueue(user int64, client string, key core.RatingKey, raw string, present bool) (core.RatingKey, int64)
 	ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) (role int, previous core.RatingKey, itemID int64)
 }
 
@@ -1024,7 +1127,8 @@ type DownloadQueueStore interface {
 	Expire(now time.Time, expiry time.Duration) []string
 	StopForRestart()
 	Remove(q *DownloadQueue, ids []int64) []*DownloadItem
-	Restart(q *DownloadQueue, ids []int64, release func(string))
+	BeginRestart(q *DownloadQueue, ids []int64) (items []*DownloadItem, paths []string)
+	FinishRestart(it *DownloadItem, reserved bool, refusal string)
 	CancelItem(it *DownloadItem) string
 	Fail(ctx context.Context, it *DownloadItem, message string)
 	Lock()
@@ -1650,6 +1754,7 @@ type Continue interface {
 
 // ContinueOptions configures a Continue selector.
 type ContinueOptions struct {
+	PreloadRatings     func(context.Context, *core.User, []core.Title) context.Context
 	ShowOnDeck         func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
 	PrepareShowOnDeck  func(context.Context, []core.RatingKey)
 	PrefetchTitles     func(context.Context, []core.RatingKey)
@@ -1705,12 +1810,13 @@ type ScopedCollection interface {
 
 // ScopedCollectionOptions configures a ScopedCollection.
 type ScopedCollectionOptions struct {
-	Collections  core.Collections
-	Visibility   Visibility
-	Now          func() time.Time
-	Unrestricted func(*core.User) bool
-	TitleAllowed func(*core.User, *core.Title) bool
-	Openable     func(context.Context, *core.User, []core.Title) []core.Title
+	Collections    core.Collections
+	Visibility     Visibility
+	Now            func() time.Time
+	Unrestricted   func(*core.User) bool
+	TitleAllowed   func(context.Context, *core.User, *core.Title) bool
+	PreloadRatings func(context.Context, *core.User, []core.Title) context.Context
+	Openable       func(context.Context, *core.User, []core.Title) []core.Title
 }
 
 // PlaylistSelection reads and expands playlists.
@@ -1898,6 +2004,9 @@ func AudioPositionForLanguage(info core.MediaInfo, lang string) int {
 
 // PickAudio selects an audio stream position, or -1 when none exists.
 func PickAudio(info core.MediaInfo, langs []string) int {
+	if info.PreferredAudioLanguage != "" {
+		langs = append([]string{info.PreferredAudioLanguage}, langs...)
+	}
 	// A wanted language heard only as commentary/AD is kept as a last
 	// resort: any main track (default-flagged first) plays before it.
 	wantedNonMain := -1
@@ -1912,6 +2021,11 @@ func PickAudio(info core.MediaInfo, langs []string) int {
 				continue
 			}
 			tier := langtag.MatchTier(lang, st.Language)
+			if lang == info.PreferredAudioLanguage {
+				for _, tag := range langtag.EffectiveLanguages(st.Language, st.Title) {
+					tier = max(tier, langtag.MatchTier(lang, tag))
+				}
+			}
 			if tier == 0 {
 				continue
 			}
@@ -1966,7 +2080,8 @@ func ResolveSubtitle(want *core.StreamInfo, pos int, info core.MediaInfo) int {
 		return -1
 	}
 	if want.Language == "" && want.ExternalURL == "" {
-		if pos >= 0 && pos < len(info.Streams) && info.Streams[pos].Type == "subtitle" && info.Streams[pos].Index == want.Index {
+		if pos >= 0 && pos < len(info.Streams) && info.Streams[pos].Type == "subtitle" && info.Streams[pos].Index == want.Index &&
+			IsPartialSubtitle(want.Title, want.Forced) == IsPartialSubtitle(info.Streams[pos].Title, info.Streams[pos].Forced) {
 			return pos
 		}
 		return -1
@@ -1991,14 +2106,13 @@ func ResolveSubtitle(want *core.StreamInfo, pos int, info core.MediaInfo) int {
 }
 
 // subtitleIdentityScore ranks how well st is the chosen subtitle. A sidecar
-// URL is the source. Otherwise language is required, and the same codec and
-// the same source kind (embedded or external) outrank a forced-flag or
-// position tie.
+// URL is the source. Otherwise keep the subtitle language and purpose.
+// Codec, source kind and title then distinguish tracks before position does.
 func subtitleIdentityScore(want, st core.StreamInfo) int {
 	if want.ExternalURL != "" && st.External && st.ExternalURL == want.ExternalURL {
 		return 1000
 	}
-	if !sameTrackLanguage(st.Language, want.Language) {
+	if !sameTrackLanguage(st.Language, want.Language) || IsPartialSubtitle(want.Title, want.Forced) != IsPartialSubtitle(st.Title, st.Forced) {
 		return 0
 	}
 	n := 10
@@ -2008,10 +2122,16 @@ func subtitleIdentityScore(want, st core.StreamInfo) int {
 	if st.External == want.External {
 		n += 20
 	}
-	if st.Forced == want.Forced {
+	if want.Title != "" && strings.EqualFold(strings.TrimSpace(st.Title), strings.TrimSpace(want.Title)) {
 		n += 4
 	}
 	return n
+}
+
+// IsPartialSubtitle reports forced or signs-only subtitles, including files
+// that carry the distinction in the title instead of a disposition flag.
+func IsPartialSubtitle(title string, forced bool) bool {
+	return forced || langtag.ForcedSubtitleTitle(title)
 }
 
 func subtitleCodec(c string) string {

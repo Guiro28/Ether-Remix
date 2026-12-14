@@ -10,6 +10,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// Longer provider cooldowns should promptly reach source failover.
+const maxDemandMediaPause = 3 * time.Second
+
 type mediaPause struct {
 	until  time.Time
 	status int
@@ -27,11 +30,23 @@ func mediaPauseKey(provider, raw string) string {
 	return provider + "\x00" + strings.ToLower(u.Host)
 }
 
+type mediaPauseError struct {
+	until time.Time
+	err   error
+}
+
+func (e *mediaPauseError) Error() string { return e.err.Error() }
+func (e *mediaPauseError) Unwrap() error { return e.err }
+
 func mediaPausedError(p mediaPause, now time.Time) error {
-	if p.status == http.StatusTooManyRequests || p.status >= 500 {
-		return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable, ErrRateLimited)
+	retryIn := p.until.Sub(now).Round(time.Millisecond)
+	var err error
+	if p.status == http.StatusNoContent || p.status == http.StatusTooManyRequests || p.status >= 500 {
+		err = fmt.Errorf("debrid: media HTTP %d; retry in %s: %w: %w", p.status, retryIn, core.ErrSourceUnavailable, ErrRateLimited)
+	} else {
+		err = fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, retryIn, core.ErrSourceUnavailable)
 	}
-	return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable)
+	return &mediaPauseError{until: p.until, err: err}
 }
 
 func (e *Engine) checkMediaPause(provider, raw string) error {
@@ -50,10 +65,17 @@ func (e *Engine) checkMediaPause(provider, raw string) error {
 	return nil
 }
 
-func (e *Engine) pauseMedia(provider, raw string, status int, after time.Duration) error {
+const mediaPauseLimit = 5 * time.Minute
+
+func mediaPauseDelay(after time.Duration) time.Duration {
 	if after <= 0 {
-		after = 2 * time.Second
+		return 2 * time.Second
 	}
+	return min(after, mediaPauseLimit)
+}
+
+func (e *Engine) pauseMedia(provider, raw string, status int, after time.Duration) error {
+	after = mediaPauseDelay(after)
 	now := e.now()
 	p := mediaPause{until: now.Add(after), status: status}
 	if key := mediaPauseKey(provider, raw); key != "" {
@@ -105,9 +127,7 @@ func (f *remoteFile) checkMediaPause(provider, raw string) error {
 }
 
 func (f *remoteFile) pauseMedia(provider, raw string, status int, after time.Duration) error {
-	if after <= 0 {
-		after = 2 * time.Second
-	}
+	after = mediaPauseDelay(after)
 	key := mediaPauseKey(provider, raw)
 	pause := mediaPause{until: f.e.now().Add(after), status: status}
 	f.mu.Lock()

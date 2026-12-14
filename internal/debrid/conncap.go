@@ -7,6 +7,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // Keep a conservative shared ceiling across primary and hedge pools. TorBox
@@ -90,7 +92,7 @@ type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 func (c *connCap) wrap(next dialFunc) dialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		key := addr
+		key := safefetch.OriginalDialAddress(ctx, addr)
 		if k, ok := capKey(ctx); ok {
 			key = k
 		}

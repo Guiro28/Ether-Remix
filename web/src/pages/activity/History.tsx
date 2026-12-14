@@ -9,11 +9,12 @@ import { LiveChannelArtwork } from "../../components/SessionArtwork";
 import { formatDateTime, fixed, formatNumber, formatPercent } from "../../lib/format";
 import { LiveProvider } from "./LiveProvider";
 import { channelLabel } from "../../lib/health";
-import { DASH, formatViewingTime, formatSeconds } from "./experience-format";
+import { DASH, failedReason, formatViewingTime, formatSeconds } from "./experience-format";
 import { getLocale, t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import type { EtherUser } from "../../lib/types";
 import { PlayDrawer, usePlayParam } from "./PlayDrawer";
+import { BadRelease } from "./BadRelease";
 import { viewerLabel, type Play, type Summary, type ViewingFilter } from "./types";
 
 /** Period, viewer and year-in-review filters on History's and Stats' tab row. */
@@ -84,16 +85,24 @@ function statusCell(p: Play) {
     <div className="space-y-1">
       <div className="flex flex-wrap gap-1">
         {isLivePlay(p) ? <Badge variant="info">{t("Live TV")}</Badge> : null}
-        <Badge variant={p.completed ? "success" : "secondary"}>
-          {p.completed ? t("Completed") : p.ended ? t("Ended") : t("Last observed")}
-        </Badge>
+        {p.failedStart ? (
+          <Badge variant="destructive">{t("Never started")}</Badge>
+        ) : (
+          <Badge variant={p.completed ? "success" : "secondary"}>
+            {p.completed ? t("Completed") : p.ended ? t("Ended") : t("Last observed")}
+          </Badge>
+        )}
         {p.failovers ? (
           <Badge variant="warning">
             {tn(p.failovers, "{count} failover", "{count} failovers")}
           </Badge>
         ) : null}
       </div>
-      {p.error ? <p className="text-xs text-danger">{p.error}</p> : null}
+      {p.error ? (
+        <p className="text-xs text-danger" title={p.error}>
+          {failedReason(p.error)}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -264,7 +273,11 @@ export function PlayHistory({
               key: "started",
               header: t("Started"),
               sortValue: (p) => p.started,
-              cell: (p) => new Date(p.started * 1000).toLocaleString(getLocale()),
+              cell: (p) => (
+                <span className="whitespace-nowrap tabular-nums">
+                  {new Date(p.started * 1000).toLocaleString(getLocale())}
+                </span>
+              ),
             },
             {
               key: "device",
@@ -295,16 +308,23 @@ export function PlayHistory({
                 ),
             },
             { key: "status", header: t("Status"), cell: statusCell },
+            {
+              key: "release-action",
+              header: <span className="sr-only">{t("Actions")}</span>,
+              align: "right",
+              cell: (p) =>
+                p.releaseId && p.ratingKey && !isLivePlay(p) ? (
+                  <BadRelease
+                    titleKey={String(p.ratingKey)}
+                    releaseId={p.releaseId}
+                    releaseName={p.releaseName}
+                  />
+                ) : null,
+            },
           ]}
         />
       ) : (
-        <EmptyState
-          icon={<HistoryIcon />}
-          title={t("No plays yet")}
-          description={t(
-            "History starts when Ether observes playback. There are no recorded plays in this period.",
-          )}
-        />
+        <EmptyState icon={<HistoryIcon />} title={t("No plays yet")} />
       )}
       {drawer}
     </>

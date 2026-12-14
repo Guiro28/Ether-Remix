@@ -4,8 +4,10 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 )
 
 // Browse lists authorized version selectors only. Opening a leaf source
@@ -77,7 +79,11 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 				continue
 			}
 			kept = append(kept, version)
-			targets = append(targets, frontend.SourceOfferTarget{Item: detail.Title.Key, VersionHandle: handles[version.ID]})
+			target := frontend.SourceOfferTarget{Item: detail.Title.Key, VersionHandle: handles[version.ID]}
+			if version.ReleaseID != version.ID && !strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix) {
+				target.ListedRelease = version.ReleaseID
+			}
+			targets = append(targets, target)
 		}
 		versions = kept
 	}
@@ -105,7 +111,13 @@ func detailOpensSource(path string) bool {
 // stays on catalogue data; a leaf open belongs to an explicit file request.
 func (i *instance) probedVersion(r *http.Request, scope frontend.VersionScope, detail frontend.ItemDetail) ([]frontend.Version, []frontend.SourceOffer, error) {
 	planner, ok := i.host.Sessions.(frontend.DetailPlanner)
-	if !ok || i.host.SourceOffers == nil || !detailOpensSource(r.URL.Path) {
+	if i.host.SourceOffers == nil || !detailOpensSource(r.URL.Path) {
+		return nil, nil, nil
+	}
+	if date := i.host.FutureRelease(r.Context(), detail.Title, time.Now()); !date.IsZero() {
+		return nil, nil, &frontend.UnreleasedError{Title: detail.Title.Title, Date: date}
+	}
+	if !ok {
 		return nil, nil, nil
 	}
 	plan, err := planner.DetailPlan(r.Context(), frontend.PlanRequest{
@@ -116,6 +128,12 @@ func (i *instance) probedVersion(r *http.Request, scope frontend.VersionScope, d
 		Caps:     scope.Caps,
 		Intent:   frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, AudioStream: -1, SubtitleStream: -1}},
 	})
+	if err != nil {
+		err = i.host.UnreleasedPlaybackError(r.Context(), frontend.ItemRequest{Viewer: scope.Viewer, Device: scope.Device, Key: detail.Title.Key}, time.Now(), err)
+		if errors.Is(err, frontend.ErrUnreleased) {
+			return nil, nil, err
+		}
+	}
 	if err != nil || plan.DetailSource == "" || plan.ETag == "" {
 		return nil, nil, nil
 	}
@@ -128,7 +146,9 @@ func (i *instance) probedVersion(r *http.Request, scope frontend.VersionScope, d
 	if len(offers) != 1 {
 		return nil, nil, frontend.ErrSourceGone
 	}
-	return []frontend.Version{{ID: plan.DetailSource, Media: plan.Media}}, offers, nil
+	release := frontend.Release{Name: plan.ReleaseName, Info: quality.VersionReleaseInfo(plan.ReleaseName)}
+	display := quality.VariantDisplay(frontend.ReleaseVariant{Release: release, Info: plan.Media}, detail.Title.Type == "movie")
+	return []frontend.Version{{ID: plan.DetailSource, Media: plan.Media, Display: display}}, offers, nil
 }
 
 // pluginVersions lists a plugin library item's own version menu (its Auto
@@ -178,7 +198,7 @@ func (i *instance) pluginVersions(r *http.Request, scope frontend.VersionScope, 
 			continue
 		}
 		seen[id] = true
-		versions = append(versions, frontend.Version{ID: id, Name: variant.Label, Edition: variant.Edition, Media: variant.Info})
+		versions = append(versions, frontend.Version{ID: id, Name: variant.Label, Edition: variant.Edition, Media: variant.Info, Display: quality.VariantDisplay(variant, title.Type == "movie")})
 		releases = append(releases, id)
 	}
 	if len(versions) == 0 {

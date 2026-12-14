@@ -83,6 +83,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 	a.playback, err = playback.New(playback.Deps{
 		OpenResolution:         a.openVaultResolution,
 		CheckResolution:        a.checkReleaseResolution,
+		AddonSecrets:           a.deliveryProtectedAddonData,
 		Resolver:               a.resolver,
 		Engine:                 playbackEngine(a),
 		Transcoder:             tc,
@@ -142,9 +143,6 @@ func (a *App) applySourceConfig(c config.Config) {
 	c.Cache = a.runningCacheConfig()
 	a.engine.UpdatePlaybackReadAhead(c.Cache.PlaybackReadAhead())
 	a.playback.SetConfig(c)
-	if a.deployment != nil && a.deployment.encoder != nil {
-		a.deployment.encoder.SetPauseRetention(c.Server.PausedStreamRetention())
-	}
 }
 
 // Source ownership needs actual metadata fallback, without constructing an

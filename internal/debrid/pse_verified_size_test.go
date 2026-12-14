@@ -45,7 +45,7 @@ func openVerified(t *testing.T, size func(real int64) int64) (*harness, Payload,
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine := NewEngine(h.svc, EngineOptions{Cache: newMemCache(), Inner: &fakeInner{}, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	engine := newFixtureEngine(h.svc, EngineOptions{Cache: newMemCache(), Inner: &fakeInner{}, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	t.Cleanup(func() { engine.Close() })
 	src, err := engine.Open(ctx, r.ID, data)
 	return h, p, src, err

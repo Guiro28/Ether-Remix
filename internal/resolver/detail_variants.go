@@ -41,6 +41,7 @@ type detailVariantUserKey struct {
 	ID                int64
 	Username          string
 	IsOwner           bool
+	AllowedLibraries  []core.LibraryID
 	AudioLanguages    []string
 	PreferOriginal    bool
 	SubtitleLanguages []string
@@ -70,7 +71,7 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 			Runtime:   req.Title.Runtime,
 			Language:  req.Title.Language,
 			Countries: req.Title.Countries,
-			Search:    searchRequestFor(req.Title),
+			Search:    s.titleSearchRequest(req.Title),
 		},
 		Client:                  req.Client,
 		PlayedRelease:           req.PlayedRelease,
@@ -82,10 +83,16 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		Slots:                   slots,
 	}
 	if req.User != nil {
+		var allowed []core.LibraryID
+		if !req.User.IsOwner && len(req.User.AllowedLibraries) > 0 {
+			allowed = slices.Clone(req.User.AllowedLibraries)
+			slices.Sort(allowed)
+		}
 		ck.User = &detailVariantUserKey{
 			ID:                req.User.ID,
 			Username:          req.User.Username,
 			IsOwner:           req.User.IsOwner,
+			AllowedLibraries:  allowed,
 			AudioLanguages:    req.User.AudioLanguages,
 			PreferOriginal:    req.User.PreferOriginal,
 			SubtitleLanguages: req.User.SubtitleLanguages,
@@ -129,7 +136,7 @@ func (s *Service) versionRankingKey(req core.ResolveRequest, search core.SearchR
 	// Normalize transient request flags. Search results themselves are
 	// checked separately, including their targets and metadata.
 	search.Fresh = false
-	raw, err := json.Marshal([]any{detail, search, profile})
+	raw, err := json.Marshal([]any{detail, search, search.EffectiveEpisodeOrder(), profile})
 	return sha256.Sum256(raw), err == nil
 }
 
@@ -184,44 +191,99 @@ func (s *Service) detailVariantTTL(versions []core.ReleaseVariant) time.Duration
 	return ttl
 }
 
-func (s *Service) cacheDetailVariants(req core.ResolveRequest, limit int, slots bool, versions []core.ReleaseVariant) {
-	if s == nil || req.Title == nil || len(versions) == 0 {
-		return
+// retainDetailAuto keeps the already shown source while search returns
+// tentative replacements. A new ranked winner can take over once its
+// release is known playable and its streams have been probed.
+func (s *Service) retainDetailAuto(req core.ResolveRequest, previous, next []core.ReleaseVariant) []core.ReleaseVariant {
+	if len(previous) == 0 || !previous[0].Auto {
+		return next
+	}
+	prior := previous[0]
+	if prior.Release.ID == "" || core.IsAutoVersionSelector(prior.Release.ID) ||
+		s.VersionSourceUnavailable(req.Title.Key, prior.Release) {
+		return next
+	}
+	if len(next) == 0 {
+		return cloneDetailVariants(previous)
+	}
+	auto := next[0]
+	if !auto.Auto || auto.Pinned || auto.Remembered {
+		return next
+	}
+	if auto.Release.ID == prior.Release.ID {
+		if auto.Info.Estimated && !prior.Info.Estimated && prior.Info.HasPlayableMedia() {
+			next[0].Info = core.CloneMediaInfo(prior.Info)
+		}
+		return next
+	}
+	if (auto.Availability == core.VersionInstant || auto.Availability == core.VersionCached) &&
+		!auto.Info.Estimated && auto.Info.HasPlayableMedia() {
+		return next
+	}
+	prior.Info = core.CloneMediaInfo(prior.Info)
+	next[0] = prior
+	return next
+}
+
+// cacheDetailVariants stabilizes ranked menus from foreground reads too.
+func (s *Service) cacheDetailVariants(req core.ResolveRequest, limit int, slots bool, versions []core.ReleaseVariant) []core.ReleaseVariant {
+	if s == nil || req.Title == nil {
+		return versions
 	}
 	key, err := s.detailVariantKey(req, limit, slots)
 	if err != nil {
-		return
+		return versions
+	}
+	s.bgMu.Lock()
+	entry := s.detailVariants[key]
+	var previous []core.ReleaseVariant
+	if entry != nil {
+		previous = entry.variants // stored variants are immutable
+	}
+	s.bgMu.Unlock()
+	versions = s.retainDetailAuto(req, previous, versions)
+	if len(versions) == 0 {
+		return versions
 	}
 	now := s.now()
 	ttl := s.detailVariantTTL(versions)
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
-	if s.bgClosed {
-		return
+	// Do not overwrite a snapshot published concurrently or retire a worker
+	// that is already filling it.
+	if s.bgClosed || s.detailVariants[key] != entry || (entry != nil && entry.pending) {
+		return versions
 	}
 	if s.detailVariants == nil {
 		s.detailVariants = make(map[[32]byte]*detailVariantSnapshot)
 	}
-	if _, exists := s.detailVariants[key]; !exists && len(s.detailVariants) >= 128 {
+	if entry == nil && len(s.detailVariants) >= 128 {
 		for k, v := range s.detailVariants {
 			if !v.pending && !now.Before(v.until) {
 				delete(s.detailVariants, k)
 			}
 		}
 		if len(s.detailVariants) >= 128 {
-			return
+			return versions
 		}
 	}
 	s.detailVariants[key] = &detailVariantSnapshot{
 		variants: cloneDetailVariants(versions),
 		until:    now.Add(ttl),
 	}
+	return versions
 }
 
 // cachedSlotMenu reuses a ranked menu on cheap list reads without running
 // ranking or scheduling one worker per listed title.
 func (s *Service) cachedSlotMenu(req core.ResolveRequest, limit int) []core.ReleaseVariant {
-	if req.Title == nil || !s.resolverCfg().LanguageVersions {
+	if req.Title == nil {
+		return nil
+	}
+	s.bgMu.Lock()
+	cached := len(s.detailVariants) != 0
+	s.bgMu.Unlock()
+	if !cached {
 		return nil
 	}
 	key, err := s.detailVariantKey(req, limit, true)
@@ -300,7 +362,7 @@ func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bo
 		entry.pending = false
 		entry.err = err
 		close(entry.done)
-		if len(entry.variants) == 0 {
+		if len(entry.variants) == 0 && s.detailVariants[key] == entry {
 			delete(s.detailVariants, key)
 		}
 		s.detailVariantWorkers--
@@ -319,6 +381,7 @@ func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bo
 		} else {
 			versions, err = s.variants(ctx, owned, limit)
 		}
+		versions = s.retainDetailAuto(owned, stale, versions)
 		ttl := s.detailVariantTTL(versions)
 		s.bgMu.Lock()
 		entry.pending = false
@@ -328,7 +391,7 @@ func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bo
 		if err == nil {
 			entry.variants = cloneDetailVariants(versions)
 			entry.until = s.now().Add(ttl)
-		} else if len(entry.variants) == 0 {
+		} else if len(entry.variants) == 0 && s.detailVariants[key] == entry {
 			delete(s.detailVariants, key)
 		}
 		s.bgMu.Unlock()

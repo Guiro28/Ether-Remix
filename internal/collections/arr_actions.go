@@ -46,6 +46,7 @@ type ArrFile struct {
 	ID           int    `json:"id"`
 	Path         string `json:"path"`
 	RelativePath string `json:"relativePath"`
+	Size         int64  `json:"size"`
 }
 
 type ArrSeason struct {
@@ -94,6 +95,53 @@ type ArrOptions struct {
 	Roots    []ArrOption `json:"roots"`
 	Profiles []ArrOption `json:"profiles"`
 	Tags     []ArrOption `json:"tags"`
+}
+
+// ArrRootFolder is one root folder an Arr manages media under.
+type ArrRootFolder struct {
+	ID   int    `json:"id"`
+	Path string `json:"path"`
+}
+
+// ReadArrRootFolders reads the connection's root folders (/api/v3/rootfolder).
+func ReadArrRootFolders(ctx context.Context, a config.ArrIntegration) ([]ArrRootFolder, error) {
+	var out []ArrRootFolder
+	if err := arrJSON(ctx, a, http.MethodGet, "rootfolder", nil, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, fmt.Errorf("%s returned an invalid response", a.Brand())
+	}
+	kept := out[:0]
+	for _, r := range out {
+		if r.Path != "" {
+			kept = append(kept, r)
+		}
+	}
+	return kept, nil
+}
+
+// ArrKnownFile is one file an Arr says it manages, with the size it
+// recorded, used to check candidate path mappings against real files.
+type ArrKnownFile struct {
+	Path string
+	Size int64
+}
+
+// KnownFiles lists the files this item carries, in Arr path terms.
+func (item ArrItem) KnownFiles() []ArrKnownFile {
+	var out []ArrKnownFile
+	if item.HasFile {
+		if p := ArrFilePath(item.Path, item.MovieFile); p != "" {
+			out = append(out, ArrKnownFile{Path: p, Size: item.MovieFile.Size})
+		}
+	}
+	for _, ep := range item.EpisodePaths {
+		if ep.Path != "" {
+			out = append(out, ArrKnownFile{Path: ep.Path, Size: ep.Size})
+		}
+	}
+	return out
 }
 
 func ReadArrOptions(ctx context.Context, a config.ArrIntegration) (ArrOptions, error) {
@@ -353,31 +401,53 @@ type ArrEpisodePath struct {
 	Season  int    `json:"season"`
 	Episode int    `json:"episode"`
 	Path    string `json:"path"`
+	Size    int64  `json:"size,omitempty"`
 }
 
 // ReadArrFiles joins the Sonarr file IDs to their episodes on refresh.
 func ReadArrFiles(ctx context.Context, a config.ArrIntegration, item *ArrItem) error {
-	item.EpisodePaths = nil
-	if a.ArrPath == "" || a.Kind != "sonarr" || item.ID <= 0 || item.Statistics.EpisodeFileCount == 0 {
+	if a.Kind != "sonarr" || item.ID <= 0 || item.Statistics.EpisodeFileCount == 0 {
+		item.EpisodePaths = nil
 		return nil
-	}
-	files, err := ReadArrEpisodeFiles(ctx, a, item.ID)
-	if err != nil {
-		return err
 	}
 	episodes, err := ReadArrEpisodes(ctx, a, item.ID)
 	if err != nil {
 		return err
 	}
-	paths := make(map[int]string, len(files))
-	for _, file := range files {
-		paths[file.ID] = ArrFilePath(item.Path, file)
+	if episodes == nil {
+		return fmt.Errorf("%s returned an invalid response", a.Brand())
 	}
+	var episodePaths []ArrEpisodePath
 	for _, episode := range episodes {
-		if p := paths[episode.FileID]; episode.FileID > 0 && p != "" {
-			item.EpisodePaths = append(item.EpisodePaths, ArrEpisodePath{TVDB: episode.TVDB, Season: episode.Season, Episode: episode.Number, Path: p})
+		if episode.FileID > 0 {
+			episodePaths = append(episodePaths, ArrEpisodePath{TVDB: episode.TVDB, Season: episode.Season, Episode: episode.Number})
 		}
 	}
+	files, err := ReadArrEpisodeFiles(ctx, a, item.ID)
+	if err != nil || files == nil {
+		// A new show can still use the episode list for membership.
+		if item.EpisodePaths == nil {
+			item.EpisodePaths = episodePaths
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%s returned an invalid response", a.Brand())
+	}
+	paths := make(map[int]ArrFile, len(files))
+	for _, file := range files {
+		paths[file.ID] = file
+	}
+	i := 0
+	for _, episode := range episodes {
+		if episode.FileID > 0 {
+			file := paths[episode.FileID]
+			episodePaths[i].Path = ArrFilePath(item.Path, file)
+			episodePaths[i].Size = file.Size
+			i++
+		}
+	}
+	item.EpisodePaths = episodePaths
 	return nil
 }
 

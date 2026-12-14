@@ -39,10 +39,32 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 		}
 	}
 	m.mu.Unlock()
-	now := m.now()
 	watching := viewingSession(sessions)
+	if state == "stopped" {
+		m.applyPlaybackProgress(sessions, watching, position, state)
+	} else if watching != nil {
+		// An item report has no source identity. Give it to the current
+		// delivery only, so an older release or a plan cannot inherit its lease.
+		m.applyPlaybackProgress([]*session{watching}, watching, position, state)
+	}
+}
+
+// PlaybackSessionProgress applies a broker report only to its bound source.
+// The item-level fallback is for clients without a session binding.
+func (m *Manager) PlaybackSessionProgress(id string, position time.Duration, state string) {
+	if s := m.lookup(id); s != nil {
+		m.applyPlaybackProgress([]*session{s}, s, position, state)
+	}
+}
+
+func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, position time.Duration, state string) {
+	now := m.now()
 	for _, s := range sessions {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			continue
+		}
 		prevState := s.viewerState
 		prevPausedAt := s.pausedAt
 		prevPos := s.viewerPosition
@@ -50,6 +72,7 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 		stateChanged := s.viewerAt.IsZero() || s.viewerState != state
 		newPos := max(0, position)
 		s.viewing.observe(now, newPos, state, s == watching)
+		m.confirmRedirect(s, newPos, state, now)
 		s.viewerPosition = newPos
 		s.viewerAt = now
 		s.lastProgressAt = now

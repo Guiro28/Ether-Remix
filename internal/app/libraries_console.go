@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -88,6 +89,13 @@ func libJSON(w http.ResponseWriter, status int, v any) {
 
 func libError(w http.ResponseWriter, status int, msg string) {
 	libJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeSelfLibraryRuleError(w http.ResponseWriter) {
+	libJSON(w, http.StatusBadRequest, map[string]string{
+		"code":  "self_library_rule",
+		"error": "A library cannot use itself in a rule.",
+	})
 }
 
 func libErrStatus(err error) int {
@@ -189,17 +197,43 @@ func consoleKindPresentationInput(decl plugins.MediaKindMeta) libraries.KindPres
 }
 
 func (c *librariesConsole) resolveLibraryPresentations(ctx context.Context, lib core.Library, kind *plugins.MediaKindMeta) core.ResolvedPresentations {
-	if lib.Source == core.LibraryPlugin {
+	if lib.Source == core.LibraryLocalFolders {
+		return libraries.ResolveLocalFoldersPresentations(lib.Present, lib.PresentOverrides)
+	}
+	if lib.IsPluginBacked() {
 		if kind == nil {
 			if items, _, err := c.services(); err == nil && items != nil {
-				if rec, err := items.GetKindByLibrary(ctx, lib.ID); err == nil {
+				if rec, err := items.GetKind(ctx, lib.PluginID, lib.KindKey); err == nil {
 					decl := rec.Decl
 					kind = &decl
 				}
 			}
 		}
 		if kind != nil {
-			return libraries.ResolveKindPresentations(consoleKindPresentationInput(*kind), lib.PresentOverrides)
+			input := consoleKindPresentationInput(*kind)
+			overrides := lib.PresentOverrides
+			if lib.Source == core.LibraryCollection {
+				off := false
+				if overrides.Plex == nil && lib.Present.Plex == nil {
+					overrides.Plex = &off
+				}
+				if overrides.MediaBrowser == nil && lib.Present.MediaBrowser == nil {
+					overrides.MediaBrowser = &off
+				}
+				if overrides.Vela == nil && lib.Present.Vela == nil {
+					overrides.Vela = &off
+				}
+				if overrides.Stremio == nil && lib.Present.Stremio == nil {
+					overrides.Stremio = &off
+				}
+				if overrides.Xtream == nil && lib.Present.Xtream == nil {
+					overrides.Xtream = &off
+				}
+				if overrides.Silo == nil && lib.Present.Silo == nil {
+					overrides.Silo = &off
+				}
+			}
+			return libraries.ResolveKindPresentations(input, overrides)
 		}
 		return libraries.ResolveKindPresentations(libraries.KindPresentationInput{
 			Present: lib.Present,
@@ -281,8 +315,21 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 		EffectiveTabs:   c.effectiveTabs(ctx, lib),
 		NoVisibleTitles: emptyByPolicy,
 	}
-	switch lib.Source {
-	case core.LibraryPlugin:
+	switch {
+	case lib.Source == core.LibraryCollection && lib.IsPluginBacked():
+		if items := c.app.pluginItemsStore(); items != nil {
+			if rec, err := items.GetKind(ctx, lib.PluginID, lib.KindKey); err == nil {
+				decl := localizedConsoleKind(rec.Decl, nil)
+				decl.Browse.Facets = nil
+				dto.Kind = &decl
+			}
+		}
+		if adapter := c.app.pluginsRT; adapter != nil && adapter.kindCatalog != nil {
+			if count, err := adapter.kindCatalog.Count(ctx, lib); err == nil {
+				dto.setVisibleCount(count, false)
+			}
+		}
+	case lib.Source == core.LibraryPlugin:
 		if items, _, err := c.services(); err == nil && items != nil {
 			maxItems := items.MaxItemsFor(lib.PluginID)
 			dto.MaxPluginItems = &maxItems
@@ -330,7 +377,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 				dto.Logo = c.app.pluginsRT.mgr.CatalogueIconURL(ctx, rec, lib.KindKey)
 			}
 		}
-	case core.LibraryBuiltin, core.LibraryCatalog, core.LibraryCollection:
+	case lib.Source == core.LibraryBuiltin || lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection || lib.Source == core.LibraryLocalFolders:
 		if emptyByPolicy {
 			dto.setVisibleCount(0, false)
 			break
@@ -351,7 +398,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 	}
 	resolved := c.resolveLibraryPresentations(ctx, lib, dto.Kind)
 	dto.Presentations = &resolved
-	dto.HasVideo = lib.Source != core.LibraryPlugin
+	dto.HasVideo = !lib.IsPluginBacked() || resolved.MediaClass == core.MediaClassVideo
 	if kind := dto.Kind; kind != nil {
 		for _, level := range kind.Levels {
 			if kind.IsVideoTitleLevel(level.Key) ||
@@ -378,13 +425,16 @@ func libraryScopeFilter(lib core.Library, req core.Filter) core.Filter {
 	f := req
 	f.LocalOnly = true
 	f.CatalogueSources = lib.Sources
+	if lib.Source == core.LibraryLocalFolders {
+		f.CatalogueSources = []string{core.LocalCatalogueSource(lib.ID)}
+	}
 	if lib.Source == core.LibraryCatalog && !lib.ArrBacked() {
 		f.ManualLibraryID = lib.ID
 	}
 	if lib.MediaType != "" {
 		f.Type = lib.MediaType
 	}
-	if lib.Source == core.LibraryBuiltin || lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection {
+	if lib.Source == core.LibraryBuiltin || lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection || lib.Source == core.LibraryLocalFolders {
 		if lib.Source == core.LibraryCollection && lib.CollectionID > 0 {
 			// Exactly the collection's titles: a SQL semi-join, so the
 			// page reads one statement whatever the collection's size.
@@ -420,6 +470,42 @@ func libraryAccessFilter(lib core.Library) core.Filter {
 	return f
 }
 
+func libraryTitleAccessFilter(lib core.Library, key core.RatingKey) core.Filter {
+	f := libraryAccessFilter(lib)
+	if lib.ArrBacked() || lib.Source == core.LibraryLocalFolders {
+		switch key.Kind() {
+		case core.KindSeason:
+			f.Type = core.TypeSeason
+		case core.KindEpisode:
+			f.Type = core.TypeEpisode
+		}
+	}
+	return f
+}
+
+// Batch authorization preserves each downloaded child's own membership.
+func (a *App) titlesInLibrary(ctx context.Context, lib core.Library, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if lib.IsPluginBacked() {
+		return a.pluginTitlesInLibrary(ctx, lib, keys, true)
+	}
+	if !lib.ArrBacked() && lib.Source != core.LibraryLocalFolders {
+		return a.catalog.TitlesInFilter(ctx, libraryAccessFilter(lib), keys)
+	}
+	groups := map[core.KeyKind][]core.RatingKey{}
+	for _, key := range keys {
+		groups[key.Kind()] = append(groups[key.Kind()], key)
+	}
+	out := make(map[core.RatingKey]bool, len(keys))
+	for _, group := range groups {
+		members, err := a.catalog.TitlesInFilter(ctx, libraryTitleAccessFilter(lib, group[0]), group)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(out, members)
+	}
+	return out, nil
+}
+
 // libraryRecommendationMembers implements personalize.Options.LibraryMembers:
 // catalogue, collection, and library-scoped built-in libraries scope their
 // section rows to their own titles, checked with the same indexed membership
@@ -437,7 +523,7 @@ func (a *App) libraryRecommendationMembers(ctx context.Context, id core.LibraryI
 	if err != nil {
 		return nil, 0, false, err
 	}
-	if lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
+	if lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection && lib.Source != core.LibraryLocalFolders {
 		return nil, 0, false, nil
 	}
 	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
@@ -445,6 +531,14 @@ func (a *App) libraryRecommendationMembers(ctx context.Context, id core.LibraryI
 	}
 	if core.IsBuiltinLibrary(lib.ID) && !core.HasLibraryScopedRules(lib.Rules) {
 		return nil, 0, false, nil
+	}
+	if lib.ArrBacked() || lib.Source == core.LibraryLocalFolders {
+		members, err := a.titlesInLibrary(ctx, lib, keys)
+		rev := lib.UpdatedAt.UnixNano()
+		if a.catalog != nil {
+			rev = int64(uint64(rev)*1099511628211 ^ a.catalog.WriteGeneration())
+		}
+		return members, rev, true, err
 	}
 	queryKeys := keys
 	var remapped bool
@@ -633,7 +727,9 @@ func (c *librariesConsole) handler() http.Handler {
 		}
 		media := core.MediaType(core.NormalizeRuleMediaType(string(body.MediaType)))
 		var source string
-		if body.MetadataSource == nil {
+		if _, _, plugin := core.ParsePluginMediaType(string(media)); body.CollectionID > 0 && plugin {
+			// Plugin items already carry details from their provider.
+		} else if body.MetadataSource == nil {
 			source = string(c.app.defaultMetadataSource(media))
 		} else {
 			source = *body.MetadataSource
@@ -681,11 +777,19 @@ func (c *librariesConsole) handler() http.Handler {
 				}
 			}
 		} else if body.CollectionID > 0 {
-			lib, err = c.app.libraries.CreateCollection(r.Context(), body.Name, body.CollectionID, body.MediaType, present, options...)
+			if !c.validCollectionLibraryKind(r.Context(), body.CollectionID, media) {
+				libError(w, http.StatusBadRequest, "Collection does not contain that content kind")
+				return
+			}
+			lib, err = c.app.libraries.CreateCollection(r.Context(), body.Name, body.CollectionID, media, present, options...)
 		} else {
 			lib, err = c.app.libraries.Create(r.Context(), body.Name, body.MediaType, body.Rules, body.VisibilityDefault, present, options...)
 		}
 		if err != nil {
+			if errors.Is(err, libraries.ErrSelfLibraryRule) {
+				writeSelfLibraryRuleError(w)
+				return
+			}
 			libError(w, libErrStatus(err), "Could not create the library")
 			return
 		}
@@ -709,6 +813,9 @@ func (c *librariesConsole) handler() http.Handler {
 			c.app.wakeCatalogueSync()
 		}
 		c.app.publishLibrarySections()
+		if lib.ArrBacked() {
+			c.app.catalog.QueueLibraryMembershipRefresh(lib.Sources[0])
+		}
 		libJSON(w, http.StatusCreated, c.decorate(r.Context(), lib))
 	})
 	mux.HandleFunc("POST /{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -767,6 +874,10 @@ func (c *librariesConsole) handler() http.Handler {
 		}
 		sectionsChanged := false
 		if body.CollectionID != nil {
+			if lib.IsPluginBacked() && *body.CollectionID > 0 && !c.validCollectionLibraryKind(ctx, *body.CollectionID, lib.MediaType) {
+				libError(w, http.StatusBadRequest, "Collection does not contain that content kind")
+				return
+			}
 			if err := svc.SetCollection(ctx, lib.ID, *body.CollectionID); err != nil {
 				libError(w, libErrStatus(err), "Could not update collection")
 				return
@@ -839,7 +950,7 @@ func (c *librariesConsole) handler() http.Handler {
 				libError(w, libErrStatus(err), strings.TrimPrefix(err.Error(), libraries.ErrInvalid.Error()+": "))
 				return
 			}
-			if lib.Source != core.LibraryPlugin {
+			if !lib.IsPluginBacked() {
 				eff = *body.Present
 			}
 			if err := svc.SetPresentAndOverrides(ctx, lib.ID, eff, ov); err != nil {
@@ -873,7 +984,11 @@ func (c *librariesConsole) handler() http.Handler {
 				visDefault = *body.VisibilityDefault
 			}
 			if err := svc.SetRules(ctx, lib.ID, rules, visDefault); err != nil {
-				libError(w, libErrStatus(err), "Could not save visibility rules")
+				if errors.Is(err, libraries.ErrSelfLibraryRule) {
+					writeSelfLibraryRuleError(w)
+				} else {
+					libError(w, libErrStatus(err), "Could not save visibility rules")
+				}
 				return
 			}
 			if lib.ID == core.LibraryMovies || lib.ID == core.LibraryShows {
@@ -921,6 +1036,9 @@ func (c *librariesConsole) handler() http.Handler {
 		if err := c.app.libraries.Delete(r.Context(), lib.ID); err != nil {
 			libError(w, libErrStatus(err), "Could not delete the library")
 			return
+		}
+		if lib.ArrBacked() {
+			c.app.catalog.QueueLibraryMembershipRefresh(lib.Sources[0])
 		}
 		c.app.cleanupLibraryQualityRules(lib.ID)
 		if lib.Source == core.LibraryPlugin && c.app.pluginsRT != nil && c.app.pluginsRT.pluginitems != nil {
@@ -989,16 +1107,51 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 	}
 	p := r.URL.Query()
 	limit, _ := strconv.Atoi(p.Get("limit"))
-	if lib.Source == core.LibraryPlugin {
+	if lib.IsPluginBacked() {
 		items, _, err := c.services()
 		if err != nil || items == nil {
 			libError(w, http.StatusServiceUnavailable, "Plugin items are unavailable")
 			return
 		}
-		policy, err := items.LibraryPolicy(r.Context(), lib)
+		source := lib
+		collectionID := lib.CollectionID
+		ctx := r.Context()
+		if lib.Source == core.LibraryCollection {
+			if lib.CollectionID <= 0 {
+				libJSON(w, http.StatusOK, map[string]any{"items": []kindItemDTO{}, "total": 0})
+				return
+			}
+			rec, err := items.GetKind(r.Context(), lib.PluginID, lib.KindKey)
+			if err != nil {
+				libError(w, http.StatusNotFound, "Library not found")
+				return
+			}
+			source, err = c.app.libraries.Get(r.Context(), rec.LibraryID)
+			if err != nil {
+				libError(w, http.StatusNotFound, "Library not found")
+				return
+			}
+			if parent := core.ItemRef(p.Get("parent")); parent != "" {
+				item, _, err := items.GetByRef(r.Context(), parent)
+				if err != nil || !c.collectionContainsPluginItem(r.Context(), lib, item.Key) {
+					libError(w, http.StatusNotFound, "Item not found")
+					return
+				}
+				collectionID = 0
+			}
+		}
+		policy, err := items.LibraryPolicy(r.Context(), source)
 		if err != nil {
 			libError(w, 400, "Invalid filter")
 			return
+		}
+		var scopePolicy *libraryfilter.Filter
+		if lib.Source == core.LibraryCollection {
+			scopePolicy, err = items.CompilePolicy(ctx, source.ID, lib.Rules, lib.VisibilityDefault)
+			if err != nil {
+				libError(w, 400, "Invalid filter")
+				return
+			}
 		}
 		hidden := false
 		if mode := p.Get("ruleVisibility"); mode != "" {
@@ -1007,7 +1160,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 				libError(w, 400, "Invalid filter")
 				return
 			}
-			policy, err = items.PreviewPolicy(r.Context(), lib, specs, p.Get("ruleFallback"))
+			policy, err = items.PreviewPolicy(r.Context(), source, specs, p.Get("ruleFallback"))
 			if err != nil {
 				libError(w, 400, "Invalid filter")
 				return
@@ -1015,7 +1168,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 			hidden = mode == "hidden"
 		}
 		catalogueLoading, catalogueFailed := false, false
-		if p.Get("ruleVisibility") == "" && p.Get("cursor") == "" && c.app.pluginsRT != nil && c.app.pluginsRT.mgr != nil && lib.PluginID != "" {
+		if lib.Source == core.LibraryPlugin && p.Get("ruleVisibility") == "" && p.Get("cursor") == "" && c.app.pluginsRT != nil && c.app.pluginsRT.mgr != nil && lib.PluginID != "" {
 			catalogueLoading, catalogueFailed = c.app.pluginsRT.mgr.PrepareLibraryCatalogues(r.Context(), lib)
 		}
 		facets := parseFacets(r)
@@ -1030,7 +1183,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 				policy = policy.ForSearch()
 			}
 			page, err := items.Search(r.Context(), pluginitems.SearchQuery{
-				Policy: policy, Hidden: hidden, LibraryID: lib.ID, Query: q, Level: p.Get("level"), Facets: facets, Limit: limit,
+				Policy: policy, Hidden: hidden, LibraryID: source.ID, CollectionID: collectionID, ScopePolicy: scopePolicy, Query: q, Level: p.Get("level"), Facets: facets, Limit: limit,
 			})
 			if err != nil {
 				libError(w, http.StatusInternalServerError, "Search failed")
@@ -1044,7 +1197,9 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 		}
 		page, err := items.Browse(r.Context(), pluginitems.BrowseQuery{
 			Policy: policy, Hidden: hidden,
-			LibraryID: lib.ID,
+			LibraryID:    source.ID,
+			CollectionID: collectionID, ScopePolicy: scopePolicy,
+			AnyLevel:  lib.Source == core.LibraryCollection && p.Get("level") == "",
 			ParentRef: core.ItemRef(p.Get("parent")),
 			Level:     p.Get("level"),
 			Sort:      p.Get("sort"),
@@ -1061,7 +1216,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 			"items": kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
 			"catalogueLoading": catalogueLoading, "catalogueFailed": catalogueFailed,
 		}
-		if p.Get("ruleVisibility") == "" && p.Get("parent") == "" && len(facets) > 0 && c.app.pluginsRT != nil && c.app.pluginsRT.kindCatalog != nil {
+		if lib.Source == core.LibraryPlugin && p.Get("ruleVisibility") == "" && p.Get("parent") == "" && len(facets) > 0 && c.app.pluginsRT != nil && c.app.pluginsRT.kindCatalog != nil {
 			if c.app.pluginsRT.kindCatalog.MaybeExpand(r.Context(), lib, frontend.ItemQuery{Filter: core.Filter{Facets: facets}}) {
 				out["expanding"] = true
 			}
@@ -1096,40 +1251,121 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 }
 
 // collectionSourceDTO is one collection the New library picker can bind a
-// library to: its public id, name and the media type its members are.
+// library to: its public id, name, declared mediaType, and the registered
+// content kinds actually present in it.
 type collectionSourceDTO struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	MediaType string `json:"mediaType"`
-	ItemCount int    `json:"itemCount"`
-	BuiltIn   bool   `json:"builtIn,omitempty"`
+	ID         int64            `json:"id"`
+	Name       string           `json:"name"`
+	MediaType  string           `json:"mediaType"`
+	MediaTypes []core.MediaType `json:"mediaTypes"`
+	ItemCount  int              `json:"itemCount"`
+	BuiltIn    bool             `json:"builtIn,omitempty"`
+}
+
+func (c *librariesConsole) validCollectionLibraryKind(ctx context.Context, collectionID int64, media core.MediaType) bool {
+	if c.app.collections == nil {
+		return libraries.SupportsCatalogueKind(media)
+	}
+	sp, err := c.app.collections.GetSpec(ctx, strconv.FormatInt(collectionID, 10))
+	if err != nil || sp.OwnerUserID != 0 {
+		return false
+	}
+	if libraries.SupportsCatalogueKind(media) && string(media) == sp.MediaType {
+		return true
+	}
+	types, err := c.collectionMemberTypes(ctx, []int64{collectionID})
+	return err == nil && slices.Contains(types[collectionID], media)
+}
+
+func (c *librariesConsole) collectionMemberTypes(ctx context.Context, specIDs []int64) (map[int64][]core.MediaType, error) {
+	out := make(map[int64][]core.MediaType)
+	if c.app.catalog != nil {
+		var err error
+		out, err = c.app.catalog.SharedCollectionMemberTypes(ctx, specIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	items := c.app.pluginItemsStore()
+	if items == nil {
+		return out, nil
+	}
+	kinds, err := items.CollectionKindLibraries(ctx, specIDs)
+	if err != nil {
+		return nil, err
+	}
+	listed, err := c.app.libraries.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[core.LibraryID]core.MediaType)
+	for _, library := range listed {
+		if library.Source == core.LibraryPlugin {
+			byID[library.ID] = library.ContentKind()
+		}
+	}
+	for id, libraries := range kinds {
+		for _, library := range libraries {
+			if kind := byID[library]; kind != "" && !slices.Contains(out[id], kind) {
+				out[id] = append(out[id], kind)
+			}
+		}
+	}
+	return out, nil
 }
 
 // handleCollectionSources lists the owner's collections for the "From a
-// collection" step. It reads the stored specifications and their counts,
-// never the members, so the list is one indexed read whatever their size.
+// collection" step together with the registered content kinds supported by
+// collection libraries.
 func (c *librariesConsole) handleCollectionSources(w http.ResponseWriter, r *http.Request) {
+	kinds := libraries.CatalogueKinds()
 	if c.app.collections == nil {
-		libJSON(w, http.StatusOK, map[string]any{"collections": []collectionSourceDTO{}})
+		libJSON(w, http.StatusOK, map[string]any{"collections": []collectionSourceDTO{}, "kinds": kinds})
 		return
 	}
-	specs, err := c.app.collections.ListSpecs(r.Context())
+	specs, err := c.app.collections.ListSpecsLight(r.Context())
 	if err != nil {
 		libError(w, libErrStatus(err), "Could not list collections")
 		return
 	}
+	var ids []int64
+	for _, sp := range specs {
+		if id, err := strconv.ParseInt(sp.ID, 10, 64); err == nil && id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	memberTypes, err := c.collectionMemberTypes(r.Context(), ids)
+	if err != nil {
+		libError(w, libErrStatus(err), "Could not list collections")
+		return
+	}
+	if listed, err := c.app.libraries.List(r.Context()); err == nil {
+		for _, lib := range listed {
+			if lib.Source == core.LibraryPlugin && c.app.isPluginLibraryActiveForCollections(r.Context(), lib) {
+				kinds = append(kinds, libraries.CatalogueKind{Key: lib.ContentKind(), Label: lib.Name})
+			}
+		}
+	}
 	out := make([]collectionSourceDTO, 0, len(specs))
 	for _, sp := range specs {
 		id, err := strconv.ParseInt(sp.ID, 10, 64)
-		if err != nil || id <= 0 {
+		if err != nil || id <= 0 || sp.OwnerUserID != 0 {
 			// A built-in collection is addressed by slug and cannot back a
 			// typed library; leave it out of the picker.
 			continue
 		}
-		mt := sp.MediaType
-		out = append(out, collectionSourceDTO{ID: id, Name: sp.Name, MediaType: mt, ItemCount: sp.ItemCount, BuiltIn: sp.BuiltIn})
+		mediaTypes := make([]core.MediaType, 0)
+		for _, kind := range kinds {
+			if slices.Contains(memberTypes[id], kind.Key) || (libraries.SupportsCatalogueKind(kind.Key) && sp.MediaType == string(kind.Key)) {
+				mediaTypes = append(mediaTypes, kind.Key)
+			}
+		}
+		out = append(out, collectionSourceDTO{
+			ID: id, Name: sp.Name, MediaType: sp.MediaType, MediaTypes: mediaTypes,
+			ItemCount: sp.ItemCount, BuiltIn: sp.BuiltIn,
+		})
 	}
-	libJSON(w, http.StatusOK, map[string]any{"collections": out})
+	libJSON(w, http.StatusOK, map[string]any{"collections": out, "kinds": kinds})
 }
 
 func (c *librariesConsole) handleFacets(w http.ResponseWriter, r *http.Request) {
@@ -1205,8 +1441,16 @@ func (c *librariesConsole) handleFacets(w http.ResponseWriter, r *http.Request) 
 	libJSON(w, http.StatusOK, map[string]any{"field": field, "values": values})
 }
 
+func (c *librariesConsole) collectionContainsPluginItem(ctx context.Context, lib core.Library, key core.RatingKey) bool {
+	if lib.Source != core.LibraryCollection {
+		return false
+	}
+	members, err := c.app.pluginTitlesInLibrary(ctx, lib, []core.RatingKey{key}, true)
+	return err == nil && members[key]
+}
+
 func (c *librariesConsole) itemRef(w http.ResponseWriter, r *http.Request, lib core.Library) (core.ItemRef, *pluginitems.Service, bool) {
-	if lib.Source != core.LibraryPlugin {
+	if !lib.IsPluginBacked() {
 		libError(w, http.StatusNotFound, "Only plugin libraries have plugin items")
 		return "", nil, false
 	}
@@ -1220,10 +1464,10 @@ func (c *librariesConsole) itemRef(w http.ResponseWriter, r *http.Request, lib c
 		libError(w, http.StatusServiceUnavailable, "Plugin items are unavailable")
 		return "", nil, false
 	}
-	if _, libID, err := items.GetByRef(r.Context(), ref); err != nil {
+	if item, libID, err := items.GetByRef(r.Context(), ref); err != nil {
 		libError(w, http.StatusNotFound, "Item not found")
 		return "", nil, false
-	} else if libID != lib.ID {
+	} else if libID != lib.ID && !c.collectionContainsPluginItem(r.Context(), lib, item.Key) {
 		libError(w, http.StatusNotFound, "Item not found")
 		return "", nil, false
 	}
@@ -1251,7 +1495,7 @@ func (c *librariesConsole) handleItem(w http.ResponseWriter, r *http.Request) {
 		"children": kindDTOs(children.Items),
 		"matches":  matches,
 	}
-	if rec, err := items.GetKindByLibrary(ctx, lib.ID); err == nil {
+	if rec, err := items.GetKind(ctx, lib.PluginID, lib.KindKey); err == nil {
 		out["kind"] = rec.Decl
 	}
 	if src, found, err := items.GetResolution(ctx, ref); item.Unavailable == nil && err == nil && found {
@@ -1830,7 +2074,7 @@ type setupStepDTO struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-func (c *librariesConsole) setupFor(ctx context.Context, pluginID string) (map[string]any, error) {
+func (c *librariesConsole) setupFor(ctx context.Context, pluginID, locale string) (map[string]any, error) {
 	mgr := c.app.pluginsRT.mgr
 	rec, err := mgr.Get(ctx, pluginID)
 	if err != nil {
@@ -1851,7 +2095,7 @@ func (c *librariesConsole) setupFor(ctx context.Context, pluginID string) (map[s
 		if !ok {
 			return v
 		}
-		if got, ok := mgr.ResolveText(ctx, pluginID, key, "en"); ok && strings.TrimSpace(got) != "" {
+		if got, ok := mgr.ResolveText(ctx, pluginID, key, locale); ok && strings.TrimSpace(got) != "" {
 			return got
 		}
 		return key
@@ -1866,8 +2110,18 @@ func (c *librariesConsole) setupFor(ctx context.Context, pluginID string) (map[s
 				status = plugins.SetupPending
 			}
 			s.Label, s.Hint = resolveText(s.Label), resolveText(s.Hint)
+			s.Title, s.Body = resolveText(s.Title), strings.Join(strings.Fields(resolveText(s.Body)), " ")
+			s.ActionLabel, s.LinkLabel = resolveText(s.ActionLabel), resolveText(s.LinkLabel)
+			s.TestLabel, s.ContinueLabel, s.SkipLabel = resolveText(s.TestLabel), resolveText(s.ContinueLabel), resolveText(s.SkipLabel)
+			if s.FieldHelp != nil {
+				help := make(map[string]string, len(s.FieldHelp))
+				for key, value := range s.FieldHelp {
+					help[key] = resolveText(value)
+				}
+				s.FieldHelp = help
+			}
 			steps = append(steps, setupStepDTO{SetupStep: s, Status: status, Detail: st.Detail})
-			if s.Required && status != plugins.SetupOK && status != plugins.SetupSkipped {
+			if s.Required && !s.Optional && status != plugins.SetupOK && status != plugins.SetupSkipped {
 				blockers = append(blockers, s.Key)
 			}
 		}
@@ -1875,6 +2129,10 @@ func (c *librariesConsole) setupFor(ctx context.Context, pluginID string) (map[s
 	settings, schema, err := mgr.GetSettings(ctx, pluginID)
 	if err != nil {
 		return nil, err
+	}
+	locks := rec.Manifest.SetupSettingLocks()
+	for key := range locks {
+		delete(settings, key)
 	}
 	kinds := []plugins.MediaKindMeta{}
 	libraries := []libraryDTO{}
@@ -1899,7 +2157,7 @@ func (c *librariesConsole) setupFor(ctx context.Context, pluginID string) (map[s
 	}
 	return map[string]any{
 		"pluginId": pluginID, "pluginName": rec.Name, "steps": steps,
-		"blockers": blockers, "settings": settings, "schema": json.RawMessage(schema),
+		"blockers": blockers, "settings": settings, "schema": json.RawMessage(schema), "settingLocks": locks,
 		"kinds": kinds, "libraries": libraries,
 	}, nil
 }
@@ -1909,7 +2167,7 @@ func (c *librariesConsole) writeSetup(w http.ResponseWriter, r *http.Request, li
 		libError(w, http.StatusNotFound, "This library has no plugin setup")
 		return
 	}
-	out, err := c.setupFor(r.Context(), lib.PluginID)
+	out, err := c.setupFor(r.Context(), lib.PluginID, r.URL.Query().Get("locale"))
 	if err != nil {
 		libError(w, http.StatusNotFound, "Plugin not found")
 		return
@@ -2028,7 +2286,7 @@ func (c *librariesConsole) setupHandler() http.Handler {
 			c.app.pluginsRT.kindCatalog.RefreshPlugin(ctx, rec)
 		}
 		c.app.publishLibrarySections()
-		out, err := c.setupFor(ctx, pluginID)
+		out, err := c.setupFor(ctx, pluginID, r.URL.Query().Get("locale"))
 		if err != nil {
 			libError(w, http.StatusNotFound, "Plugin not found")
 			return
@@ -2039,7 +2297,7 @@ func (c *librariesConsole) setupHandler() http.Handler {
 		if !guard(w) {
 			return
 		}
-		out, err := c.setupFor(r.Context(), r.PathValue("plugin"))
+		out, err := c.setupFor(r.Context(), r.PathValue("plugin"), r.URL.Query().Get("locale"))
 		if err != nil {
 			libError(w, http.StatusNotFound, "Plugin not found")
 			return
@@ -2054,7 +2312,7 @@ func (c *librariesConsole) setupHandler() http.Handler {
 		if !decodeLibBody(w, r, &values) {
 			return
 		}
-		fieldErrors, err := c.app.pluginsRT.mgr.Configure(r.Context(), r.PathValue("plugin"), values)
+		fieldErrors, err := c.app.pluginsRT.mgr.ConfigureSetupStep(r.Context(), r.PathValue("plugin"), r.URL.Query().Get("step"), values)
 		if err != nil {
 			libError(w, http.StatusBadRequest, "Could not save these settings")
 			return
@@ -2081,6 +2339,20 @@ func (c *librariesConsole) setupHandler() http.Handler {
 			return
 		}
 		libJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /{plugin}/{step}/action", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w) {
+			return
+		}
+		result, err := c.app.pluginsRT.mgr.RunSetupAction(r.Context(), r.PathValue("plugin"), r.PathValue("step"), r.URL.Query().Get("locale"))
+		if err != nil {
+			if result.Detail == "" {
+				result.Detail = "The action did not work"
+			}
+			libError(w, http.StatusBadRequest, result.Detail)
+			return
+		}
+		libJSON(w, http.StatusOK, result)
 	})
 	return mux
 }

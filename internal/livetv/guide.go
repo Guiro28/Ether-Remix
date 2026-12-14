@@ -18,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -443,13 +444,13 @@ func (s *Service) GuideChannels(ctx context.Context, q, source string, limit int
 	for _, w := range words {
 		args = append(args, w)
 		p := fmt.Sprintf("?%d", len(args))
-		match += ` AND (` + store.Contains(d, "lower(g.name)", p) + ` OR ` + store.Contains(d, "lower(g.guide_id)", p) + ` OR ` + store.Contains(d, "lower(g.names)", p) + `)`
+		match += ` AND (` + store.FoldContainsExpr(d, "g.name", w, p) + ` OR ` + store.FoldContainsExpr(d, "g.guide_id", w, p) + ` OR ` + store.FoldContainsExpr(d, "g.names", w, p) + `)`
 	}
 	rows, err := s.o.DB.QueryContext(ctx, guideChannelsCTE+`SELECT source_id, guide_id, name, logo, ahead, until_ms FROM (
 		SELECT g.source_id, g.guide_id, g.name, g.logo,
 			(SELECT COUNT(*) FROM livetv_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id AND p.end_ms>?1) AS ahead,
 			(SELECT MAX(end_ms) FROM livetv_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id) AS until_ms,
-			CASE WHEN lower(g.guide_id)=?3 OR lower(g.name)=?3 THEN 1 ELSE 0 END AS exact,
+			CASE WHEN `+store.FoldEqExpr(d, "g.guide_id", q, "?3")+` OR `+store.FoldEqExpr(d, "g.name", q, "?3")+` THEN 1 ELSE 0 END AS exact,
 			lower(g.name) AS sort_name
 		FROM gc g
 		WHERE (?2='' OR g.source_id=?2)`+match+`) m
@@ -1355,7 +1356,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		at := s.o.Now().UTC().Format(time.RFC3339Nano)
 		msg := err.Error()
 		if len(msg) > 500 {
-			msg = msg[:500]
+			msg = textclip.Bytes(msg, 500)
 		}
 		q := `UPDATE livetv_sources SET data=json_set(data,'$.lastError',?,'$.lastErrorAt',?,'$.refreshFailures',COALESCE(json_extract(data,'$.refreshFailures'),0)+1) WHERE id=?`
 		if store.DialectOf(s.o.DB) == store.Postgres {

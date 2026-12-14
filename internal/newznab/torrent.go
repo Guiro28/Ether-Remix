@@ -128,6 +128,9 @@ func ParseTorrent(data []byte) (TorrentMeta, error) {
 		start := d.pos
 		switch string(key) {
 		case "info":
+			if d.peek() != 'd' {
+				return TorrentMeta{}, errNotTorrent
+			}
 			if err := d.skip(0); err != nil {
 				return TorrentMeta{}, err
 			}
@@ -548,6 +551,7 @@ func (c *Client) resolveTorrentCached(ctx context.Context, r core.Release) (out 
 }
 
 func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Release, bool, error) {
+	ctx = withPaceGrab(ctx)
 	if cfg := c.Config(); cfg.UsesBackend() {
 		b, err := c.backend()
 		if err != nil {
@@ -564,15 +568,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		}
 		fetchRel := r
 		if fetchRel.NZBURL != "" {
-			target := fetchRel.NZBURL
-			if !strings.Contains(target, "://") {
-				resolved, rerr := c.resolveLink(target)
-				if rerr != nil {
-					return r, false, rerr
-				}
-				target = resolved
-			}
-			authURL, aerr := c.authenticateLink(target)
+			authURL, aerr := c.resolveAuthenticatedLink(fetchRel.NZBURL)
 			if aerr != nil {
 				return r, false, aerr
 			}
@@ -594,11 +590,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 	if r.NZBURL == "" {
 		return r, false, fmt.Errorf("newznab: torrent %q has no info hash, magnet or download URL: %w", r.Name, core.ErrReleaseRejected)
 	}
-	rawURL, err := c.resolveLink(r.NZBURL)
-	if err != nil {
-		return r, false, err
-	}
-	rawURL, err = c.authenticateLink(rawURL)
+	rawURL, err := c.resolveAuthenticatedLink(r.NZBURL)
 	if err != nil {
 		return r, false, err
 	}
@@ -674,10 +666,11 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		}
 		return r, true, fmt.Errorf("newznab: torrent %q redirected to a magnet without an info hash: %w", r.Name, core.ErrReleaseRejected)
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
+	retryAfter := c.observeRateHeaders(hctx, resp)
+	if rateLimitedHTTP(resp, c.now()) {
 		// Honor the throttle like API requests do, so the next play does
 		// not immediately hit the throttled indexer again.
-		return r, true, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), rateLimitResponse(resp, c.now()))
+		return r, true, c.recordRateLimit(hctx, retryAfter, rateLimitResponse(resp, c.now()))
 	}
 	decoded, derr := decodeBody(resp)
 	if derr != nil {
@@ -691,7 +684,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		return r, true, fmt.Errorf("newznab: torrent exceeds %d bytes", maxTorrentBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return r, true, c.torrentResponseError(hctx, resp, body)
+		return r, true, c.torrentResponseError(hctx, resp, body, retryAfter)
 	}
 	if trimmed := bytes.TrimSpace(body); bytes.HasPrefix(bytes.ToLower(trimmed), []byte("magnet:")) {
 		if h := InfoHashFromMagnet(string(trimmed)); h != "" {
@@ -706,7 +699,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 	}
 	meta, err := ParseTorrent(body)
 	if err != nil {
-		if apiErr := c.torrentResponseError(hctx, resp, body); apiErr != nil {
+		if apiErr := c.torrentResponseError(hctx, resp, body, retryAfter); apiErr != nil {
 			return r, true, apiErr
 		}
 		return r, true, fmt.Errorf("newznab: torrent %q: %w", r.Name, err)
@@ -727,12 +720,12 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 	return r, true, nil
 }
 
-func (c *Client) torrentResponseError(ctx context.Context, resp *http.Response, body []byte) error {
+func (c *Client) torrentResponseError(ctx context.Context, resp *http.Response, body []byte, retryAfter string) error {
 	if _, err := parseFeed(body, c.Name()); err != nil {
 		var ae *APIError
 		if errors.As(err, &ae) {
 			if ae.Budget {
-				return c.recordRateLimit(ctx, resp.Header.Get("Retry-After"), ae)
+				return c.recordRateLimit(ctx, retryAfter, ae)
 			}
 			return ae
 		}
@@ -754,5 +747,5 @@ func (m *Manager) ResolveTorrent(ctx context.Context, r core.Release) (core.Rele
 		return r, err
 	}
 	out, _, err := cl.resolveTorrentCached(ctx, r)
-	return out, err
+	return out, namedBudgetError(err, cl.Config().Name)
 }

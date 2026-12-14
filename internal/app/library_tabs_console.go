@@ -176,6 +176,9 @@ func (c *librariesConsole) defaultTabsForLibrary(ctx context.Context, lib core.L
 			return out
 		}
 	}
+	if lib.Source == core.LibraryLocalFolders {
+		return core.DefaultLocalFoldersTabs()
+	}
 	return core.DefaultCatalogueTabs()
 }
 
@@ -741,7 +744,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 				}
 				needle := strings.ToLower(query)
 				for _, sp := range specs {
-					if lib.MediaType != "" && sp.MediaType != "" && sp.MediaType != "mixed" && sp.MediaType != string(lib.MediaType) {
+					if !sp.ContainsLibrary(lib) {
 						continue
 					}
 					if needle != "" && !strings.Contains(strings.ToLower(sp.Name), needle) {

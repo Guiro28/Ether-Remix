@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -121,9 +120,11 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		Coordination:        a.sessionCoordination,
 		OnProfileDiagnostic: scorecardProfileDiagnostic(a),
 		DB:                  a.db, Cluster: a.clusterNode(), Live: live,
-		Logger:         a.log.With("component", "sessions"),
-		Downloads:      a.downloadRemuxer,
-		DecisionTraces: a.resolver,
+		Logger:               a.log.With("component", "sessions"),
+		Downloads:            a.downloadRemuxer,
+		DecisionTraces:       a.resolver,
+		LookupVersionRelease: (surfaceEditions{app: a}).LookupReleaseChoice,
+		ProjectVersionSlots:  (surfaceEditions{app: a}).VersionSlots,
 		Variants: func(ctx context.Context, v *core.Viewer, t *core.Title, caps core.ClientCaps) ([]core.ReleaseVariant, error) {
 			if a.resolver == nil {
 				return nil, core.ErrNotAvailable
@@ -145,15 +146,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			if a.trackprefs == nil {
 				return opts, nil
 			}
-			scope := trackprefs.Scope{Device: device.ID}
-			if title.ShowKey != 0 {
-				scope.Series = strconv.FormatInt(int64(title.ShowKey), 10)
-			} else if title.Key.Kind() == core.KindEpisode || title.Key.Kind() == core.KindSeason || title.Key.Kind() == core.KindShow {
-				scope.Series = strconv.FormatInt(int64(core.ShowKey(title.Key.TMDB())), 10)
-			}
-			if section, ok := visibility.SectionFor(title.Type); ok {
-				scope.Library = strconv.Itoa(section)
-			}
+			scope := playbackTrackScope(device.ID, title, visibility.SectionFor)
 			rules, _, err := a.trackprefs.ScopedRules(ctx, viewer.ID, scope)
 			if err != nil {
 				return opts, err
@@ -166,9 +159,16 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		Lookup: func(ctx context.Context, v *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
 			return a.admissionSessionTitle(ctx, v, key, visibility, false)
 		},
+		StoredTitle: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+			if a.isPersonalLocalKey(key) {
+				return a.personalStoredTitle(ctx, key)
+			}
+			return a.catalog.StoredTitle(ctx, key)
+		},
 		CurrentMediaLookup: func(ctx context.Context, v *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
 			return a.librarySessionTitle(ctx, v, key, visibility, true, true)
 		},
+		IsKindKey:    a.isKindPlaybackKey,
 		KindSource:   a.kindSourceFunc(),
 		KindVersions: a.pluginKindVersions,
 		KindRememberedRelease: func(userID int64, key core.RatingKey) string {
@@ -184,6 +184,8 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			return a.admissionSessionTitle(ctx, v, key, visibility, true)
 		},
 		Playback: playback, Transcoder: tc, Progress: a.state, SourceHistory: a.state,
+		HasPlaybackPin:       a.catalog.HasPlaybackPin,
+		ArrLibraryDownloaded: a.catalog.ArrLibraryDownloaded,
 		ActiveViewer: func(ctx context.Context, id int64) (*core.Viewer, error) {
 			v, err := a.users.ActiveUser(ctx, id)
 			if err != nil || v == nil {
@@ -342,6 +344,10 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 		}
 		return a.pluginPlayableTitle(ctx, a.pluginsRT.kindCatalog, v, key)
 	}
+	if a.isPersonalLocalKey(key) {
+		title, _, _, err := a.personalPlayableTitle(ctx, v, key, retained)
+		return title, err
+	}
 	if a.libraries == nil || (a.spikeLibrary != nil && key.Kind() == core.KindLocal) {
 		return a.sessionTitle(ctx, v, key, visibility, cached)
 	}
@@ -369,20 +375,10 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 		if lib.MediaType != "" && string(lib.MediaType) != titleMedia(title) {
 			continue
 		}
-		published := false
-		for protocol := range libraryPresentations {
-			if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
-				continue
-			}
-			if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
-				published = true
-				break
-			}
-		}
-		if !published {
+		if !publishedFor(lib, core.Protocol(core.LiveApp(ctx))) || (lib.Source == core.LibraryCollection && lib.CollectionID <= 0) {
 			continue
 		}
-		ok, err := a.catalog.TitleInFilter(core.WithCatalogViewer(ctx, v), libraryAccessFilter(lib), libraryProfileKey(title))
+		ok, err := a.libraryContainsTitle(ctx, v, lib, title)
 		if err != nil {
 			return nil, err
 		}

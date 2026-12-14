@@ -24,6 +24,7 @@ import (
 
 // Source has no protocol server or protocol wire model dependencies.
 type Source struct {
+	Keep                 func(context.Context, core.RatingKey) bool
 	OwnerEnabled         func() bool
 	PosterGen            func() uint64
 	OwnerDir             string
@@ -42,7 +43,7 @@ type Source struct {
 		PermittedChannels(context.Context, *core.User, []string) (map[string]livetv.Channel, error)
 	}
 	Discovery        *frontend.DiscoveryFeatures
-	Images           *RemoteCache
+	Images           frontend.ArtworkImageCache
 	ImageURL         core.ImageURLFunc
 	Palettes         *PaletteCache
 	Now              func() time.Time
@@ -52,6 +53,8 @@ type Source struct {
 	meta             *MetadataQueue
 	VirtualSeason    func(context.Context, *core.User, core.RatingKey) (*core.Title, error)
 	PluginItem       func(context.Context, *core.User, core.Device, core.RatingKey) (*core.Title, []frontend.Image, error)
+	PersonalItem     func(context.Context, *core.User, core.Device, core.RatingKey) (*core.Title, error)
+	PersonalPoster   func(context.Context, *core.User, int64) ([]byte, string, error)
 	LibraryLiveThumb func(context.Context, *core.Viewer, string, string) (string, error)
 	// PluginImage authorizes a plugin-named image (frontend.PluginImagePrefix)
 	// for viewer and returns the upstream URL to fetch.
@@ -69,6 +72,10 @@ type Source struct {
 	}
 }
 type artworkVirtualSeasonKey struct{}
+
+func (a Source) isPersonalKey(key core.RatingKey) bool {
+	return a.PersonalItem != nil && key.IsLocalPersonalKey()
+}
 
 func (a Source) now() time.Time {
 	if a.Now != nil {
@@ -171,14 +178,13 @@ type frontendArtworkEntry struct {
 	discovery                     bool
 	remotePath                    string
 	immutable                     bool
-	channel                       bool
+	channel                       *livetv.Channel
 	programmePath, programmeTitle string
-	channelLogo                   string
-	channelSourceID               string
-	channelNumber, channelName    string
+	programme                     *livetv.Programme
 	ultra                         *Palette
 	virtualSeason                 *core.Title
 	generated                     *artwork.TitlePoster
+	personalFileID                int64
 }
 
 // Absolute artwork paths are passed to the guarded URL image store by remote.
@@ -287,10 +293,13 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 		if err != nil {
 			return nil, false, err
 		}
-		return []frontendArtworkEntry{{image: a.ChannelImage(req.Viewer, channel), channel: true, channelLogo: channel.Logo, channelSourceID: channel.SourceID, channelNumber: channel.Number, channelName: channel.Name}}, true, nil
+		return []frontendArtworkEntry{{image: a.ChannelImage(req.Viewer, channel), channel: &channel}}, true, nil
 	}
 	if req.Item.IsPluginKey() {
 		return s.pluginEntries(ctx, req)
+	}
+	if s.isPersonalKey(req.Item) {
+		return s.personalEntries(ctx, req)
 	}
 	var title *core.Title
 	var virtualSeason *core.Title
@@ -535,6 +544,85 @@ func firstNonEmptyPath(paths ...string) string {
 		}
 	}
 	return ""
+}
+
+func (a Source) personalEntries(ctx context.Context, req frontend.ArtworkRequest) ([]frontendArtworkEntry, bool, error) {
+	if a.PersonalItem == nil {
+		return nil, false, core.ErrNotFound
+	}
+	title, ok := frontend.ArtworkTitle(ctx, req.Item)
+	if !ok || title == nil {
+		var err error
+		title, err = a.PersonalItem(ctx, req.Viewer, req.Device, req.Item)
+		if err != nil || title == nil || title.Key != req.Item {
+			if err == nil {
+				err = core.ErrNotFound
+			}
+			return nil, false, err
+		}
+	}
+	var entries []frontendArtworkEntry
+	posterGen := a.PosterGeneration()
+	add := func(kind, source string, entry frontendArtworkEntry) {
+		if !frontend.ArtworkKindWanted(ctx, kind) {
+			return
+		}
+		if posterGen > 0 && entry.ownerKind != "" {
+			source += "\x00pgen:" + strconv.FormatUint(posterGen, 10)
+		}
+		identityReq := req
+		if a.LandscapeThumb {
+			viewer := *req.Viewer
+			viewer.ID = 0
+			identityReq.Viewer = &viewer
+		}
+		ref := artworkReference(identityReq, kind, source)
+		entry.image = frontend.Image{
+			Kind:    kind,
+			Path:    ref,
+			Tag:     ref,
+			Subject: entry.subject,
+		}
+		entries = append(entries, entry)
+	}
+	fileID, isFile := req.Item.LocalFileID()
+	stamp := strings.TrimSpace(title.PosterPath)
+	if isFile && stamp == "" {
+		stamp = fmt.Sprintf("%s%d", frontend.PersonalPosterPrefix, fileID)
+	}
+	for _, item := range []struct{ kind, element string }{
+		{frontend.ImagePoster, "poster"},
+		{frontend.ImageThumb, "thumb"},
+		{frontend.ImageBackdrop, "art"},
+	} {
+		if !frontend.ArtworkKindWanted(ctx, item.kind) {
+			continue
+		}
+		ownerKind := item.kind
+		if ownerKind == frontend.ImageThumb {
+			ownerKind = frontend.ImagePoster
+		}
+		if _, ownerStamp := a.ownerImage(ctx, req.Item, ownerKind); ownerStamp != "" {
+			add(item.kind, ownerStamp, frontendArtworkEntry{ownerKind: ownerKind})
+			continue
+		}
+		if isFile {
+			if item.kind == frontend.ImagePoster || item.kind == frontend.ImageThumb {
+				add(item.kind, "personal\x00"+item.element+"\x00"+stamp, frontendArtworkEntry{personalFileID: fileID})
+			}
+			continue
+		}
+		if a.LandscapeThumb && item.kind == frontend.ImageThumb {
+			continue
+		}
+		if p, ok := a.generatedPoster(title, nil, item.kind); ok {
+			add(item.kind, "generated\x00"+p.Stamp(), frontendArtworkEntry{generated: &p})
+		}
+	}
+	if isFile && frontend.ArtworkKindWanted(ctx, frontend.ImageStill) {
+		add(frontend.ImageStill, "personal\x00still\x00"+stamp, frontendArtworkEntry{personalFileID: fileID})
+	}
+	return entries, true, nil
 }
 
 func (a Source) pluginEntries(ctx context.Context, req frontend.ArtworkRequest) ([]frontendArtworkEntry, bool, error) {
@@ -786,7 +874,7 @@ func (a Source) ListPage(ctx context.Context, viewer *core.Viewer, device core.D
 	}
 	var catalogTitles []core.Title
 	for i := range titles {
-		if !titles[i].Key.IsPluginKey() {
+		if !titles[i].Key.IsPluginKey() && !a.isPersonalKey(titles[i].Key) {
 			catalogTitles = append(catalogTitles, titles[i])
 		}
 	}
@@ -1030,7 +1118,7 @@ func fallbackParents(ctx context.Context, titles []core.Title) []core.RatingKey 
 	var out []core.RatingKey
 	for i := range titles {
 		t := &titles[i]
-		if t.Key.IsPluginKey() || (t.Type != core.TypeEpisode && t.Type != core.TypeSeason) {
+		if !t.Key.IsTitleKey() || (t.Type != core.TypeEpisode && t.Type != core.TypeSeason) {
 			continue
 		}
 		ownPoster := t.PosterPath != "" || (t.Type == core.TypeEpisode && t.StillPath != "")
@@ -1044,7 +1132,7 @@ func fallbackParents(ctx context.Context, titles []core.Title) []core.RatingKey 
 				pk = pk.Parent()
 			}
 		}
-		if pk != 0 && !pk.IsPluginKey() {
+		if pk != 0 && pk.IsTitleKey() {
 			out = append(out, pk)
 		}
 	}

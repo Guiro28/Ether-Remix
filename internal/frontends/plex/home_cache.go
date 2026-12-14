@@ -2,7 +2,6 @@ package plex
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -111,6 +110,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	r = frontend.PSEListRequest(r) // PSE-HOOK: listes légères, base seule — voir docs/pse/FORK.fr.md
 	ctx := r.Context()
 	pr := FromContext(ctx)
+	w.Header().Add("Vary", "X-Plex-Language, X-Plex-Accept-Language, Accept-Language")
 	head := r.Method == http.MethodHead
 	uncached := func() {
 		if head {
@@ -192,7 +192,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	s.writeBody(w, r, http.StatusOK, body, gz, b.mc.Offset, b.mc.TotalSize)
-	impressions := s.impressionHubs(pr, b.mc.Hub, b.served)
+	impressions := s.impressionHubs(ctx, pr, b.mc.Hub, b.served)
 	s.recordCompactImpressions(pr, s.hubContext(pr, b.section), impressions)
 	warm, _ := firstBrowseWarmKey(b.mc.Hub)
 	s.warmKey(ctx, pr, warm)
@@ -272,7 +272,7 @@ func (s *Server) writeHomeBuild(w http.ResponseWriter, r *http.Request, b homeBu
 	}
 	pr := FromContext(r.Context())
 	s.write(w, r, b.mc)
-	s.recordImpressions(pr, s.hubContext(pr, b.section), b.mc.Hub, b.served)
+	s.recordImpressions(r.Context(), pr, s.hubContext(pr, b.section), b.mc.Hub, b.served)
 	s.warmBrowseLink(r.Context(), pr, b.mc.Hub)
 }
 
@@ -311,9 +311,12 @@ func (s *Server) homeKey(route string, r *http.Request, pr *Request) string {
 	for _, part := range []string{route, strconv.FormatInt(pr.User.ID, 10), q.Encode(), strconv.Itoa(int(pr.Format)),
 		strconv.Itoa(pr.Start), strconv.Itoa(pr.Size), strconv.FormatBool(pr.HasPage), strconv.FormatBool(pr.Remote),
 		pr.Product, pr.Version, pr.Platform, pr.PlatformVersion, pr.Device, pr.Model,
-		pr.Language, pr.ProfileExtra, pr.ClientCapabilities, string(capsJSON)} {
+		pr.Language, pr.ProfileExtra, pr.ClientCapabilities, string(capsJSON), strconv.FormatBool(pr.hideUnwatchedEpisodeCounts)} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
+	}
+	if pr.RowLocale != "" && pr.RowLocale != "en" {
+		h.Write([]byte(pr.RowLocale))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -500,7 +503,7 @@ func (s *Server) refreshHome(key string) {
 	if err != nil {
 		return
 	}
-	impressions := s.impressionHubs(pr, b.mc.Hub, b.served)
+	impressions := s.impressionHubs(ctx, pr, b.mc.Hub, b.served)
 	warm, _ := firstBrowseWarmKey(b.mc.Hub)
 	c.mu.Lock()
 	usedAt := time.Now()
@@ -520,9 +523,7 @@ func gzipBody(body []byte) []byte {
 		return nil
 	}
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write(body)
-	_ = gz.Close()
+	_ = writeGzip(&buf, body)
 	return buf.Bytes()
 }
 
@@ -534,7 +535,7 @@ type homeImpression struct {
 }
 
 // impressionHubs is what recordImpressions reports for the written rows.
-func (s *Server) impressionHubs(pr *Request, written []model.Hub, served map[string]frontend.Hub) []homeImpression {
+func (s *Server) impressionHubs(ctx context.Context, pr *Request, written []model.Hub, served map[string]frontend.Hub) []homeImpression {
 	if _, ok := s.recommender().(frontend.ImpressionSink); !ok || pr.User == nil {
 		return nil
 	}
@@ -544,7 +545,7 @@ func (s *Server) impressionHubs(pr *Request, written []model.Hub, served map[str
 		if !ok {
 			continue
 		}
-		items := s.filterAllowed(pr.User, h.Items)
+		items := s.filterAllowed(ctx, pr.User, h.Items)
 		keys := make([]frontend.RatingKey, len(items))
 		for i := range items {
 			keys[i] = items[i].Key

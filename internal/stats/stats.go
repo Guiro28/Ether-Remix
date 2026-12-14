@@ -18,6 +18,7 @@ import (
 	"time"
 
 	_ "github.com/braedonsaunders/ether/internal/catalog" // summary joins the catalogue
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/playback"
@@ -85,6 +86,8 @@ CREATE INDEX stats_plays_attempt_user ON stats_plays(user_id,started DESC) WHERE
 	// matched by viewer and title (ObserveState). timeline_ms accumulates
 	// the latter on its own so neither is counted on top of the other.
 	store.Register("stats", 22, `ALTER TABLE stats_plays ADD COLUMN timeline_ms INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("stats", 23, `ALTER TABLE stats_plays ADD COLUMN client_protocol TEXT NOT NULL DEFAULT '';`)
+	store.Register("stats", 24, `ALTER TABLE stats_plays ADD COLUMN release_id TEXT NOT NULL DEFAULT '';`)
 	store.RegisterAfter("stats_seen_devices", "stats")
 	store.Register("stats_seen_devices", 1, `ALTER TABLE stats_plays ADD COLUMN product TEXT NOT NULL DEFAULT '';
 ALTER TABLE stats_plays ADD COLUMN device_match TEXT NOT NULL DEFAULT '';
@@ -151,8 +154,9 @@ type Service struct {
 	prevStream StreamSample
 	// vmu serializes play records: viewings maps playback sessions onto
 	// history rows, and a row's writes must land in observation order.
-	vmu      sync.Mutex
-	viewings *viewings
+	vmu        sync.Mutex
+	viewings   *viewings
+	playWrites map[string]chan struct{}
 	// plays holds play records through a database outage (clustered).
 	plays *store.Outbox[string, playRecord]
 	dash  *Dashboard
@@ -183,8 +187,9 @@ type playRecord struct {
 	ended        bool
 	problem      string
 	release      string // release name, kept after Resolution is dropped
-	watchedMS    int64  // the viewing's watched time: live air time, or the VOD viewer's reported playback
-	completed    bool   // a VOD viewer played past the watched threshold
+	releaseID    string
+	watchedMS    int64 // the viewing's watched time: live air time, or the VOD viewer's reported playback
+	completed    bool  // a VOD viewer played past the watched threshold
 	deliveredVOD bool
 }
 
@@ -204,6 +209,9 @@ func mergePlay(old, nw playRecord) playRecord {
 	}
 	if nw.release == "" {
 		nw.release = old.release
+	}
+	if nw.releaseID == "" {
+		nw.releaseID = old.releaseID
 	}
 	nw.deliveredVOD = nw.deliveredVOD || old.deliveredVOD
 	nw.completed = nw.completed || old.completed
@@ -266,7 +274,7 @@ func (s *Service) ObservePlayback(ev playback.Event) {
 	}
 	var err error
 	if ev.Kind == "refusal" {
-		err = s.writeAttempt(ctx, ev.Session, ev.Error, true)
+		err = s.recordRefusal(ctx, *ev.Session, ev.At, ev.Error)
 	} else {
 		err = s.Record(ctx, ev.Session, ended, ev.Error)
 	}
@@ -281,7 +289,7 @@ func (s *Service) ObservePlayback(ev playback.Event) {
 // only once media was delivered or the attempt failed. On a clustered node
 // a record the database cannot take is held and written when it is back.
 func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, problem string) error {
-	if p == nil || p.ID == "" {
+	if p == nil || p.ID == "" || unreportedInfuseRead(p) {
 		return nil
 	}
 	// Internal virtual-channel programme feeders belong to the channel's live
@@ -291,23 +299,55 @@ func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, p
 	}
 	problem = clampTimelineText(problem)
 	if p.Experience != nil && p.Experience.AttemptMS != nil {
-		return s.writeAttempt(ctx, p, problem, false)
+		return s.writeAttempt(ctx, p, problem)
 	}
-	release := ""
-	if p.Resolution != nil {
-		release = p.Resolution.Release.Name
-	}
+	return s.recordViewing(ctx, p, s.opts.Now().UTC(), ended, problem, false)
+}
+
+func (s *Service) recordViewing(ctx context.Context, p *core.PlaySession, at time.Time, ended bool, problem string, refusal bool) error {
+	release := liveRelease(p)
+	releaseID := p.SourceReleaseID()
 	s.vmu.Lock()
-	defer s.vmu.Unlock()
-	r, rowID, ok := s.viewings.observe(*p, s.opts.Now().UTC(), ended, problem)
+	r, rowID, ok := s.viewings.observe(*p, at, ended, problem, refusal)
 	if rowID != "" && rowID != p.ID {
 		s.aliasTimelineSession(p.ID, rowID)
 	}
 	if !ok {
+		s.vmu.Unlock()
 		return nil
 	}
+	if s.playWrites == nil {
+		s.playWrites = make(map[string]chan struct{})
+	}
+	previous := s.playWrites[rowID]
+	done := make(chan struct{})
+	s.playWrites[rowID] = done
+	s.vmu.Unlock()
+
+	// Only writes for the same viewing need to wait for one another.
+	if previous != nil {
+		<-previous
+	}
+	defer func() {
+		s.vmu.Lock()
+		if s.playWrites[rowID] == done {
+			delete(s.playWrites, rowID)
+		}
+		close(done)
+		s.vmu.Unlock()
+	}()
 	r.release = release
+	r.releaseID = releaseID
 	return s.writePlayRecord(ctx, r)
+}
+
+// Infuse can read a Jellyfin file before posting /Sessions/Playing. The
+// captured client starts with byte ranges and omits PlaySessionId on those
+// reads. Activity requires a client timeline or a file GET on an explicitly
+// requested PlaybackInfo binding.
+func unreportedInfuseRead(p *core.PlaySession) bool {
+	return p.Client.Protocol == "jellyfin" && p.LiveChannel == nil && p.ViewOffset == nil &&
+		!p.PlaybackInfoRead && clientreg.InfuseJellyfin(p.Client.Product)
 }
 
 func (s *Service) writePlayRecord(ctx context.Context, r playRecord) error {
@@ -337,6 +377,7 @@ func (s *Service) Close(ctx context.Context) error {
 func (s *Service) WaitForShutdown() {
 	if s.dash.registry != nil {
 		<-s.dash.registry.done
+		<-s.dash.registry.observerDone
 	}
 	if s.timelineDone != nil {
 		<-s.timelineDone
@@ -381,6 +422,9 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 		s.dash.SeeDevice(clientID, device, p.Client.Platform)
 	}
 	q := measure(p, r.release)
+	if p.PlaybackInfoRead && ended && p.BytesServed == 0 && q.pictured == 0 {
+		q.startFailed = 1
+	}
 	if problem == "" {
 		problem = clampTimelineText(q.startFailure)
 	}
@@ -395,10 +439,11 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 		}
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,bytes,watched_ms,completed,duration_ms,failovers,error,node_id,`+
-		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer,media_class) `+
-		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=excluded.decision,updated=excluded.updated,`+
-		`ended=excluded.ended,product=CASE WHEN excluded.product='' THEN stats_plays.product ELSE excluded.product END,device_match=CASE WHEN excluded.device_match='' THEN stats_plays.device_match ELSE excluded.device_match END,`+
+		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer,media_class,client_protocol,release_id) `+
+		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=excluded.decision,updated=excluded.updated,`+
+		`ended=excluded.ended,started=CASE WHEN stats_plays.attempt_ms IS NULL THEN stats_plays.started ELSE excluded.started END,attempt_ms=NULL,product=CASE WHEN excluded.product='' THEN stats_plays.product ELSE excluded.product END,device_match=CASE WHEN excluded.device_match='' THEN stats_plays.device_match ELSE excluded.device_match END,`+
 		`model=CASE WHEN excluded.model='' THEN stats_plays.model ELSE excluded.model END,`+
+		`client_protocol=COALESCE(NULLIF(excluded.client_protocol,''),stats_plays.client_protocol),`+
 		`bytes=CASE WHEN excluded.bytes>stats_plays.bytes THEN excluded.bytes ELSE stats_plays.bytes END,`+
 		`watched_ms=CASE WHEN excluded.watched_ms>stats_plays.watched_ms THEN excluded.watched_ms ELSE stats_plays.watched_ms END,`+
 		`completed=CASE WHEN excluded.completed>stats_plays.completed THEN excluded.completed ELSE stats_plays.completed END,`+
@@ -415,6 +460,7 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 		`origin=CASE WHEN excluded.origin='' THEN stats_plays.origin ELSE excluded.origin END,`+
 		`source_indexer=CASE WHEN excluded.source_indexer='' THEN stats_plays.source_indexer ELSE excluded.source_indexer END,`+
 		`release_name=CASE WHEN excluded.release_name='' THEN stats_plays.release_name ELSE excluded.release_name END,`+
+		`release_id=CASE WHEN excluded.release_id='' THEN stats_plays.release_id ELSE excluded.release_id END,`+
 		`reason_kind=CASE WHEN excluded.decision='' THEN stats_plays.reason_kind ELSE excluded.reason_kind END,`+
 		`reason_detail=CASE WHEN excluded.decision='' THEN stats_plays.reason_detail ELSE excluded.reason_detail END,`+
 		`quality_fallback=CASE WHEN excluded.quality_fallback='' THEN stats_plays.quality_fallback ELSE excluded.quality_fallback END,`+
@@ -426,7 +472,7 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 		`live_login_number=CASE WHEN excluded.live_source_name='' THEN stats_plays.live_login_number ELSE excluded.live_login_number END,`+
 		`chapter_count=excluded.chapter_count,media_class=CASE WHEN excluded.media_class='' THEN stats_plays.media_class ELSE excluded.media_class END`,
 		p.ID, p.UserID, int64(p.Key), p.Username, p.TitleName, p.Client.Platform, device, string(p.Decision), start.Unix(), now.Unix(), end, p.BytesServed, r.watchedMS, store.BoolInt(r.completed), p.Info.Duration.Milliseconds(), p.Failovers, problem, s.opts.NodeID,
-		1, q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, channelID, channelName, channelNumber, liveSourceName, liveLoginLabel, liveLoginNumber, p.ProbedChapterCount(), p.Client.Model, p.SourceIndexer, p.MediaClass)
+		1, q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, liveOrigin(p), q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, channelID, channelName, channelNumber, liveSourceName, liveLoginLabel, liveLoginNumber, p.ProbedChapterCount(), p.Client.Model, p.SourceIndexer, p.MediaClass, p.Client.Protocol, r.releaseID)
 	if err == nil && r.deliveredVOD && s.opts.DeliveredVOD != nil {
 		s.opts.DeliveredVOD(p.ID, p.UserID, p.Key, p.Client.Protocol, start)
 	}
@@ -658,24 +704,26 @@ type Play struct {
 	WatchedMS       int64   `json:"watchedMs"`
 	DurationMS      int64   `json:"durationMs"`
 	Completed       bool    `json:"completed"`
+	FailedStart     bool    `json:"failedStart,omitempty"`
 	Failovers       int     `json:"failovers"`
 	Error           string  `json:"error"`
+	ReleaseID       string  `json:"releaseId,omitempty"`
+	ReleaseName     string  `json:"releaseName,omitempty"`
 }
 
 func (s *Service) History(ctx context.Context, since, until time.Time, user int64, limit int) ([]Play, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	// A row with no delivered media, no viewing, no completion and no error
-	// is not a play (a source opened and abandoned before anything reached
-	// the viewer); refusals are listed as the attempts they are.
-	where := `((attempt_ms IS NULL AND (bytes>0 OR watched_ms>0 OR completed=1 OR error<>'')) OR (attempt_ms IS NOT NULL AND id LIKE '` + refusalRowPrefix + `%')) AND started>=? AND started<?`
+	// Keep delivered plays and confirmed failed starts, including attempts
+	// that ended before any media arrived. List refusals as attempts.
+	where := `((attempt_ms IS NULL AND (bytes>0 OR watched_ms>0 OR completed=1 OR start_failed=1 OR error<>'')) OR (attempt_ms IS NOT NULL AND id LIKE '` + refusalRowPrefix + `%')) AND started>=? AND started<?`
 	args := []any{since.Unix(), until.Unix()}
 	if user != 0 {
 		where += ` AND user_id=?`
 		args = append(args, user)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,origin,source_indexer,media_class FROM stats_plays WHERE `+where+` ORDER BY started DESC LIMIT ?`, append(args, limit)...)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,origin,source_indexer,media_class,start_failed,release_id,release_name FROM stats_plays WHERE `+where+` ORDER BY started DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -683,7 +731,7 @@ func (s *Service) History(ctx context.Context, since, until time.Time, user int6
 	out := []Play{}
 	for rows.Next() {
 		var p Play
-		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP, &p.Origin, &p.SourceIndexer, &p.MediaClass); err != nil {
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP, &p.Origin, &p.SourceIndexer, &p.MediaClass, &p.FailedStart, &p.ReleaseID, &p.ReleaseName); err != nil {
 			return nil, err
 		}
 		p.Error = clampTimelineText(p.Error)
@@ -947,7 +995,11 @@ func (s *Service) Summary(ctx context.Context, since, until time.Time, user int6
 	}{{fmt.Sprintf(`(started+%d)/86400`, shift), &out.Daily, "1", day}, {fmt.Sprintf(`((started+%d)/3600)%%24`, shift), &out.Hourly, "1", hour}, {`CASE WHEN decision='directplay' THEN 'direct-play' WHEN decision='copy' AND (audio_copy=1 OR audio_copy IS NULL) THEN 'direct-stream' WHEN decision='copy' AND audio_copy=0 THEN 'audio-transcode' WHEN decision='transcode' THEN 'transcode' ELSE 'unknown' END`, &out.Decisions, "2 DESC", nil}, {`CASE WHEN origin='' THEN 'Other' ELSE origin END`, &out.Origins, "2 DESC", nil}, {`CASE WHEN uhd<>0 AND hdr<>0 THEN '4K HDR' WHEN uhd<>0 THEN '4K' WHEN hdr<>0 THEN 'HDR' ELSE 'HD/SD' END`, &out.Qualities, "2 DESC", nil}, {`CASE WHEN remote<>0 THEN 'away' ELSE 'home' END`, &out.Places, "2 DESC", nil}, {`CASE WHEN channel_id<>'' THEN 'live' WHEN rating_key/1000000000000000=1 THEN 'movie' WHEN rating_key/1000000000000000=4 THEN 'episode' ELSE 'unknown' END`, &out.Kinds, "2 DESC", nil}, {`platform`, &out.Platforms, "2 DESC", nil}, {`username || ' (' || user_id || ')'`, &out.Users, "2 DESC", nil}}
 	for _, g := range groups {
 		*g.dst = []Bucket{}
-		rows, err := s.db.QueryContext(ctx, `SELECT `+g.expr+`,COUNT(*),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+where+` GROUP BY 1 ORDER BY `+g.order+` LIMIT 366`, args...)
+		limit := " LIMIT 366"
+		if g.dst == &out.Daily {
+			limit = ""
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT `+g.expr+`,COUNT(*),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+where+` GROUP BY 1 ORDER BY `+g.order+limit, args...)
 		if err != nil {
 			return out, err
 		}
@@ -1076,7 +1128,7 @@ func (s *Service) dailyKinds(ctx context.Context, out *Summary, where string, ar
 		`CAST(COALESCE(SUM(CASE WHEN channel_id='' AND rating_key/1000000000000000=1 THEN watched_ms ELSE 0 END),0) AS BIGINT),`+
 		`CAST(COALESCE(SUM(CASE WHEN channel_id='' AND rating_key/1000000000000000=4 THEN watched_ms ELSE 0 END),0) AS BIGINT),`+
 		`CAST(COALESCE(SUM(CASE WHEN channel_id<>'' THEN watched_ms ELSE 0 END),0) AS BIGINT)`, shift)+
-		where+` GROUP BY 1 ORDER BY 1 LIMIT 366`, args...)
+		where+` GROUP BY 1 ORDER BY 1`, args...)
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,7 +86,7 @@ func parseHLSPDT(raw string) (time.Time, bool) {
 
 func parseHLSMedia(b []byte, base *url.URL) *hlsMedia {
 	m := &hlsMedia{base: base}
-	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	lines := strings.Split(strings.ReplaceAll(string(trimManifestHead(b)), "\r\n", "\n"), "\n")
 	var cur []string
 	inSegs := false
 	var dur time.Duration
@@ -591,7 +592,7 @@ func shiftMediaSequence(body []byte, shift int64) []byte {
 	if shift == 0 || len(body) == 0 {
 		return body
 	}
-	lines := strings.Split(string(body), "\n")
+	lines := strings.Split(string(trimManifestHead(body)), "\n")
 	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "#EXTM3U" {
 		return body
 	}
@@ -1331,10 +1332,22 @@ func (h *hlsInput) healthLocked(now time.Time) (UpstreamHealth, time.Time) {
 		}
 		late := l.lateness(now)
 		var depth time.Duration
+		var durs []time.Duration
+		if len(l.last) > 0 {
+			durs = make([]time.Duration, 0, len(l.last))
+		}
 		for _, sg := range l.last {
+			if sg.dur > 0 {
+				out.copyCadence = max(out.copyCadence, sg.dur)
+				durs = append(durs, sg.dur)
+			}
 			if sg.seq > l.served {
 				depth += sg.dur
 			}
+		}
+		if len(durs) > 0 {
+			slices.Sort(durs)
+			out.copyTypicalCadence = max(out.copyTypicalCadence, durs[(len(durs)-1)/2])
 		}
 		if first || late > out.DataAge {
 			out.DataAge = late

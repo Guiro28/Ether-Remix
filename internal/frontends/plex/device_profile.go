@@ -31,7 +31,7 @@ type deviceProfileResult struct {
 
 func profileContains(list, value string) bool {
 	for _, v := range strings.Split(list, ",") {
-		if v == "*" || strings.EqualFold(v, value) {
+		if v == "*" || strings.EqualFold(v, value) || (frontend.IsEAC3(value) && frontend.IsEAC3(v)) {
 			return true
 		}
 	}
@@ -355,6 +355,11 @@ func deviceLimitValue(field string, p model.Part, v model.Stream, a *model.Strea
 }
 
 func deviceProfile(pr *Request) (devicePlaybackRule, bool) {
+	// Android is not the Quest player's legacy profile. Use its registry
+	// caps and request declarations instead of the legacy Android XML limits.
+	if playbackCaps(pr, nil).id == "meta-quest" {
+		return devicePlaybackRule{}, false
+	}
 	name := resolvedPlayerProfile(pr)
 	rule, ok := devicePlaybackRules[name]
 	return rule, ok
@@ -554,7 +559,7 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 		}
 	}
 	if len(source.Part) > 0 {
-		source.Part[0].Stream, _ = s.renderStreams(t.Key, source.Part[0].ID, ps.Info, sel, pr.User)
+		source.Part[0].Stream, _ = s.renderStreamsWithMode(t.Key, source.Part[0].ID, ps.Info, sel, pr.User, estimatedAudioAll)
 	}
 	explicit := false
 	if pr.User != nil {
@@ -627,9 +632,8 @@ func profileErrorContainer(pr *Request, p playRequest, e *profileDecisionError) 
 	return mc
 }
 
-// Legacy decoder declarations may provide a playable default track even when
-// the source's default codec needs conversion. Explicit viewer picks take
-// precedence over this automatic compatibility choice.
+// Legacy decoder declarations may provide a playable track in the selected
+// language even when the selected codec needs conversion.
 func (s *Server) selectLegacyDecoderAudio(pr *Request, p *playRequest, info frontend.MediaInfo) {
 	if pr == nil || pr.ClientCapabilities == "" || p.audioStream != nil {
 		return
@@ -656,8 +660,10 @@ func (s *Server) selectLegacyDecoderAudio(pr *Request, p *playRequest, info fron
 		}
 	}
 	var compatible frontend.MediaInfo
+	selected := selectedAudioStream(info, frontend.Decision{AudioStream: p.opts.AudioStream})
 	for _, st := range info.Streams {
-		if st.Type == "audio" && slices.Contains(decoders, normalizeCodec(st.Codec)) {
+		if st.Type == "audio" && slices.Contains(decoders, normalizeCodec(st.Codec)) &&
+			(selected == nil || selected.Language == "" || selected.Language == "und" || sameLanguage(selected.Language, st.Language)) {
 			compatible.Streams = append(compatible.Streams, st)
 		}
 	}
@@ -761,7 +767,7 @@ func applyDeviceTargetLimits(rule devicePlaybackRule, target *deviceMediaRule, i
 				if old := p.caps.VideoLevels["h264"]; old == 0 || n < old {
 					p.caps.VideoLevels["h264"] = n
 				}
-				if h := h264LevelMaxHeight(n); h > 0 {
+				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
 					targetCodecs := splitList(target.video)
 					if l.codec == "*" || (len(targetCodecs) == 1 && targetCodecs[0] == "h264") {
 						height = h
@@ -836,16 +842,7 @@ func applyExtraTranscodeTargetLimits(extra, protocol string, target *deviceMedia
 			if v := info.Video(); v != nil && v.Width > 0 {
 				height = v.Height * n / v.Width
 			} else {
-				switch {
-				case n <= 1280:
-					height = 720
-				case n <= 1920:
-					height = 1080
-				case n <= 3840:
-					height = 2160
-				default:
-					height = n * 9 / 16
-				}
+				height = widthBoundHeight(n)
 			}
 		case "video.level":
 			if sn == "*" || profileContains(sn, "h264") {
@@ -855,7 +852,7 @@ func applyExtraTranscodeTargetLimits(extra, protocol string, target *deviceMedia
 				if old := p.caps.VideoLevels["h264"]; old == 0 || n < old {
 					p.caps.VideoLevels["h264"] = n
 				}
-				if h := h264LevelMaxHeight(n); h > 0 {
+				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
 					targetCodecs := splitList(targetVideo)
 					if sn == "*" || (len(targetCodecs) == 1 && targetCodecs[0] == "h264") {
 						height = h

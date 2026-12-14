@@ -1,5 +1,5 @@
+import { ConsoleAvatar } from "./ConsoleImage";
 import {
-  Avatar,
   Badge,
   Button,
   Input,
@@ -525,7 +525,7 @@ export function LookupPicker({
               variant="secondary"
               className="gap-1 py-1 pl-1 pr-1.5 text-xs font-medium text-fg"
             >
-              {kind === "person" ? <Avatar src={v.image} name={v.name} size={18} /> : null}
+              {kind === "person" ? <ConsoleAvatar src={v.image} name={v.name} size={18} /> : null}
               {v.name}
               <button
                 type="button"
@@ -659,8 +659,11 @@ export function TitleSearch({
   action,
   includeUnbrowsable,
   showMediaType,
+  useItemRef,
   placeholder = t("Search the catalogue…"),
   label,
+  disabled,
+  searchAction,
 }: {
   onPick: (title: TitleCard) => void;
   type?: string;
@@ -670,36 +673,65 @@ export function TitleSearch({
   /** Include non-adult titles currently hidden by catalogue rules or release gates. */
   includeUnbrowsable?: boolean;
   showMediaType?: boolean;
+  useItemRef?: boolean;
   /** Accessible name for the search box. Defaults to "Search titles". */
   label?: string;
   placeholder?: string;
+  disabled?: boolean;
+  searchAction?: React.ReactNode;
 }) {
   const resolvedAction: TitleSearchAction = action ?? (excludeKeys ? "add" : "select");
   const [q, setQ] = useState("");
-  const debounced = useDebouncedValue(q, 250);
-  const [items, setItems] = useState<TitleCard[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const needle = q.trim().replace(/\s+/g, " ");
+  const queryKey = JSON.stringify([needle.toLowerCase(), type, !!includeUnbrowsable]);
+  const cache = useRef(new Map<string, { items: TitleCard[]; expires: number }>());
+  const [response, setResponse] = useState<{
+    key: string;
+    items?: TitleCard[];
+    error?: string;
+  }>();
   useEffect(() => {
-    const needle = debounced.trim();
     if (needle.length < 2) {
-      setItems([]);
+      setResponse(undefined);
       return;
     }
+    const cached = cache.current.get(queryKey);
+    if (cached && cached.expires > Date.now()) {
+      setResponse({ key: queryKey, items: cached.items });
+      return;
+    }
+    setResponse(undefined);
     const ctl = new AbortController();
-    setLoading(true);
-    setError(null);
-    api
-      .searchCatalog(needle, type, 12, ctl.signal, includeUnbrowsable)
-      .then(setItems)
-      .catch((e) => {
-        if (!isAbort(e)) setError(errorMessage(e));
-      })
-      .finally(() => {
-        if (!ctl.signal.aborted) setLoading(false);
-      });
-    return () => ctl.abort();
-  }, [debounced, type, includeUnbrowsable]);
+    const timer = setTimeout(() => {
+      api
+        .searchCatalog(needle, type, 12, ctl.signal, includeUnbrowsable)
+        .then((items) => {
+          if (ctl.signal.aborted) return;
+          // An empty first reply can precede detached catalogue results.
+          if (items.length) {
+            cache.current.delete(queryKey);
+            if (cache.current.size >= 24) {
+              const oldest = cache.current.keys().next().value;
+              if (oldest !== undefined) cache.current.delete(oldest);
+            }
+            cache.current.set(queryKey, { items, expires: Date.now() + 60_000 });
+          }
+          setResponse({ key: queryKey, items });
+        })
+        .catch((e) => {
+          if (!ctl.signal.aborted && !isAbort(e))
+            setResponse({ key: queryKey, error: errorMessage(e) });
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      ctl.abort();
+    };
+  }, [needle, queryKey, type, includeUnbrowsable]);
+  const current = response?.key === queryKey ? response : undefined;
+  const items = current?.items ?? [];
+  const error = current?.error;
+  const loading = needle.length >= 2 && !current;
   const actionHint =
     resolvedAction === "open"
       ? t("Open title details")
@@ -708,42 +740,49 @@ export function TitleSearch({
         : t("Select title");
   return (
     <div className="space-y-2">
-      <div className="relative">
-        <Search
-          size={14}
-          className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
-          aria-hidden
-        />
-        <Input
-          className="pl-8"
-          value={q}
-          onChange={(e) => setQ(e.currentTarget.value)}
-          placeholder={placeholder}
-          aria-label={label ?? t("Search titles")}
-        />
+      <div className="flex items-center gap-2">
+        <div className="relative min-w-0 flex-1">
+          <Search
+            size={14}
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
+            aria-hidden
+          />
+          <Input
+            className="pl-8"
+            value={q}
+            disabled={disabled}
+            onChange={(e) => setQ(e.currentTarget.value)}
+            placeholder={placeholder}
+            aria-label={label ?? t("Search titles")}
+          />
+        </div>
+        {searchAction}
       </div>
       {loading ? <p className="text-xs text-fg-muted">{t("Searching…")}</p> : null}
       {error ? <p className="text-xs text-danger">{error}</p> : null}
-      {!loading && !error && debounced.trim().length >= 2 && items.length === 0 ? (
+      {!loading && !error && needle.length >= 2 && items.length === 0 ? (
         <p className="text-xs text-fg-muted">
-          {t("No titles match “{query}”.", { query: debounced })}
+          {t("No titles match “{query}”.", { query: needle })}
         </p>
       ) : null}
       {!loading && items.length ? (
         <ul className="max-h-72 space-y-1 overflow-auto" aria-label={t("Search results")}>
           {items.map((item) => {
-            const added = excludeKeys?.has(item.key);
+            const added =
+              excludeKeys?.has(item.key) ||
+              (useItemRef && !!item.itemRef && excludeKeys?.has(item.itemRef));
             return (
               <li key={item.key}>
                 <button
                   type="button"
-                  disabled={added}
+                  disabled={added || disabled}
                   title={added ? undefined : actionHint}
                   onClick={() => onPick(item)}
                   className="flex w-full items-center gap-2.5 rounded-md p-1.5 text-left text-sm hover:bg-surface-hover disabled:opacity-60"
                 >
                   <Artwork
                     src={item.poster}
+                    mediaClass={item.mediaClass}
                     alt=""
                     title=""
                     className="h-12 w-8 shrink-0 rounded"
@@ -754,11 +793,12 @@ export function TitleSearch({
                       {showMediaType
                         ? [
                             titleSubtitle(item),
-                            item.type === "movie"
-                              ? t("Movie")
-                              : item.type !== "show"
-                                ? t("TV")
-                                : undefined,
+                            item.kindLabel ||
+                              (item.type === "movie"
+                                ? t("Movie")
+                                : item.type === "show"
+                                  ? t("TV")
+                                  : undefined),
                           ]
                             .filter(Boolean)
                             .join(" · ")
@@ -819,11 +859,13 @@ export function TitleListPicker({
   onChange,
   type,
   ariaLabel,
+  useItemRef,
 }: {
   value: PickedTitle[];
   onChange: (next: { key: string; title: string }[]) => void;
   type?: string;
   ariaLabel: string;
+  useItemRef?: boolean;
 }) {
   const excludeKeys = useMemo(() => new Set(value.map((v) => v.key)), [value]);
   const toNamed = (items: PickedTitle[]) =>
@@ -846,11 +888,14 @@ export function TitleListPicker({
           type={type || undefined}
           excludeKeys={excludeKeys}
           action="add"
+          useItemRef={useItemRef}
+          showMediaType={useItemRef}
           includeUnbrowsable
           label={ariaLabel}
           onPick={(picked) => {
-            if (excludeKeys.has(picked.key) || value.length >= MAX_RULE_TITLES) return;
-            onChange([...toNamed(value), { key: picked.key, title: picked.title }]);
+            const key = (useItemRef && picked.itemRef) || picked.key;
+            if (excludeKeys.has(key) || value.length >= MAX_RULE_TITLES) return;
+            onChange([...toNamed(value), { key, title: picked.title }]);
           }}
         />
       ) : null}

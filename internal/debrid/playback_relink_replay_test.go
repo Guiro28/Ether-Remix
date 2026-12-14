@@ -26,7 +26,7 @@ func newReplayRig(t testing.TB, size int, kinds ...string) *engineRig {
 	h := newHarness(t, size, kinds...)
 	h.cacheEverywhere(testHash)
 	r := &engineRig{harness: h, cache: newMemCache(), inner: &fakeInner{}, rel: torrentRelease("rel-replay")}
-	r.eng = NewEngine(h.svc, EngineOptions{Inner: r.inner, Cache: r.cache, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
+	r.eng = newFixtureEngine(h.svc, EngineOptions{Inner: r.inner, Cache: r.cache, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
 	t.Cleanup(func() { r.eng.Close() })
 	var err error
 	if r.pl, err = h.svc.Acquire(context.Background(), r.rel); err != nil {

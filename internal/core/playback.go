@@ -44,8 +44,17 @@ type HLSRequest struct {
 	WaitForEncoder bool   `json:"-"`
 	EncoderViewer  string `json:"-"`
 
+	// ShortMedia marks an extra such as a trailer for restart activity.
+	ShortMedia bool `json:"-"`
+
+	// PlaybackStartedAt is when the playback session behind this stream
+	// started, for local startup timing logs only.
+	PlaybackStartedAt time.Time `json:"-"`
+
 	// PMSDASH selects the single-video PMS manifest and five-second grid for Plex TV apps.
 	PMSDASH bool
+	// DASHOriginalQuality keeps an original-quality copy on its negotiated video track.
+	DASHOriginalQuality bool
 
 	// MediaGeneration is a trusted presentation namespace retained across encoder
 	// recovery. A new playback start must use a fresh value; empty mints one.
@@ -70,6 +79,9 @@ type HLSRequest struct {
 	// StartupSegments delays the first media response until this many leading
 	// segments are ready. Zero and one preserve immediate first-segment delivery.
 	StartupSegments int
+	// IndexedCopyOpening requests shorter leading segments in native Matroska
+	// HLS. The encoder still serves each segment as soon as it is ready.
+	IndexedCopyOpening int
 	// LadderVideoCodecs restricts optional encoded rungs when non-nil.
 	// An empty list permits only the primary decision.
 	LadderVideoCodecs []string
@@ -263,25 +275,38 @@ type DecideOptions struct {
 // release. The indices are absolute stream indices, with -1 for no match.
 type AudioFallbackTracks struct{ Audio, Subtitle int }
 
+// PlaybackSourceDisplay carries safe labels when the open source cannot travel
+// with a session snapshot, such as across cluster nodes.
+type PlaybackSourceDisplay struct {
+	ReleaseName  string `json:"releaseName,omitempty"`
+	SourceOrigin string `json:"sourceOrigin,omitempty"`
+}
+
 type PlaySession struct {
-	AudioFallback *AudioFallbackTracks `json:"-"`
+	PlaybackSource *PlaybackSourceDisplay `json:"playbackSource,omitempty"`
+	AudioFallback  *AudioFallbackTracks   `json:"-"`
 
 	// OriginalRevision is the revision a replanned native file URL must name.
 	OriginalRevision string `json:"-"`
 
 	Encoder       *EncoderStatus `json:"encoder,omitempty"`
 	PlaybackGroup string         `json:"playbackGroup,omitempty"`
+	// DeliveryEncoderIDs associate local Live TV encoders with their viewer.
+	DeliveryEncoderIDs []string `json:"-"`
 	// PreparedOnly marks a source reserved for planning but not opened by a
 	// frontend. Cluster snapshots carry it for owner Activity.
 	PreparedOnly bool `json:"preparedOnly,omitempty"`
-	ID           string
-	UserID       int64
-	ClientID     string
-	Key          RatingKey
-	Resolution   *Resolution
-	Source       MediaSource // swaps on failover; read through Playback.Source
-	Info         MediaInfo
-	StartedAt    time.Time
+	// IndependentRead separates file reads and disc navigation from ordinary
+	// playback when a device prepares another source for the same title.
+	IndependentRead bool `json:"independentRead,omitempty"`
+	ID              string
+	UserID          int64
+	ClientID        string
+	Key             RatingKey
+	Resolution      *Resolution
+	Source          MediaSource // swaps on failover; read through Playback.Source
+	Info            MediaInfo
+	StartedAt       time.Time
 
 	// Status for the admin dashboard and /status/sessions, filled on the
 	// snapshots Playback returns.
@@ -315,6 +340,9 @@ type PlaySession struct {
 	// ViewOffset is the client's last reported playhead in milliseconds.
 	// Nil means no timeline has arrived; source bytes do not imply progress.
 	ViewOffset *int64 `json:"viewOffset,omitempty"`
+	// PlaybackInfoRead is a file GET tied to a recent explicit PlaybackInfo
+	// request on the same binding. It is evidence of an attempt, not progress.
+	PlaybackInfoRead bool `json:"-"`
 	// Watched is how long the viewer watched this session, from its own
 	// timeline reports: the playhead's advance between reports while
 	// playing. PlayedTo is the furthest position it reported while playing
@@ -326,6 +354,8 @@ type PlaySession struct {
 	// debrid service, such as "Real-Debrid" (additive).
 	Origin        string `json:"origin,omitempty"`
 	SourceIndexer string `json:"sourceIndexer,omitempty"`
+	// UsenetSlot is populated by the cluster registry for admission on peers.
+	UsenetSlot *bool `json:"usenetSlot,omitempty"`
 	// DownFailovers counts speed-driven swaps to a lower-bitrate release
 	// (a subset of Failovers) (additive).
 	DownFailovers int `json:"downFailovers,omitempty"`
@@ -425,6 +455,9 @@ func IsPlaybackDelivery(ctx context.Context) bool {
 	return ctx.Value(playbackDeliveryKey{}) == true
 }
 
+// AppStoppedWaiting describes a Play that ended before the app got a picture.
+const AppStoppedWaiting = "The app stopped waiting"
+
 // PlayExperience measures what the viewer saw (additive).
 type PlayExperience struct {
 	// AttemptMS records the elapsed request time for a failed pre-session attempt.
@@ -502,14 +535,18 @@ type Playback interface {
 	Sessions() []*PlaySession
 }
 
-// DirectDeliverer is implemented by a Playback that can name the provider URL
-// a direct play of one of its sessions may be redirected to (additive). A
-// runtime without it — a remote cluster playback, a fixture — always relays.
-type DirectDeliverer interface {
-	// DirectDelivery reports the provider URL this session's file can be
-	// fetched from directly, and records the read as a direct play of a live
-	// session, the way a relayed range read would.
-	DirectDelivery(sessionID string) (link DirectSourceLink, ok bool)
+// MediaRedirector decides whether an authorized original-file GET can leave Ether.
+type MediaRedirector interface {
+	MediaRedirect(ctx context.Context, sessionID string, remote bool, preview bool, byteRange string) (DirectSourceLink, bool)
+	RedirectFailed(sessionID string) bool
+}
+
+// NoteMediaRelay records an endpoint or client constraint without making a
+// redirect attempt. Remote runtimes may omit this optional diagnostic.
+func NoteMediaRelay(playback Playback, sessionID, reason string) {
+	if recorder, ok := playback.(interface{ NoteMediaRelay(string, string) }); ok {
+		recorder.NoteMediaRelay(sessionID, reason)
+	}
 }
 
 // SurfaceScopedPlayback separates client identifiers by their authenticated

@@ -15,6 +15,7 @@ import (
 
 // Overlay is one title's cached Plex metadata. Empty fields mean "keep TMDB".
 type Overlay struct {
+	Language            string    `json:"language,omitempty"`
 	Slug                string    `json:"slug,omitempty"`
 	ContentRating       string    `json:"contentRating,omitempty"`
 	Year                int       `json:"year,omitempty"`
@@ -28,10 +29,18 @@ type Overlay struct {
 	AudienceRating      float64   `json:"audienceRating,omitempty"`
 	RatingImage         string    `json:"ratingImage,omitempty"`
 	AudienceRatingImage string    `json:"audienceRatingImage,omitempty"`
+	Ratings             []Rating  `json:"ratings,omitempty"`
 	Genres              []string  `json:"genres,omitempty"`
 	Cast                []Person  `json:"cast,omitempty"`
 	Directors           []Person  `json:"directors,omitempty"`
 	Writers             []Person  `json:"writers,omitempty"`
+}
+
+// Rating is a provider score on Plex's 0–10 scale.
+type Rating struct {
+	Image string  `json:"image"`
+	Type  string  `json:"type"`
+	Value float64 `json:"value"`
 }
 
 // Person is a Plex Role/Director/Writer tag.
@@ -54,7 +63,7 @@ func (o Overlay) Empty() bool {
 		o.Summary == "" && o.Tagline == "" && o.Studio == "" &&
 		o.ThumbURL == "" && o.ArtURL == "" && o.Rating == 0 && o.AudienceRating == 0 &&
 		o.RatingImage == "" && o.AudienceRatingImage == "" &&
-		len(o.Genres) == 0 && len(o.Cast) == 0 && len(o.Directors) == 0 && len(o.Writers) == 0
+		len(o.Ratings) == 0 && len(o.Genres) == 0 && len(o.Cast) == 0 && len(o.Directors) == 0 && len(o.Writers) == 0
 }
 
 // Stale reports that the row should be refreshed in the background.
@@ -111,9 +120,8 @@ func ApplyDisplay(t *core.Title, o Overlay) {
 // and TMDB has none, so convert can emit a thumb URL and images can fall back.
 const RemoteArt = "plex"
 
-// SaferRating is the more mature of two stored ratings. An unrated side is
-// ignored so a missing Plex label does not hide a rated TMDB title; if both
-// are unrated the TMDB value is kept.
+// SaferRating keeps the stricter rating. Missing labels provide no evidence;
+// explicit unknown ratings and uncertified adult titles fail closed.
 func SaferRating(tmdb, plex string) string {
 	tmdb, plex = strings.TrimSpace(tmdb), strings.TrimSpace(plex)
 	if plex == "" {
@@ -122,10 +130,23 @@ func SaferRating(tmdb, plex string) string {
 	if tmdb == "" {
 		return plex
 	}
-	if contentrating.EnforceLevelOf(plex) > contentrating.EnforceLevelOf(tmdb) {
+	if tmdb == contentrating.UncertifiedAdult || plex == contentrating.UncertifiedAdult {
+		return contentrating.UncertifiedAdult
+	}
+	if overlayRatingRank(plex) > overlayRatingRank(tmdb) {
 		return plex
 	}
 	return tmdb
+}
+
+const unknownOverlayRank = int(contentrating.Adult) + 1
+
+func overlayRatingRank(rating string) int {
+	level := contentrating.EnforceLevelOf(rating)
+	if level == contentrating.Unrated && strings.TrimSpace(rating) != "" {
+		return unknownOverlayRank
+	}
+	return int(level)
 }
 
 func enrichPeople(existing []core.Person, plex []Person) []core.Person {

@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -280,10 +281,19 @@ func RegisterLiveTVHelpers(
 
 // DiagnoseLiveTV classifies a Live TV tune or guide error.
 func DiagnoseLiveTV(stage string, err error, languages ...string) LiveTVTuneDiagnosis {
+	var archive *CatchUpError
+	if errors.As(err, &archive) {
+		return LiveTVTuneDiagnosis{Code: archive.Code, Stage: stage, Message: archive.Error()}
+	}
+	if code, _, message := PlaybackSourceProblem(err, languages...); code == PlaybackCapacityCode {
+		return LiveTVTuneDiagnosis{Code: code, Stage: stage, Message: message}
+	}
 	if diagnoseLiveTVFunc != nil {
 		detail := diagnoseLiveTVFunc(stage, err)
 		if detail.Code == "plugin_network_denied" {
 			detail.Message = LiveTVNetworkDeniedMessage(detail.BlockedHost, languages...)
+		} else if message := LiveTVPlaybackMessage(detail.Code, detail.Stage, languages...); message != "" {
+			detail.Message = message
 		}
 		return detail
 	}
@@ -325,4 +335,67 @@ type LiveSearchResults struct {
 // channel, group visibility and programme safety policy.
 type LiveTVDiscoveryPolicy interface {
 	FilterDiscovery(context.Context, *User, []LiveTVProgramme) ([]LiveTVProgramme, []LiveTVChannel, error)
+}
+
+// LiveRecording is one airing a viewer scheduled from their app.
+type LiveRecording struct {
+	ID, ProgrammeID, ChannelID, Title string
+	Start, End                        time.Time
+	// Status is the DVR job status: scheduled, conflict, recording,
+	// completed, partial or failed.
+	Status    string
+	Options   LiveRecordingOptions
+	Programme LiveTVProgramme
+	// RuleID is the series rule that scheduled it; empty for a one-off.
+	RuleID string
+}
+
+// LiveRecordingRule is a "record series" rule a viewer made.
+type LiveRecordingRule struct {
+	ID, Title, ChannelID, ProgrammeID string
+	ShowGUID                          string
+	Options                           LiveRecordingOptions
+}
+
+// LiveRecorder optionally lets a viewer record Live TV from their app.
+// Non-owner viewers see and change only their own recordings and rules; the
+// owner sees and manages all. LiveRecordAccess returns ErrLiveRecordingOff
+// when the server has no recorder and ErrLiveRecordingNotAllowed when this
+// viewer may not record.
+type LiveRecorder interface {
+	LiveRecordAccess(context.Context, *Viewer) error
+	LiveRecordings(ctx context.Context, v *Viewer, from, until time.Time) ([]LiveRecording, []LiveRecordingRule, error)
+	RecordLiveProgramme(ctx context.Context, v *Viewer, programmeID string) (LiveRecording, error)
+	RecordLiveSeries(ctx context.Context, v *Viewer, programmeID string) (LiveRecordingRule, error)
+	CancelLiveRecording(ctx context.Context, v *Viewer, id string) error
+	DeleteLiveRecordingRule(ctx context.Context, v *Viewer, id string) error
+}
+
+var (
+	ErrLiveRecordingOff        = errors.New("live tv recording is not available")
+	ErrLiveRecordingBusy       = errors.New("this recording can no longer be edited")
+	ErrLiveRecordingNotAllowed = errors.New("this viewer may not record live tv")
+	ErrLiveRecordingInvalid    = errors.New("invalid live tv recording request")
+	// ErrLiveRecordingElsewhere: the recording runs on another server node.
+	ErrLiveRecordingElsewhere = errors.New("this recording is running on another server")
+)
+
+// LiveRecordingOptions are shared recorder preferences. Nil fields keep the
+// current value (or use the server default on creation).
+type LiveRecordingOptions struct {
+	PrePad, PostPad *time.Duration
+	NewOnly         *bool
+	KeepLatest      *int
+	ChannelID       *string
+	SlotMinute      *int
+}
+
+// LiveDVR extends recording for clients with editable subscription settings.
+type LiveDVR interface {
+	LiveRecorder
+	LiveDVRDefaults(context.Context, *Viewer, *LiveRecordingOptions) (LiveRecordingOptions, error)
+	LiveDVRLibrary(context.Context, *Viewer, bool, bool) (core.LibraryID, error)
+	CreateLiveSubscription(context.Context, *Viewer, string, bool, LiveRecordingOptions) (LiveRecording, LiveRecordingRule, bool, error)
+	UpdateLiveSubscription(context.Context, *Viewer, string, bool, LiveRecordingOptions) error
+	ReplanLiveSubscriptions(context.Context, *Viewer) error
 }

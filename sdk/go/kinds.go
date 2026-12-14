@@ -221,7 +221,9 @@ type SourceQuery struct {
 	// OnlyIndexers (indexer_search only) restricts the search to matching
 	// indexer IDs or display names (case-insensitive).
 	OnlyIndexers []string `json:"onlyIndexers,omitempty"`
-	// TimeoutMS (indexer_search only) caps how long the call waits in
+	// TimeoutMS caps how long the call waits. For Usenet release_files and
+	// usenet_check, expiry returns Started while work continues. For
+	// indexer_search it caps the wait in
 	// milliseconds, bounded by Ether's 30000 ms ceiling (and any shorter parent
 	// request deadline). When shorter than the ceiling, slow indexers still
 	// running in the background are reported as pending (and listed in Pending);
@@ -254,6 +256,8 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// Detach starts or joins a Usenet release_files listing without waiting.
+	Detach bool `json:"detach,omitempty"`
 	// ArchiveFile lists members of this exact outer file in a cached release.
 	ArchiveFile string `json:"archiveFile,omitempty"`
 }
@@ -351,6 +355,8 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started means Usenet work is still running. Repeat the same query to collect it.
+	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy or the candidate response envelope.
@@ -373,12 +379,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -567,11 +575,20 @@ type KindMatchResponse struct {
 	Matches   []KindMatchScore `json:"matches"`
 }
 
+// HTTPBasicAuth references current plugin settings for an HTTPS range source.
+type HTTPBasicAuth struct {
+	AddressSetting  string `json:"addressSetting"`
+	UsernameSetting string `json:"usernameSetting"`
+	PasswordSecret  string `json:"passwordSecret"`
+}
+
 // PlayableSource is one candidate way to acquire an item's bytes. URL may
 // carry {itemIndex}, {pageNumber}, {byteStart}, {byteEnd} and {byteRange}
 // placeholders that Ether substitutes.
 type PlayableSource struct {
-	// Connections requests up to six parallel reads of a range source. Zero uses one.
+	HTTPBasicAuth *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	// Connections requests up to six parallel reads. Zero uses one for ordinary
+	// range sources. Authenticated shares default to two.
 	Connections int    `json:"connections,omitempty"`
 	Path        string `json:"path,omitempty"`
 	ID          string `json:"id"`
@@ -600,10 +617,14 @@ type PlayableSource struct {
 	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect,omitempty"`
 	BlobRef               string            `json:"blobRef,omitempty"`
 	SHA256                string            `json:"sha256,omitempty"`
-	// SHA1 and CRC32 are hex digests checked against the served bytes,
-	// including a release's selected file or container member; Size too.
-	SHA1      string         `json:"sha1,omitempty"`
-	CRC32     string         `json:"crc32,omitempty"`
+	SHA1                  string            `json:"sha1,omitempty"`
+	CRC32                 string            `json:"crc32,omitempty"`
+	// Digest lists accept up to 64 hex values each (64 digits for SHA-256,
+	// 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of
+	// its values. The scalar digest is also accepted for that kind.
+	SHA256s   []string       `json:"sha256s,omitempty"`
+	SHA1s     []string       `json:"sha1s,omitempty"`
+	CRC32s    []string       `json:"crc32s,omitempty"`
 	MaxBytes  int64          `json:"maxBytes,omitempty"`
 	ExpiresAt int64          `json:"expiresAt,omitempty"`
 	Container *ContainerRef  `json:"container,omitempty"`

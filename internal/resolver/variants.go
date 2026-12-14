@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -31,13 +32,21 @@ const (
 // single Auto media; the detail page's PreResolve populates the cache, so
 // a later load shows versions.
 func (s *Service) Variants(ctx context.Context, req core.ResolveRequest, max int) ([]core.ReleaseVariant, error) {
+	ctx = catalog.WithEpisodeTitleReads(ctx)
 	if core.LocalResponse(ctx) {
 		// Detail responses expose stable logical choices immediately. Only
 		// the background snapshot may attach policy-checked concrete sources;
 		// a cold snapshot must never make the client's version menu disappear.
 		return s.VersionSlots(ctx, req, max, true)
 	}
-	return s.variants(ctx, req, max)
+	versions, err := s.variants(ctx, req, max)
+	if err == nil {
+		versions = s.cacheDetailVariants(req, max, false, versions)
+		if req.ResumePlayback {
+			s.presentResumeAuto(req, versions)
+		}
+	}
+	return versions, err
 }
 
 func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int) ([]core.ReleaseVariant, error) {
@@ -60,28 +69,10 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	if req.Client.Download {
 		hasOwnerPin = false
 	}
-	if hasOwnerPin && ownerPin.Fallback && !s.preferenceEligible(req.Title.Key, ownerPin.Release) {
-		hasOwnerPin = false // inside its failure memory: Auto is the normal pick
-	}
-	if !ok || len(results) == 0 {
-		playedRel, hasPlayed := s.playedReleaseForSlots(req)
-		if titleVC == nil && !hasPlayed && !hasOwnerPin {
-			return nil, nil
-		}
-		if titleVC != nil {
-			results = withRelease(results, titleVC.Release)
-		}
-		if hasOwnerPin && !s.isBadRelease(ownerPin.Release) {
-			results = withRelease(results, ownerPin.Release)
-		}
-		if hasPlayed {
-			results = withRelease(results, playedRel)
-		}
-	}
 	// An owner pin that applies to this client is kept in the candidate pool,
 	// while an active viewer remembered choice takes precedence in Auto.
 	pinID := ""
-	if hasOwnerPin && !s.isBadRelease(ownerPin.Release) {
+	if hasOwnerPin {
 		pinID = ownerPin.Release.ID
 		results = withRelease(results, ownerPin.Release)
 	}
@@ -91,6 +82,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	if playedRel, hasPlayed := s.playedReleaseForSlots(req); hasPlayed {
 		results = withRelease(results, playedRel)
 	}
+	results = s.menuLocalFiles(ctx, req, results)
 	// Auto uses the same preferences and hard rules as normal resolution.
 	strict, _, err := s.rankCandidatesLocal(forVersionMenu(ctx), req, sreq, profile, results, nil, pinID, true)
 	if err != nil {
@@ -118,9 +110,10 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	strict = s.menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
 	pool = s.menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
 	stereo, pool := splitStereoCandidates(pool)
+	autoStrict := s.autoVersionCandidates(req.Client, profile, strict)
 	_, strict = splitStereoCandidates(strict)
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
-	if len(strict) == 0 {
+	if len(strict) == 0 && len(autoStrict) == 0 {
 		if len(stereo) == 0 {
 			return nil, nil
 		}
@@ -129,15 +122,16 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		auto := core.ReleaseVariant{ID: placeholder.ID, Label: placeholder.Name, Auto: true, Release: placeholder, Availability: core.VersionUnavailable}
 		return s.appendStereoVersions(ctx, req, []core.ReleaseVariant{auto}, stereo, wanted, ok), nil
 	}
-	autoStrict := s.autoVersionCandidates(req.Client, strict)
-	autoRel := strict[0].rel
+	effectiveThreeD := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client)
+	var autoRel core.Release
 	if len(autoStrict) > 0 {
 		autoRel = autoStrict[0].rel
+	} else if len(strict) > 0 && effectiveThreeD != core.ThreeDRequire {
+		autoRel = strict[0].rel
 	}
 	autoRemembered := false
 	if titleVC != nil || showVC != nil {
-		autoPool := s.autoVersionCandidates(req.Client, pool)
-		if picked, remembered := s.slotAutoWithSource(req, autoStrict, autoPool, titleVC, showVC); remembered && picked.ID != "" {
+		if picked, remembered := s.slotAutoWithSource(req, autoStrict, titleVC, showVC); remembered && picked.ID != "" {
 			autoRel, autoRemembered = picked, true
 		}
 	}
@@ -159,12 +153,23 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	if autoRemembered || velaHDRSourcePreference(req.Client, profile) || !core.IsAutoVersionSelector(req.PlayedSelector) {
 		played = ""
 	}
-	if hasOwnerPin && ownerPin.Fallback && len(vs) > 0 && vs[0].Release.ID == ownerPin.Release.ID {
+	if hasOwnerPin && len(vs) > 0 && vs[0].Release.ID == ownerPin.Release.ID {
 		played = "" // an eligible preference won Auto; a past play does not relabel it
 	}
-	lead := strict[0]
-	if played != "" && (lead.trackPreference > 0 || lead.subtitlePriority) && !slices.ContainsFunc(pool, func(c candidate) bool {
-		return c.rel.ID == played && !weakerTrackPreference(c, lead)
+	var lead candidate
+	if len(autoStrict) > 0 {
+		lead = autoStrict[0]
+	}
+	if effectiveThreeD != core.ThreeDOff && !slotCandidate(autoStrict, nil, played) {
+		played = ""
+	}
+	if played != "" && lead.preferredStereo && !slices.ContainsFunc(autoStrict, func(c candidate) bool {
+		return c.rel.ID == played && !weakerPlaybackPreference(c, lead)
+	}) {
+		played = ""
+	}
+	if played != "" && lead.trackPreference > 0 && !slices.ContainsFunc(pool, func(c candidate) bool {
+		return c.rel.ID == played && !weakerPlaybackPreference(c, lead)
 	}) {
 		played = ""
 	}
@@ -178,7 +183,9 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 		if found {
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
-			if s.stereoRelease(r) || identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && !strict[0].identityWeak) {
+			info, _ := s.probedMediaFor(r)
+			layout := releaseparse.StereoLayout(r, "", info)
+			if (releaseparse.IsStereo(layout) && !releaseparse.AutoStereo(layout, profile.ThreeDMode, req.Client)) || identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && (len(strict) == 0 || !strict[0].identityWeak)) {
 				played = ""
 			}
 		}
@@ -225,7 +232,7 @@ func acceptableVariantAudio(ranked []candidate) []candidate {
 		if c.langOK {
 			out := make([]candidate, 0, len(ranked))
 			for _, candidate := range ranked {
-				if candidate.langOK {
+				if candidate.langOK || candidate.localFirst {
 					out = append(out, candidate)
 				}
 			}
@@ -321,24 +328,38 @@ func (s *Service) sameQualityAlternatives() int {
 }
 
 func (s *Service) peekSearchCache(key string) ([]core.Release, bool) {
+	entry, ok := s.searchEntry(key)
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(entry.results), true
+}
+
+func (s *Service) searchEntry(key string) (searchCacheEntry, bool) {
 	s.mu.RLock()
 	e, ok := s.searchCache[key]
 	s.mu.RUnlock()
-	if !ok || !s.now().Before(e.expires) {
-		return nil, false
+	if !ok || e.forgotten || !s.now().Before(e.expires) {
+		return searchCacheEntry{}, false
 	}
-	return append([]core.Release(nil), e.results...), true
+	return e, true
 }
 
 // peekSearchCacheFor is peekSearchCache for an entry that answers req.
 func (s *Service) peekSearchCacheFor(req core.SearchRequest) ([]core.Release, bool) {
-	s.mu.RLock()
-	e, ok := s.searchCache[searchCacheKey(req)]
-	s.mu.RUnlock()
-	if !ok || !s.now().Before(e.expires) || !e.serves(req) {
+	entry, ok := s.searchEntryFor(req)
+	if !ok {
 		return nil, false
 	}
-	return append([]core.Release(nil), e.results...), true
+	return slices.Clone(entry.results), true
+}
+
+func (s *Service) searchEntryFor(req core.SearchRequest) (searchCacheEntry, bool) {
+	e, ok := s.searchEntry(searchCacheKey(req))
+	if !ok || !e.serves(req) {
+		return searchCacheEntry{}, false
+	}
+	return e, true
 }
 
 // qualityTier buckets a release for deduplication: height plus HDR kind.
@@ -354,7 +375,11 @@ func qualityTier(info core.ReleaseInfo) string {
 }
 
 func variantKey(info core.ReleaseInfo) string {
-	return info.Edition + "|" + qualityTier(info)
+	key := info.Edition + "|" + qualityTier(info)
+	if releaseparse.IsStereo(info.Stereo3D) {
+		key += "|" + info.Stereo3D
+	}
+	return key
 }
 
 // pickVariants assembles up to max distinct versions: Auto first, then up to
@@ -393,7 +418,12 @@ func pickVariants(t *core.Title, caps core.ClientCaps, profile core.QualityProfi
 		out = append(out, variant(rel, variantLabel(rel, kind), isAuto))
 		return true
 	}
-	add(auto, "auto", true)
+	if auto.ID != "" {
+		add(auto, "auto", true)
+	} else {
+		slot := versionSlot{Kind: "auto"}
+		out = append(out, core.ReleaseVariant{ID: slot.id(), Label: slotLabel(slot), Auto: true, Availability: core.VersionUnavailable})
+	}
 
 	// 4K HDR / Dolby Vision, only when this client can direct-play it.
 	if canOffer4KHDR(caps, profile) {
@@ -614,6 +644,9 @@ func (s *Service) EstimateReleaseMedia(t *core.Title, rel core.Release, wanted [
 // release size over the title runtime (typical bitrates when unknown).
 func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.MediaInfo {
 	info := rel.Info
+	if len(info.Languages) == 0 && !strings.HasPrefix(rel.ID, core.VersionSelectorPrefix) {
+		info.Languages = releaseparse.Parse(rel.Name).Languages
+	}
 	// Bitrate guesses need a height. The picture shown on a detail page must
 	// not: an unparsed name is not 1080p, and inventing E-AC-3 5.1 is how a
 	// detail promised 1080p EAC3 for a file that played as SD.
@@ -675,7 +708,7 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 		original = t.Language
 	}
 	var audioStreams []core.StreamInfo
-	if audioCodec != "" || len(info.Languages) > 0 {
+	if audioCodec != "" || len(info.Languages) > 0 || rel.SourceLanguage != "" {
 		audioStreams = estimateAudioStreams(info, original, rel.SourceLanguage, wanted)
 		for i := range audioStreams {
 			if channels.count > 0 {
@@ -749,6 +782,51 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 	}
 }
 
+// refreshCachedAudio fills legacy unknown estimates from current release
+// evidence. Cached probe facts can still supersede these estimates.
+func refreshCachedAudio(title *core.Title, versions []core.ReleaseVariant) {
+	isUnknownAudio := func(st core.StreamInfo) bool {
+		return st.Type == "audio" && (st.Language == "" || strings.EqualFold(st.Language, "und"))
+	}
+	for i := range versions {
+		v := &versions[i]
+		first := slices.IndexFunc(v.Info.Streams, isUnknownAudio)
+		if !v.Info.Estimated || v.Release.ID == "" || strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix) || first < 0 {
+			continue
+		}
+		info := v.Release.Info
+		info.Languages = append(slices.Clone(info.Languages), releaseparse.Parse(v.Release.Name).Languages...)
+		langs := estimateAudioLanguages(info, titleOriginalLanguage(title), v.Release.SourceLanguage)
+		if len(langs) == 0 {
+			continue
+		}
+		streams := slices.Clone(v.Info.Streams)
+		maxIndex := 0
+		for _, st := range streams {
+			maxIndex = max(maxIndex, st.Index)
+		}
+		for _, lang := range langs {
+			if lang == "" || slices.ContainsFunc(streams, func(st core.StreamInfo) bool {
+				return st.Type == "audio" && releaseparse.LanguageMatch(st.Language, lang) != releaseparse.LanguageNoMatch
+			}) {
+				continue
+			}
+			if pos := slices.IndexFunc(streams, isUnknownAudio); pos >= 0 {
+				streams[pos].Language = lang
+			} else {
+				maxIndex++
+				st := v.Info.Streams[first]
+				st.Index, st.Language, st.Default = maxIndex, lang, false
+				streams = append(streams, st)
+			}
+		}
+		v.Info.Streams = streams
+		if lang := core.VersionSlotLanguage(v.ID); lang != "" {
+			v.Info = releasepolicy.MarkDefaultAudioLanguage(v.Info, lang)
+		}
+	}
+}
+
 // estimateAudioStreams builds the audio streams an unprobed release will
 // expose on a detail page: one per declared language, with the title's
 // original language included when the release is DUAL or MULTI. A DUAL or
@@ -786,8 +864,8 @@ func estimateAudioStreams(info core.ReleaseInfo, original, sourceLang string, wa
 // none. That dub is the indexer's source language (sourceLang) when it is
 // set and differs from the title's original language, otherwise unlabelled:
 // a bare DUAL from a pt-BR tracker, on an English film, shows the dub as
-// pt-BR rather than guessed from the viewer. The original is the sole entry
-// when the release says nothing.
+// pt-BR rather than guessed from the viewer. An untagged release uses the
+// declared source language when available, then the catalogue original.
 func estimateAudioLanguages(info core.ReleaseInfo, original, sourceLang string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -843,7 +921,7 @@ func estimateAudioLanguages(info core.ReleaseInfo, original, sourceLang string) 
 			}
 		}
 	}
-	if len(out) == 0 {
+	if len(out) == 0 && (wide || !add(sourceLang)) {
 		add(original)
 	}
 	return out

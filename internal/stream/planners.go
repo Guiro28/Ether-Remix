@@ -165,7 +165,7 @@ func chooseNonVideoMember(members []archive.Member, hint nzb.NonVideoHint) (*arc
 			return nil, fmt.Errorf("%w: track hint (disc=%d number=%d title=%q) matched multiple archive members: %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrWrongContent)
 		}
 		if !ok {
-			return nil, fmt.Errorf("%w: archive holds no track matching (disc=%d number=%d title=%q): %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrWrongContent)
+			return nil, fmt.Errorf("%w: archive holds no track matching (disc=%d number=%d title=%q): %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrTrackNotInRelease)
 		}
 		if nonDirs[idx].Size <= 0 {
 			return nil, fmt.Errorf("%w: archive member %q is empty", ErrNoPlayableFile, nonDirs[idx].Name)
@@ -218,8 +218,8 @@ func (b *builder) planPlainRaw(ctx context.Context, pf *postedFile) (*plan, erro
 		}
 		pf.learn(last, ls.begin, ls.end(), ls.end(), 0)
 	}
-	name := pf.Name()
-	if (pf.file.Obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
+	name, _, obfuscated := b.rel.fileInfo(pf)
+	if (obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
 		name = path.Base(seg.name)
 	}
 	size := pf.Size()
@@ -303,12 +303,12 @@ func (b *builder) planPlain(ctx context.Context, pf *postedFile) (*plan, error) 
 		}
 		pf.learn(last, ls.begin, ls.end(), ls.end(), 0)
 	}
-	name := pf.Name()
-	if (pf.file.Obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
+	name, info, obfuscated := b.rel.fileInfo(pf)
+	if (obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
 		name = path.Base(seg.name)
 	}
 	if !nzb.IsVideoExt(strings.TrimPrefix(path.Ext(name), ".")) && !isISOName(name) {
-		ext := pf.file.Info.Ext
+		ext := info.Ext
 		if ext == "" {
 			ext = sniffVideoExt(seg.data)
 		}
@@ -383,7 +383,7 @@ func (b *builder) planSplit(ctx context.Context, vols []*postedFile) (*plan, err
 	default:
 		return nil, fmt.Errorf("stream: %s archive split into plain volumes: %w", f, ErrUnsupported)
 	}
-	name := vols[0].Name()
+	name, fileInfo, _ := b.rel.fileInfo(vols[0])
 	if i := strings.LastIndex(name, "."); i > 0 {
 		name = name[:i]
 	}
@@ -397,7 +397,7 @@ func (b *builder) planSplit(ctx context.Context, vols []*postedFile) (*plan, err
 			return nil, fmt.Errorf("%w: split set %s does not match non-video target", ErrNoPlayableFile, vols[0].Name())
 		}
 	} else {
-		ext := vols[0].file.Info.Ext
+		ext := fileInfo.Ext
 		if !nzb.IsVideoExt(ext) && !strings.EqualFold(ext, "iso") && !looksLikeVideo(head) {
 			return nil, fmt.Errorf("%w: split set %s is not a video", ErrNoPlayableFile, vols[0].Name())
 		}
@@ -1030,7 +1030,8 @@ func (b *builder) holdsOnlyOtherEpisode(ctx context.Context, vols []*postedFile)
 		}
 	}
 	if first == nil || !first.SplitAfter || !first.Stored || first.Encrypted ||
-		!nzb.IsVideoExt(path.Ext(first.Name)) || memberMatchesHint(h, first.Name) {
+		!nzb.IsVideoExt(path.Ext(first.Name)) || memberMatchesHint(h, first.Name) ||
+		(h.SingleOK && memberUnnamedEpisode(h, first.Name)) {
 		return false, nil
 	}
 	tail := 0
@@ -1566,6 +1567,9 @@ func (b *builder) chooseMember(members []archive.Member) *archive.Member {
 			matching = append(matching, m)
 		}
 	}
+	if len(matching) == 0 && h.SingleOK {
+		return singleUnnamedMember(h, members)
+	}
 	return chooseMember(matching)
 }
 
@@ -1612,6 +1616,64 @@ func isUnnamedMovieStream(name string) bool {
 		return true
 	}
 	return strings.HasPrefix(stem, "vts_")
+}
+
+// memberUnnamedEpisode reports whether an archive member's name carries no
+// episode identity (e.g. an obfuscated filename inside a combined-episode
+// release), as opposed to naming some other episode.
+func memberUnnamedEpisode(h nzb.EpisodeHint, name string) bool {
+	base := path.Base(strings.ReplaceAll(name, `\`, "/"))
+	if nzb.IsObfuscated(base) {
+		return true
+	}
+	info := releaseparse.Parse(base)
+	if len(info.Episodes) > 0 || len(info.AbsoluteEpisodes) > 0 || info.AirDate != "" {
+		return false
+	}
+	if _, ok := releaseparse.ClassicPackEpisode(name, h.Season); ok {
+		return false
+	}
+	for _, a := range h.Aliases {
+		if _, ok := releaseparse.ClassicPackEpisode(name, a[0]); ok {
+			return false
+		}
+	}
+	return true
+}
+
+// singleUnnamedMember returns the sole playable member of an archive when it
+// carries no episode identity (for example, an obfuscated filename inside a
+// combined-episode release such as S01E01E02). An archive holding multiple
+// playable members, or a single member that names some other episode, returns
+// nil.
+func singleUnnamedMember(h nzb.EpisodeHint, members []archive.Member) *archive.Member {
+	chosen := chooseMember(members)
+	if chosen == nil || !memberUnnamedEpisode(h, chosen.Name) {
+		return nil
+	}
+	chosenInfo := nzb.Classify(chosen.Name)
+	playable := 0
+	for i := range members {
+		m := &members[i]
+		if m.Dir {
+			continue
+		}
+		info := nzb.Classify(m.Name)
+		switch {
+		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+			playable++
+		case info.Kind == nzb.KindISO:
+			playable++
+		case chosenInfo.Kind == nzb.KindUnknown && info.Kind == nzb.KindUnknown && !info.Sample && !info.Extra:
+			if chosen.Size <= 0 || m.Size <= 0 || m.Size*10 >= chosen.Size {
+				playable++
+			}
+		}
+	}
+	if playable != 1 {
+		return nil
+	}
+	return chosen
 }
 
 // memberMatchesHint reports whether an archive member's name is the episode h.
@@ -1921,14 +1983,17 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 				return err
 			}
 		}
+		b.rel.infoMu.RLock()
 		info := wave[0].file.Info
+		leadingUnknown := len(wave) >= 2 && info.Kind == nzb.KindUnknown && wave[1].file.Info.Kind == nzb.KindUnknown
+		b.rel.infoMu.RUnlock()
 		if info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && !b.shouldProbe(cands) {
 			if named[wave[0]] {
 				b.e.par2Saved.Add(int64(len(unknown) - len(wave)))
 			}
 			return nil
 		}
-		if len(wave) >= 2 && wave[0].file.Info.Kind == nzb.KindUnknown && wave[1].file.Info.Kind == nzb.KindUnknown &&
+		if leadingUnknown &&
 			!unreadable[wave[0]] && !unreadable[wave[1]] && len(cands) == 0 {
 			if !wave[0].SizeKnown() && !wave[1].SizeKnown() {
 				return incompleteError("leading files %s and %s are missing", wave[0].Name(), wave[1].Name())
@@ -2173,8 +2238,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			pf.rememberDiscName(pr.seg.name)
 			if yn := path.Base(strings.ReplaceAll(pr.seg.name, `\`, "/")); yn != "" && yn != "." {
 				if info := nzb.Classify(yn); info.Kind != nzb.KindUnknown && !nzb.IsObfuscated(yn) {
-					b.rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = yn, info, false })
-					pf.setName(yn)
+					b.rel.identifyFile(pf, yn, info, false)
 					continue
 				}
 			}
@@ -2221,8 +2285,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			} else if par2File != nil {
 				if base := par2File.BaseName(); base != "" && base != "." && !nzb.IsObfuscated(base) {
 					info := nzb.Classify(base)
-					b.rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = base, info, false })
-					pf.setName(base)
+					b.rel.identifyFile(pf, base, info, false)
 					named[pf] = true
 				}
 			}

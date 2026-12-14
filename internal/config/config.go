@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -78,14 +79,16 @@ type Config struct {
 	// Stremio subtitle add-ons). Empty means OpenSubtitles alone, as before.
 	Subtitles Subtitles `json:"subtitles,omitempty"`
 	// LiveTV holds owner Live TV options (logo index, health sweep).
-	LiveTV      LiveTV      `json:"liveTV,omitempty"`
-	LLM         LLM         `json:"llm"`
-	Updates     Updates     `json:"updates"`
-	Plugins     Plugins     `json:"plugins,omitempty"`
-	Spike       Spike       `json:"spike"`
-	Downloads   Downloads   `json:"downloads"`
-	Markers     Markers     `json:"markers"`
-	RemuxDB     RemuxDB     `json:"remuxdb"`
+	LiveTV    LiveTV    `json:"liveTV,omitempty"`
+	LLM       LLM       `json:"llm"`
+	Updates   Updates   `json:"updates"`
+	Plugins   Plugins   `json:"plugins,omitempty"`
+	Spike     Spike     `json:"spike"`
+	Downloads Downloads `json:"downloads"`
+	Markers   Markers   `json:"markers"`
+	RemuxDB   RemuxDB   `json:"remuxdb"`
+	// Telemetry is the optional OpenTelemetry export.
+	Telemetry   Telemetry   `json:"telemetry"`
 	Personalize Personalize `json:"personalize"`
 	Extras      Extras      `json:"extras"`
 	Debrid      Debrid      `json:"debrid"`
@@ -194,6 +197,7 @@ func upgradeFrontendPublishedAddresses(doc map[string]any) bool {
 }
 
 type Server struct {
+	MediaDelivery string `json:"mediaDelivery"`
 	// NodeRoles is node-local; empty retains every full-server responsibility.
 	NodeRoles NodeRoles `json:"nodeRoles,omitempty"`
 	// InternalAddress is the authenticated private transport origin, never a
@@ -223,8 +227,8 @@ type Server struct {
 	BindAddress              string `json:"bindAddress"`
 	FriendlyName             string `json:"friendlyName"`
 	// ResumeAfterSeconds is how far into a title a viewer must be before
-	// their position is kept as a resume point. 0 keeps the default, 5% of
-	// the title.
+	// their position is kept as a resume point. 0 keeps the app defaults,
+	// one minute for Plex and 5% of the title for shared progress.
 	ResumeAfterSeconds int `json:"resumeAfterSeconds,omitempty"`
 	// PausedStreamMinutes is how long a paused stream is kept before Ether
 	// closes it (2–1440 minutes; effective minimum is about 2 minutes).
@@ -246,7 +250,8 @@ type Server struct {
 	ClusterWeight int `json:"clusterWeight,omitempty"`
 	// WebFrameOrigins permits embedding the owner UI in these exact HTTP(S)
 	// origins (for example a dashboard). Empty denies framing everywhere.
-	WebFrameOrigins []string `json:"webFrameOrigins,omitempty"`
+	WebFrameOrigins []string     `json:"webFrameOrigins,omitempty"`
+	Contact         OwnerContact `json:"contact,omitzero"`
 }
 
 // PausedStreamRetention returns the configured paused-stream retention, or 0
@@ -284,12 +289,9 @@ type Plex struct {
 	// apps still display Plex's own rating. Date-added stays the catalogue
 	// release/air date.
 	UsePlexMetadata *bool `json:"usePlexMetadata,omitempty"`
-	DisableWebhooks bool  `json:"disableWebhooks,omitempty"`
-	// Delivery is how a direct-play media route reaches the client: "relay"
-	// (default) streams the bytes through Ether; "redirect" answers an
-	// eligible TorBox part read with a temporary file URL after admission.
-	// The player fetches the bytes directly. Unrecognised values relay.
-	Delivery string `json:"delivery,omitempty"`
+	// ShowUnwatchedEpisodeCounts defaults to on for existing configurations.
+	ShowUnwatchedEpisodeCounts *bool `json:"showUnwatchedEpisodeCounts,omitempty"`
+	DisableWebhooks            bool  `json:"disableWebhooks,omitempty"`
 	// Remote access
 	RemoteAccess bool     `json:"remoteAccess"`
 	UseUPnP      bool     `json:"useUpnp"`
@@ -570,6 +572,10 @@ type IndexerImport struct {
 	DailyGrabs          int  `json:"dailyGrabs"`
 	Priority            int  `json:"priority"`
 	Enabled             bool `json:"enabled"`
+	// CategoriesKnown distinguishes older imports from a sync with empty lists.
+	CategoriesKnown bool  `json:"categoriesKnown,omitempty"`
+	MovieCategories []int `json:"movieCategories,omitempty"`
+	TVCategories    []int `json:"tvCategories,omitempty"`
 }
 
 // Indexer kinds (Indexer.Kind).
@@ -611,7 +617,8 @@ func (ix Indexer) IsAddon() bool { return ix.Kind == IndexerKindAddon }
 func (ix Indexer) UsesBackend() bool { return ix.IsBuiltin() || ix.IsStremio() || ix.IsAddon() }
 
 type Cache struct {
-	Storage string `json:"storage,omitempty"` // local (default) or shared; restart required
+	MemoryBytes int64  `json:"memoryBytes,omitempty"` // optional in-process playback retention
+	Storage     string `json:"storage,omitempty"`     // local (default) or shared; restart required
 
 	PreloadEnabled         bool   `json:"preloadEnabled,omitempty"`
 	PreloadBudgetBytes     int64  `json:"preloadBudgetBytes,omitempty"`
@@ -730,11 +737,6 @@ type Resolver struct {
 	HardSubtitles   string `json:"hardSubtitles,omitempty"`
 	HealthRace      int    `json:"healthRace"`      // 0 = ranked checks; >0 = first healthy of bounded concurrent candidates
 	OptimisticStart bool   `json:"optimisticStart"` // return top NZB before background health check
-	// PreferLocalFiles plays a file a source plugin serves from an
-	// owner-granted folder before any downloaded or streamed release,
-	// whatever its quality. Filters, Never-play fallback tiers, the
-	// viewer's audio language and title identity still apply.
-	PreferLocalFiles bool `json:"preferLocalFiles,omitempty"`
 	// CustomFormats are the custom format definitions profiles score
 	// (QualityProfile.CustomFormatScores).
 	CustomFormats      []core.CustomFormat `json:"customFormats,omitempty"`
@@ -794,10 +796,14 @@ type Resolver struct {
 	// SourceOrder orders releases of equivalent quality by source family and
 	// by indexer for each kind of content. Empty keeps the behaviour above.
 	SourceOrder SourceOrder `json:"sourceOrder,omitzero"`
-	// SourceAlwaysFirst puts the preferred source first even when the
-	// other source has a better or better-fitting release: every Usenet
-	// release, or every known-cached debrid release, before the rest. The
-	// other source is still the fallback. Needs "usenet" or "debrid".
+	// SourceAlwaysFirst makes the preferred source an override rather than
+	// a tie-break. Needs "usenet" or "debrid".
+	//   - "usenet" (Always Usenet): only Usenet releases, and local files
+	//     on Auto, are used. Other sources are never tried, and owner pins
+	//     and saved version choices on them are skipped.
+	//   - "debrid" (Always cached debrid): every known-cached debrid
+	//     release goes before the rest, even when another release is
+	//     better or fits better. The other releases stay as fallbacks.
 	SourceAlwaysFirst bool `json:"sourceAlwaysFirst,omitempty"`
 	// SourceScoreMargin is how far below the leader's score a release of
 	// the same quality tier may be and still be moved first for its
@@ -833,7 +839,8 @@ type Quality struct {
 	// MigratedRules marks the one-time move of the v0.3.20 mapping
 	// (per-media defaults, library profiles, remote and viewer caps) into
 	// rules as done, so cluster peers do not repeat it.
-	MigratedRules int `json:"migratedRules,omitempty"`
+	MigratedRules  int `json:"migratedRules,omitempty"`
+	FormatDefaults int `json:"formatDefaults,omitempty"`
 	// RulesMigration is the v0.3.20 mapping config load could not finish
 	// alone (it needs the libraries and viewers); the app applies it once
 	// at startup and clears it. Delete with the migration.
@@ -1175,6 +1182,23 @@ type LiveTV struct {
 	// viewer. "fastest", "balanced" or "rocksolid"; empty means balanced.
 	// A channel may override it.
 	Stability string `json:"stability,omitempty"`
+	// DVR configures scheduled recordings.
+	DVR LiveTVDVR `json:"dvr,omitzero"`
+}
+
+// LiveTVDVR configures scheduled Live TV recordings.
+type LiveTVDVR struct {
+	// Path is the recordings folder; empty is <data dir>/recordings.
+	Path string `json:"path,omitempty"`
+	// PrePadSeconds and PostPadSeconds are the default padding for new
+	// rules and one-offs. Zero uses 60 and 120.
+	PrePadSeconds  int `json:"prePadSeconds,omitempty"`
+	PostPadSeconds int `json:"postPadSeconds,omitempty"`
+	// MaxGB caps the size of the recordings folder; 0 is no cap.
+	MaxGB int `json:"maxGb,omitempty"`
+	// MinFreeGB is the free disk space recordings leave; 0 uses 10 and a
+	// negative value keeps none.
+	MinFreeGB int `json:"minFreeGb,omitempty"`
 }
 
 const (
@@ -1319,9 +1343,10 @@ func defaultDataDir(goos string, getenv func(string) string, home func() (string
 		// when computed (in tests) on a non-Windows host.
 		return strings.TrimRight(base, `\/`) + `\Ether`
 	case "darwin":
-		if h, err := home(); err == nil {
+		if h, err := home(); err == nil && (path.IsAbs(h) || filepath.IsAbs(h)) {
 			return filepath.Join(h, "Library", "Application Support", "Ether")
 		}
+		return "/Library/Application Support/Ether"
 	case "linux":
 		if euid() == 0 {
 			return "/var/lib/ether"
@@ -1330,8 +1355,10 @@ func defaultDataDir(goos string, getenv func(string) string, home func() (string
 			return filepath.Join(v, "ether")
 		}
 	}
-	h, _ := home()
-	return filepath.Join(h, ".local", "share", "ether")
+	if h, err := home(); err == nil && (path.IsAbs(h) || filepath.IsAbs(h)) {
+		return filepath.Join(h, ".local", "share", "ether")
+	}
+	return "/var/lib/ether"
 }
 
 // Store loads, saves and broadcasts the config.
@@ -1586,6 +1613,7 @@ func decodeOverDefaults(defaults Config, b []byte) (Config, bool, error) {
 	upgradeClientIdentity(file)
 	upgradeFrontendPublishedAddresses(file)
 	keepStoredAutoUpdate(file)
+	migrateMediaDelivery(file)
 	doc := toDoc(defaults)
 	mergeDoc(doc, file)
 	cfg, err := fromDoc(doc)
@@ -1645,7 +1673,10 @@ func decodeStartupConfig(defaults Config, b []byte) (Config, bool, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return Config{}, false, fmt.Errorf("invalid data after the top-level value")
 	}
-	dropped := stripFrontendServerNames(file)
+	dropped := migrateMediaDelivery(file)
+	if stripFrontendServerNames(file) {
+		dropped = true
+	}
 	if migratePluginLibraryBudget(file) {
 		dropped = true
 	}
@@ -1896,17 +1927,18 @@ func (c Cache) PlaybackReadAhead() time.Duration {
 func (c Config) EffectiveCache() Cache {
 	if c.Cache.Storage == "shared" && c.SharedCache != nil {
 		p := *c.SharedCache
-		p.Dir, p.Storage = c.Cache.Dir, "shared"
+		p.Dir, p.Storage, p.MemoryBytes = c.Cache.Dir, "shared", c.Cache.MemoryBytes
 		return p
 	}
 	return c.Cache
 }
 
 // SetCachePolicy updates the shared policy only when this node joins the NAS pool.
+// Dir, Storage and MemoryBytes stay per node; compileSettingLock mirrors this list.
 func (c *Config) SetCachePolicy(p Cache) {
 	c.Cache = p
 	if p.Storage == "shared" {
-		p.Dir, p.Storage = "", ""
+		p.Dir, p.Storage, p.MemoryBytes = "", "", 0
 		c.SharedCache = &p
 	}
 }

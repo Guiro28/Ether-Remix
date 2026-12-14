@@ -6,13 +6,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/httpclient"
-	"github.com/braedonsaunders/ether/internal/retryafter"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +21,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/ramcache"
+	"github.com/braedonsaunders/ether/internal/retryafter"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // Streaming parameters. The segment cache stores fixed blocks; HTTP range
@@ -44,12 +48,23 @@ const (
 	tailPrefetchBytes   = 2 << 20  // container index (MKV Cues / MP4 moov) at the end
 	maxRangeAttempts    = 4
 	maxLinkFailures     = 3
+	expiryRelinkWindow  = 5 * time.Minute
 	readAtDefaultBudget = 2 * time.Minute
 	// bodyStallTimeout bounds a media read that receives no bytes at all.
 	// The transport only times out headers; a CDN connection that stays
 	// open but stops sending would otherwise hold a block's flight (and
 	// every reader waiting on it) for the file's lifetime.
 	bodyStallTimeout = 15 * time.Second
+	// A player joining a warm range may share healthy work, but must get
+	// its own demand request before the speculative window times out.
+	warmDemandWait = time.Second
+	// pluginFirstByteWait bounds the wait for the FIRST body byte of a
+	// demand read on a plugin direct stream (Payload.PluginStream). An
+	// Easynews region nobody has read recently needs 30-150 s before its
+	// first byte (measured), far past bodyStallTimeout; cancelling and
+	// re-asking does not shorten it, so the demand read holds one
+	// connection. Later bytes keep bodyStallTimeout.
+	pluginFirstByteWait = 180 * time.Second
 )
 
 // errRunCancelled marks blocks whose read-ahead run was cancelled by a
@@ -60,6 +75,11 @@ var errRunCancelled = errors.New("debrid: read-ahead cancelled")
 // bodyStallTimeout; the read is retried from the block it stopped in.
 var errBodyStalled = errors.New("debrid: media response stalled")
 
+// errFirstByteStalled is a plugin stream's demand read that got no body
+// byte within pluginFirstByteWait. The wait was the retry budget, so the
+// range fails instead of asking again. It is also an errBodyStalled.
+var errFirstByteStalled = fmt.Errorf("%w before the first byte", errBodyStalled)
+
 // EngineOptions configure an Engine.
 type EngineOptions struct {
 	// Inner serves every non-debrid payload (the Usenet stream engine).
@@ -68,7 +88,8 @@ type EngineOptions struct {
 	// core.HealthChecker.
 	Health core.HealthChecker
 	// Cache stores fetched blocks on disk (nil keeps them in memory only).
-	Cache core.SegmentCache
+	Cache       core.SegmentCache
+	MemoryCache *ramcache.Cache
 	// HTTPClient and HedgeClient read media; they must use separate
 	// connection pools so a hedged request opens a fresh connection.
 	HTTPClient  *http.Client
@@ -85,17 +106,21 @@ type EngineOptions struct {
 // Engine implements core.Engine and core.HealthChecker: debrid payloads
 // are served from HTTPS range requests; anything else goes to Inner.
 type Engine struct {
-	svc   *Service
-	inner core.Engine
-	inHC  core.HealthChecker
-	cache core.SegmentCache
-	hc    *http.Client
-	hedge *http.Client
-	log   *slog.Logger
-	now   func() time.Time
-	delay time.Duration
-	block int64
-	stall time.Duration // bodyStallTimeout; tests shorten it
+	svc         *Service
+	inner       core.Engine
+	inHC        core.HealthChecker
+	cache       core.SegmentCache
+	memoryCache *ramcache.Cache
+	hc          *http.Client
+	hedge       *http.Client
+	log         *slog.Logger
+	now         func() time.Time
+	delay       time.Duration
+	block       int64
+	stall       time.Duration // bodyStallTimeout; tests shorten it
+
+	historyMu sync.Mutex
+	history   *lru.Cache[historyKey, []byte] // pass-through only
 
 	// limit caps connections per media host across both owned transports;
 	// backoff spaces requests to a host whose connections keep failing.
@@ -112,6 +137,7 @@ type Engine struct {
 	// account, so a file whose provider-pinned edge died can replay its
 	// link on another edge of the same account (see reroute).
 	recent recentEdges
+	spans  hostSpans
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -211,7 +237,7 @@ func streamingTransport(limit *connCap, cap egress.Capability) *http.Transport {
 // Behind a proxy, HTTPS media rides a CONNECT tunnel per host, so the dial
 // address is the proxy shared by every host: cap by the real host, like
 // hostGate, reduce and hedgeAllowed. Plain HTTP keeps the dial-address cap.
-type capKeyTransport struct{ t *http.Transport }
+type capKeyTransport struct{ t http.RoundTripper }
 
 func (c capKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme == "https" {
@@ -220,11 +246,15 @@ func (c capKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return c.t.RoundTrip(req)
 }
 
-func (c capKeyTransport) CloseIdleConnections() { c.t.CloseIdleConnections() }
+func (c capKeyTransport) CloseIdleConnections() {
+	if t, ok := c.t.(interface{ CloseIdleConnections() }); ok {
+		t.CloseIdleConnections()
+	}
+}
 
 // NewEngine wraps inner with debrid streaming.
 func NewEngine(svc *Service, opts EngineOptions) *Engine {
-	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, hc: opts.HTTPClient, hedge: opts.HedgeClient,
+	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, memoryCache: opts.MemoryCache, hc: opts.HTTPClient, hedge: opts.HedgeClient,
 		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, files: map[string]*remoteFile{}}
 	if svc != nil {
 		svc.libnupIdle = func(provider, id string, remove func() error) error {
@@ -261,22 +291,24 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	limit := newConnCap(defaultHostConnections)
 	limit.dialGap = 250 * time.Millisecond
 	var owned []*http.Client
-	client := func(t *http.Transport) *http.Client {
-		var transport http.RoundTripper = capKeyTransport{t}
+	client := func() *http.Client {
+		t := newStreamingTransport(limit)
+		guard := &safefetch.Guard{Dial: t.DialContext}
+		guarded := guard.Client(&http.Client{Transport: t})
+		owned = append(owned, guarded)
+		guarded.Transport = egress.WrapMediaFlow(capKeyTransport{guarded.Transport}, true)
 		if opts.WrapMediaTransport != nil {
-			transport = opts.WrapMediaTransport(transport)
+			wrapped := *guarded
+			wrapped.Transport = opts.WrapMediaTransport(guarded.Transport)
+			return &wrapped
 		}
-		return &http.Client{Transport: egress.WrapMediaFlow(transport, true)}
+		return guarded
 	}
 	if e.hc == nil {
-		t := newStreamingTransport(limit)
-		e.hc = client(t)
-		owned = append(owned, e.hc)
+		e.hc = client()
 	}
 	if e.hedge == nil {
-		t := newStreamingTransport(limit)
-		e.hedge = client(t)
-		owned = append(owned, e.hedge)
+		e.hedge = client()
 	}
 	e.hcReplay = noRedirect(e.hc)
 	e.hedgeReplay = noRedirect(e.hedge)
@@ -298,6 +330,12 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	}
 	if e.delay == 0 {
 		e.delay = defaultHedgeDelay
+	}
+	if _, configurable := e.cache.(passThroughCache); configurable || e.cache == nil {
+		e.history = lru.New(lru.Options[historyKey, []byte]{
+			MaxCost: historyBytesTotal,
+			Cost:    func(_ historyKey, data []byte) int64 { return int64(len(data)) },
+		})
 	}
 	if e.block <= 0 {
 		e.block = defaultBlockSize
@@ -382,7 +420,11 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 	if err != nil {
 		return nil, err
 	}
-	s := &httpSource{f: f, last: -2, priority: func() bool { return callerUrgent(ctx) }}
+	s := &httpSource{
+		f: f, last: -2,
+		priority: func() bool { return callerUrgent(ctx) },
+		allowAdd: func() bool { return mayTrialAdd(ctx) },
+	}
 	p, _ := f.payload()
 	if err := e.checkMediaPause(p.Provider, p.URL); err != nil {
 		e.releaseFile(f)
@@ -528,7 +570,7 @@ func (e *Engine) Check(ctx context.Context, payload []byte) (bool, error) {
 // CheckRelease is Check with the release ID, passed through to the inner
 // checker for Usenet payloads so its reads are cached under that ID.
 // Implements core.ReleaseHealthChecker.
-func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []byte) (bool, error) {
+func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []byte) (ok bool, resultErr error) {
 	if !IsPayload(payload) {
 		if e.inHC == nil {
 			return true, nil
@@ -544,7 +586,14 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []b
 	}
 	// Health checks have no release id; the payload carries it so the head
 	// block lands where Open will look for it.
+	start := time.Now()
+	var open time.Duration
+	defer func() {
+		e.log.DebugContext(ctx, "debrid health check", "release", healthKey(p),
+			"open", open, "head", time.Since(start)-open, "ok", ok && resultErr == nil)
+	}()
 	f, err := e.acquireFile(ctx, healthKey(p), payload)
+	open = time.Since(start)
 	if err != nil {
 		return false, err
 	}
@@ -613,7 +662,9 @@ func (e *Engine) acquireFile(ctx context.Context, releaseID string, payload []by
 	if p.Target != nil && p.Path != "" && (!fileIdentityMatches(File{Path: p.Path}, p.Target) || !chosenFileMatchesTarget(p.Path, p.Target)) {
 		return nil, fmt.Errorf("debrid: payload file %q does not match target episode: %w", p.Path, core.ErrReleaseRejected)
 	}
-	e.svc.reusePlayTrial(ctx, p)
+	if !e.svc.reusePlayTrial(ctx, p, false) {
+		return nil, ErrGone
+	}
 	if releaseID == "" {
 		releaseID = healthKey(p)
 	}
@@ -656,6 +707,7 @@ func (e *Engine) releaseFile(f *remoteFile) {
 	replaced := idle && e.files[f.id] != f
 	var hunt context.CancelFunc
 	if idle {
+		f.clearHistory()
 		// The transition completes inside e.mu: acquireFile revives files
 		// under the same lock, so a concurrent reopen can neither slip a
 		// closed stamp onto the revived file nor dodge it.
@@ -723,13 +775,15 @@ func (m fetchMode) String() string {
 }
 
 type blockFlight struct {
-	done    chan struct{}
-	data    []byte
-	err     error
-	mode    fetchMode
-	first   int64        // run start; urgent readers steal later blocks of a prefetch run
-	demand  *atomic.Bool // shared by the run: a viewer joined its queued range
-	capWait *capWaitRecord
+	done     chan struct{}
+	received atomic.Bool // head block was fully read, even if cache publication is pending
+	data     []byte
+	err      error
+	mode     fetchMode
+	first    int64        // run start; urgent readers steal later blocks of a prefetch run
+	demand   *atomic.Bool // shared by the run: a viewer joined its queued range
+	capWait  *capWaitRecord
+	stopWarm context.CancelFunc // shared by a speculative warm run
 }
 
 type remoteFile struct {
@@ -749,7 +803,14 @@ type remoteFile struct {
 	linkMu         sync.Mutex // serializes refreshes
 	mu             sync.Mutex
 	pl             Payload
+	addonChanged   chan struct{} // closed when the verified add-on target changes
 	gen            int
+	spanHost       string // last edge serving ranges for spanGen
+	spanGen        int
+	expiredGen     int          // guarded by mu, like gen
+	expiryAttempts [2]time.Time // guarded by linkMu, oldest first
+	expiryRetryAt  time.Time    // guarded by linkMu
+	hasMedia       atomic.Bool
 	linkFails      int                  // link generations that failed in a row
 	relinkAt       time.Time            // earliest next dead-link refresh; guarded by linkMu
 	failedGen      int                  // last generation counted in linkFails (-1 = none)
@@ -775,6 +836,7 @@ type remoteFile struct {
 	mediaPauseKey   string
 	mediaPause      mediaPause
 
+	delivered    *lru.Cache[int64, struct{}] // guarded by Engine.historyMu
 	bmu          sync.Mutex
 	flights      map[int64]*blockFlight
 	mem          *lru.Cache[int64, []byte]
@@ -803,7 +865,7 @@ func (e *Engine) newFile(id string, p Payload) *remoteFile {
 	_, conns, _ := e.tuning()
 	size := p.streamSize()
 	f := &remoteFile{e: e, id: id, tag: p.fileTag(), size: size, pl: p,
-		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile}), stored: map[int64]bool{}, failedGen: -1,
+		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile}), stored: map[int64]bool{}, failedGen: -1, expiredGen: -1,
 		conns: make(chan struct{}, conns), raSlots: make(chan struct{}, max(1, conns-1)),
 		sustainSlot: make(chan struct{}, 1), yieldSig: make(chan struct{}), rerouteSem: make(chan struct{}, 1)}
 	f.nblocks = (size + e.block - 1) / e.block
@@ -872,6 +934,9 @@ func (f *remoteFile) endHuntLocked() context.CancelFunc {
 
 func (f *remoteFile) adopt(p Payload) {
 	f.mu.Lock()
+	if f.pl.AddonStream == nil {
+		f.pl.AddonStream = p.AddonStream
+	}
 	var hunt context.CancelFunc
 	if p.URL != "" && p.Expires.After(f.pl.Expires) {
 		hunt = f.endHuntLocked()
@@ -880,6 +945,10 @@ func (f *remoteFile) adopt(p Payload) {
 		// to the right place.
 		f.pl.URL, f.pl.Expires, f.pl.RefreshAt, f.pl.noCache = p.URL, p.Expires, p.RefreshAt, p.noCache
 		f.pl.Provider, f.pl.Kind, f.pl.TorrentID, f.pl.FileID, f.pl.Link, f.pl.Zip = p.Provider, p.Kind, p.TorrentID, p.FileID, p.Link, p.Zip
+		f.pl.Redirectable, f.pl.PlainAddonStream = p.Redirectable, p.PlainAddonStream
+		f.pl.MediaLink, f.pl.PluginStream, f.pl.StreamProvider = p.MediaLink, p.PluginStream, p.StreamProvider
+		f.pl.Headers, f.pl.Origin, f.pl.DisplayOrigin = p.Headers, p.Origin, p.DisplayOrigin
+		f.pl.DirectRedirectUnsafe, f.pl.directUnresolved = p.DirectRedirectUnsafe, p.directUnresolved
 		f.pl.OnReplayEdge = p.OnReplayEdge // a provider link arrives unmarked; a resumed replay stays marked
 		f.routeDegraded = false            // the provider's new route answers for itself; any old hunt is moot
 		f.gen++
@@ -904,17 +973,14 @@ func (f *remoteFile) payload() (Payload, int) {
 // account and replay marker travel together), refreshing when the current
 // one is stale or (force) failed at generation gen.
 func (f *remoteFile) link(ctx context.Context, force bool, gen ...int) (Payload, int, error) {
-	p, g := f.payload()
-	if !force && f.e.svc.fresh(p) {
+	p, g, expired := f.linkSnapshot()
+	if !force && !expired && f.e.svc.fresh(p) {
 		return p, g, nil
 	}
 	f.linkMu.Lock()
 	defer f.linkMu.Unlock()
-	p, g = f.payload()
-	if force && len(gen) > 0 && g != gen[0] {
-		return p, g, nil // someone else already refreshed
-	}
-	if !force && f.e.svc.fresh(p) {
+	p, g, expired = f.linkSnapshot()
+	if !expired && (force && len(gen) > 0 && g != gen[0] || !force && f.e.svc.fresh(p)) {
 		return p, g, nil
 	}
 	// Serialize the dead-link cooldown with the actual refresh. Cancelled
@@ -932,19 +998,42 @@ func (f *remoteFile) link(ctx context.Context, force bool, gen ...int) (Payload,
 			ctx = core.WithPlaybackDelivery(ctx)
 		}
 	}
-	out, err := f.e.svc.Refresh(ctx, p, force)
+	if isAnalysisRead(ctx) {
+		if err := f.e.svc.checkAnalysisAccount(p.Provider); err != nil {
+			return p, g, err
+		}
+	}
+	var out Payload
+	var err error
+	if expired {
+		out, err = f.renewExpiredLink(ctx, p)
+	} else {
+		out, err = f.e.svc.Refresh(ctx, p, force)
+	}
 	if err != nil {
 		f.e.stats.errors.Add(1)
 		return Payload{}, g, err
 	}
 	f.e.stats.refreshes.Add(1)
 	f.mu.Lock()
-	if !f.pl.sameStreamEncoding(out) || out.streamSize() != f.size {
+	if f.gen != g {
+		p, g = f.pl, f.gen
 		f.mu.Unlock()
+		return p, g, nil
+	}
+	if !p.sameStreamEncoding(out) || out.streamSize() != f.size {
+		f.mu.Unlock()
+		if expired {
+			f.expiryRetryAt = f.e.now().Add(expiryRelinkWindow)
+			return Payload{}, g, fmt.Errorf("the renewed link served a different file size: %w", core.ErrSourceUnavailable)
+		}
 		return Payload{}, g, fmt.Errorf("debrid: %s changed size: %w", p.Name(), core.ErrArticleCorrupt)
 	}
 	moved := out.TorrentID != p.TorrentID || out.Provider != p.Provider
 	f.pl = out
+	if out.URL != p.URL && !out.directUnresolved {
+		f.notifyAddonTargetLocked()
+	}
 	f.routeDegraded = false // a freshly minted link answers for its own route
 	f.gen++
 	g = f.gen
@@ -957,6 +1046,53 @@ func (f *remoteFile) link(ctx context.Context, force bool, gen ...int) (Payload,
 		f.e.kickLeases() // lease the torrent the file now streams from
 	}
 	return out, g, nil
+}
+
+// renewExpiredLink runs under linkMu so one file only has one active renewal.
+func (f *remoteFile) renewExpiredLink(ctx context.Context, p Payload) (Payload, error) {
+	if err := ctx.Err(); err != nil {
+		return p, err
+	}
+	if p.OnDemand && !core.OnDemandStreamsAllowed(ctx) {
+		return p, core.ErrForegroundOnly
+	}
+	now := f.e.now()
+	if now.Before(f.expiryRetryAt) || now.Before(f.expiryAttempts[0].Add(expiryRelinkWindow)) {
+		return p, fmt.Errorf("debrid: could not renew the expired link for %s: %w", p.Name(), core.ErrSourceUnavailable)
+	}
+	f.expiryAttempts[0], f.expiryAttempts[1] = f.expiryAttempts[1], now
+
+	refreshCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	svc := f.e.svc
+	var out Payload
+	var err error
+	if p.IsDirect() && (p.OnDemand || p.AddonStream != nil && p.AddonStream.IndexerID != "" || p.redirectedFromAddon()) {
+		out, err = svc.refreshAddonStream(refreshCtx, p, p.redirectedFromAddon() && !f.hasMedia.Load())
+	} else {
+		out, err = svc.Refresh(refreshCtx, p, true)
+	}
+	if err != nil && ctx.Err() == nil {
+		// Concurrent reads must not each submit an add-on open or provider
+		// request after a renewal has already failed.
+		f.expiryRetryAt = now.Add(expiryRelinkWindow)
+		err = fmt.Errorf("debrid: could not renew the expired link for %s: %w: %w", p.Name(), core.ErrSourceUnavailable, sanitize(err))
+	}
+	return out, err
+}
+
+func (f *remoteFile) linkSnapshot() (Payload, int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pl, f.gen, f.expiredGen == f.gen
+}
+
+func (f *remoteFile) markLinkExpired(gen int) {
+	f.mu.Lock()
+	if f.gen == gen {
+		f.expiredGen = gen
+	}
+	f.mu.Unlock()
 }
 
 // moveFromHost changes provider without regenerating links on the blocked host.
@@ -1230,15 +1366,34 @@ func (f *remoteFile) memGetLocked(idx int64) []byte {
 	if data := f.edges[idx]; data != nil {
 		return data
 	}
-	data, _ := f.mem.Get(idx)
+	if data, ok := f.mem.Get(idx); ok {
+		return data
+	}
+	if data := f.cacheBlock(idx); data != nil {
+		return data
+	}
+	return f.historyBlock(idx)
+}
+
+func (f *remoteFile) memoryKey(idx int64) ramcache.Key {
+	return ramcache.Key{Kind: ramcache.Debrid, ID: f.id, Tag: f.tag, Index: idx}
+}
+
+func (f *remoteFile) cacheBlock(idx int64) []byte {
+	data, _ := f.e.memoryCache.Get(f.memoryKey(idx)).([]byte)
 	return data
+}
+
+func (f *remoteFile) pinnedBlock(idx int64) bool {
+	start := idx * f.e.block
+	return start < pinnedHeadBytes || start >= max(pinnedHeadBytes, f.size-pinnedTailBytes)
 }
 
 func (f *remoteFile) memPutLocked(idx int64, data []byte) {
 	// Cache only completed blocks. Failed/cancelled flights never publish here.
 	// The remoteFile key and tag bind these bytes to one release and file.
-	start := idx * f.e.block
-	if start < pinnedHeadBytes || start >= max(pinnedHeadBytes, f.size-pinnedTailBytes) {
+	f.e.memoryCache.Put(f.memoryKey(idx), data, int64(cap(data)))
+	if f.pinnedBlock(idx) {
 		if f.edges == nil {
 			f.edges = make(map[int64][]byte)
 		}
@@ -1257,7 +1412,7 @@ func (f *remoteFile) dropMemory() {
 
 // present reports whether a block needs no fetch.
 func (f *remoteFile) presentLocked(idx int64) bool {
-	if f.edges[idx] != nil || f.mem.Contains(idx) {
+	if f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil {
 		return true
 	}
 	if _, ok := f.flights[idx]; ok {
@@ -1281,11 +1436,14 @@ func (f *remoteFile) presentOnDiskLocked(idx int64) bool {
 	return f.stored[idx]
 }
 
-func (f *remoteFile) diskGet(idx int64) ([]byte, bool) {
+func (f *remoteFile) diskGet(ctx context.Context, idx int64) ([]byte, bool) {
 	if f.e.cache == nil {
 		return nil, false
 	}
-	raw, ok := f.e.cache.Get(f.id, int(idx))
+	raw, ok := core.GetCachedSegment(ctx, f.e.cache, f.id, int(idx))
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	if !ok || int64(len(raw)) != 8+f.blockLen(idx) || !bytes.Equal(raw[:8], f.tag[:]) {
 		// Evicted, or another file's block: not present for this file.
 		f.bmu.Lock()
@@ -1305,13 +1463,13 @@ type segmentPeeker interface {
 // diskHas reports whether this file's block idx is on disk, checking its
 // size and file tag without reading the block. Preload verification uses
 // it; diskGet read and checksummed every shelved block on each pass.
-func (f *remoteFile) diskHas(idx int64) bool {
+func (f *remoteFile) diskHas(ctx context.Context, idx int64) bool {
 	if f.e.cache == nil {
 		return false
 	}
 	p, ok := f.e.cache.(segmentPeeker)
 	if !ok {
-		_, ok = f.diskGet(idx)
+		_, ok = f.diskGet(ctx, idx)
 		return ok
 	}
 	prefix, size, ok := p.Peek(f.id, int(idx), 8)
@@ -1325,13 +1483,21 @@ func (f *remoteFile) diskHas(idx int64) bool {
 }
 
 func (f *remoteFile) diskPut(idx int64, data []byte) {
-	if f.e.cache == nil {
+	if f.e.passThrough() {
 		return
 	}
-	buf := make([]byte, 8+len(data))
-	copy(buf, f.tag[:])
-	copy(buf[8:], data)
-	if err := f.e.cache.Put(f.id, int(idx), buf); err == nil {
+	var err error
+	if pw, ok := f.e.cache.(core.SegmentPartsWriter); ok {
+		// The cache writes the tag and the block as they are: no joined
+		// copy of each block just to prepend eight bytes.
+		err = pw.PutParts(f.id, int(idx), f.tag[:], data)
+	} else {
+		buf := make([]byte, 8+len(data))
+		copy(buf, f.tag[:])
+		copy(buf[8:], data)
+		err = f.e.cache.Put(f.id, int(idx), buf)
+	}
+	if err == nil {
 		f.bmu.Lock()
 		f.stored[idx] = true
 		f.bmu.Unlock()
@@ -1345,7 +1511,11 @@ func (f *remoteFile) block(ctx context.Context, idx int64, mode fetchMode, runBl
 	if idx < 0 || idx >= f.nblocks {
 		return nil, io.EOF
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(readAtDefaultBudget)
+	}
+	for attempt := 0; attempt < 3; {
 		f.bmu.Lock()
 		if d := f.memGetLocked(idx); d != nil {
 			f.bmu.Unlock()
@@ -1382,7 +1552,7 @@ func (f *remoteFile) block(ctx context.Context, idx int64, mode fetchMode, runBl
 		}
 		f.bmu.Unlock()
 		if fl == nil {
-			if d, ok := f.diskGet(idx); ok {
+			if d, ok := f.diskGet(ctx, idx); ok {
 				f.e.stats.diskHits.Add(1)
 				if mode != fetchPrefetch {
 					f.bmu.Lock()
@@ -1390,6 +1560,9 @@ func (f *remoteFile) block(ctx context.Context, idx int64, mode fetchMode, runBl
 					f.bmu.Unlock()
 				}
 				return d, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			if runCtx == nil {
 				if isAnalysisRead(ctx) || mode == fetchPrefetch || mode == fetchMetadata {
@@ -1404,10 +1577,31 @@ func (f *remoteFile) block(ctx context.Context, idx int64, mode fetchMode, runBl
 		if fl.demand != nil && mode == fetchUrgent && callerUrgent(ctx) {
 			f.promoteDemand(fl)
 		}
+		var warmWait *time.Timer
+		if fl.stopWarm != nil && mode == fetchUrgent && callerUrgent(ctx) {
+			warmWait = time.AfterFunc(warmDemandWait, fl.stopWarm)
+		}
 		select {
 		case <-fl.done:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			if warmWait != nil {
+				warmWait.Stop()
+			}
+			if mode != fetchDurable {
+				return nil, ctx.Err()
+			}
+			select {
+			case <-fl.done:
+				// Honor a result that settled as the deadline expired.
+			default:
+				if fl.received.Load() {
+					return fl.data, nil
+				}
+				return nil, ctx.Err()
+			}
+		}
+		if warmWait != nil {
+			warmWait.Stop()
 		}
 		if fl.err == nil {
 			if read, _ := ctx.Value(capResponseKey{}).(*capResponseRead); read != nil {
@@ -1416,18 +1610,34 @@ func (f *remoteFile) block(ctx context.Context, idx int64, mode fetchMode, runBl
 			return fl.data, nil
 		}
 		if !errors.Is(fl.err, errRunCancelled) {
-			return nil, fl.err
+			var pause *mediaPauseError
+			if (mode != fetchUrgent && mode != fetchMetadata) || !callerUrgent(ctx) || !errors.As(fl.err, &pause) {
+				return nil, fl.err
+			}
+			// A demand reader (playhead or foreground probe) can join a flight
+			// that fails on a short pause. Wait after the flight retires so it
+			// releases its slots and each reader can use its own deadline.
+			// Longer pauses still reach source failover promptly.
+			wait := max(0, pause.until.Sub(f.e.now()))
+			if wait > maxDemandMediaPause || wait >= time.Until(deadline) {
+				return nil, fl.err
+			}
+			if err := sleep(ctx, wait); err != nil {
+				return nil, err
+			}
+			attempt++
+			continue
 		}
+		attempt++
 		if runCtx != nil && runCtx.Err() != nil {
 			return nil, runCtx.Err()
 		}
-		if mode != fetchUrgent {
+		if mode != fetchUrgent && mode != fetchMetadata {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			return nil, errRunCancelled
 		}
-		mode = fetchUrgent
 	}
 	return nil, fmt.Errorf("debrid: block %d: %w", idx, core.ErrSourceUnavailable)
 }
@@ -1442,6 +1652,10 @@ func (f *remoteFile) startRun(ctx context.Context, idx, n int64, mode fetchMode,
 		f.bmu.Unlock()
 		return fl, false
 	}
+	if slotHeld && f.presentLocked(idx) {
+		f.bmu.Unlock()
+		return nil, false
+	}
 	runs, _ := ctx.Value(seekRunsKey{}).(*seekRuns)
 	if !runs.register() {
 		f.bmu.Unlock()
@@ -1452,17 +1666,28 @@ func (f *remoteFile) startRun(ctx context.Context, idx, n int64, mode fetchMode,
 	var fls []*blockFlight
 	demand := new(atomic.Bool)
 	capWait := new(capWaitRecord)
+	var stopWarm context.CancelFunc
+	if mode == fetchPrefetch && core.HasWarmReadWindow(ctx) {
+		ctx, stopWarm = context.WithCancel(ctx)
+	}
 	for i := idx; i < idx+max(n, 1) && i < f.nblocks; i++ {
 		if i > idx && f.presentLocked(i) {
 			break
 		}
-		fl := &blockFlight{done: make(chan struct{}), mode: mode, first: idx, demand: demand, capWait: capWait}
+		fl := &blockFlight{done: make(chan struct{}), mode: mode, first: idx, demand: demand, capWait: capWait, stopWarm: stopWarm}
 		f.flights[i] = fl
 		fls = append(fls, fl)
 	}
 	f.runCount++
 	f.bmu.Unlock()
+	head := fls[0] // fetchRun drops published flights from fls
 	go func() {
+		if stopWarm != nil {
+			defer stopWarm()
+		}
+		if done, _ := ctx.Value(runDoneKey{}).(context.CancelFunc); done != nil {
+			defer done()
+		}
 		defer runs.finish()
 		defer func() {
 			f.bmu.Lock()
@@ -1471,7 +1696,7 @@ func (f *remoteFile) startRun(ctx context.Context, idx, n int64, mode fetchMode,
 		}()
 		f.fetchRun(ctx, idx, fls, mode, slotHeld)
 	}()
-	return fls[0], true
+	return head, true
 }
 
 func (f *remoteFile) promoteDemand(fl *blockFlight) {
@@ -1480,26 +1705,38 @@ func (f *remoteFile) promoteDemand(fl *blockFlight) {
 	}
 }
 
-func (f *remoteFile) finish(idx int64, fl *blockFlight, data []byte, err error, mode fetchMode) {
+func (f *remoteFile) finish(idx int64, fl *blockFlight, mode fetchMode) {
 	f.bmu.Lock()
-	if err == nil && mode != fetchPrefetch {
-		f.memPutLocked(idx, data)
+	if mode != fetchPrefetch {
+		f.memPutLocked(idx, fl.data)
 	}
 	if f.flights[idx] == fl {
 		delete(f.flights, idx)
 	}
 	f.bmu.Unlock()
-	if err == nil {
-		f.kickDiscovery() // a delivered block is the only metronome a degraded route has
-	}
-	fl.data, fl.err = data, err
+	f.kickDiscovery() // a delivered block is the only metronome a degraded route has
 	close(fl.done)
 }
 
 // fetchRun reads blocks [first, first+len(fls)) with one range request,
-// publishing each block as soon as its bytes arrive.
+// publishing each block as soon as its bytes arrive. It drops each
+// published flight from fls, so a long run does not keep its blocks alive.
 func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlight, mode fetchMode, slotHeld bool) {
+	runCtx := ctx
 	ctx = context.WithValue(ctx, capWaitKey{}, fls[0].capWait)
+	var stopCallerWatch func() bool
+	if caller, _ := ctx.Value(pluginReadCallerKey{}).(context.Context); caller != nil {
+		// The epoch owns the range, but the caller can abandon a cold
+		// read before it gets a block. Keep the tail shareable after that.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stopCallerWatch = context.AfterFunc(caller, cancel)
+		defer stopCallerWatch()
+		if caller.Err() != nil {
+			cancel()
+		}
+	}
 	// Only non-warm background responses may drain a short remainder.
 	// Startup warming keeps ahead GETs through seek-wide cancellation, but
 	// its window and host-slot preemption cancel obsolete GETs immediately.
@@ -1563,12 +1800,17 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			close(fls[i].done)
 		}
 	}
+	var slotGiven bool // a read-ahead follow-on took this run's slot
 	if slotHeld {
 		slot := f.raSlots
 		if extra, _ := ctx.Value(sustainSlotKey{}).(bool); extra {
 			slot = f.sustainSlot
 		}
-		defer func() { <-slot }()
+		defer func() {
+			if !slotGiven {
+				<-slot
+			}
+		}()
 	}
 	if err := reqCtx.Err(); err != nil {
 		fail(err)
@@ -1590,7 +1832,59 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 	start := first * f.e.block
 	end := min((first+int64(len(fls)))*f.e.block, f.size) - 1
 	began := f.e.now()
+	// A span run (a seek's first request or adaptive read-ahead longer
+	// than the plain limit) may meet a host that serves shorter ranges.
+	// Ask once again from the same offset, within both what the host
+	// served and the request the run would have made without the span.
+	// The served length is remembered with the host's span sample: while
+	// the sample lasts, it limits how far later spans enlarge a request.
+	// Blocks already published stay as they are; the tail is retired and
+	// its waiters fetch again.
+	fallback, _ := ctx.Value(spanFallbackKey{}).(int64)
+	fallBack := func(err error) bool {
+		var short *shortRangeError
+		if fallback <= 0 || int64(len(fls)) <= fallback || !errors.As(err, &short) {
+			return false
+		}
+		clip := short.last + 1 - short.first
+		f.e.spans.clip(short.host, f.e.now(), clip)
+		// The answer starts at block i (short's offsets are the wire's, which
+		// differ from the file's inside a ZIP member).
+		servedBlocks := int64(i) + clip/f.e.block
+		keep := max(min(fallback, servedBlocks), int64(i))
+		retired, next := int64(len(fls))-keep, max(1, min(fallback, clip/f.e.block))
+		f.bmu.Lock()
+		for j := keep; j < int64(len(fls)); j++ {
+			if idx := first + j; f.flights[idx] == fls[j] {
+				delete(f.flights, idx)
+			}
+		}
+		f.bmu.Unlock()
+		for _, fl := range fls[keep:] {
+			fl.err = errRunCancelled // waiters fetch again
+			close(fl.done)
+		}
+		fls = fls[:keep]
+		end = min((first+keep)*f.e.block, f.size) - 1
+		fallback = 0 // once
+		if mode == fetchReadAhead && slotHeld && retired > 0 {
+			// Ask for what follows now, at a size the host serves, rather
+			// than when playback reaches the end of the retry. It takes this
+			// run's slot.
+			nextCtx := context.WithValue(context.WithValue(runCtx, spanFallbackKey{}, int64(0)), runDoneKey{}, context.CancelFunc(nil))
+			if _, started := f.startRun(nextCtx, first+keep, min(retired, next), mode, true); started {
+				slotGiven = true
+			}
+		}
+		return true
+	}
 	body, tm, served, err := f.rangeGet(httpCtx, start, end, mode == fetchUrgent || mode == fetchDurable)
+	if fallBack(err) {
+		if len(fls) == 0 {
+			return // the host served less than a block; every waiter fetches again
+		}
+		body, tm, served, err = f.rangeGet(httpCtx, start, end, mode == fetchUrgent || mode == fetchDurable)
+	}
 	if err == nil {
 		remaining.Store(end + 1 - start)
 	}
@@ -1615,33 +1909,48 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 	f.bmu.Unlock()
 	var got int64
 	bodyRetries := 0
+	var received bool
 	accountSample, _ := ctx.Value(accountSampleKey{}).(bool)
 	measureAccount := accountSample && served.provider != "" && end+1-start >= minAccountSampleBytes &&
 		(mode == fetchUrgent || mode == fetchReadAhead) && f.playback.Load() > 0
-	var bodyElapsed time.Duration
+	var bodyElapsed, firstBodyWait, firstBlockElapsed time.Duration
+	measureSpan := served.host != "" && !isAnalysisRead(ctx) &&
+		(mode == fetchUrgent || mode == fetchReadAhead) && f.playback.Load() > 0
+	var stopped bool
 	for ; i < len(fls); i++ {
 		idx := first + int64(i)
 		buf := make([]byte, f.blockLen(idx))
 		for {
-			if measureAccount && bodyRetries == 0 {
+			var n int
+			if (measureAccount || measureSpan) && bodyRetries == 0 {
 				dst := buf
 				if i == 0 {
 					// The first byte may already be buffered by the hedge.
 					// Either way, exclude the wait for it from the sample.
-					_, err = io.ReadFull(body, dst[:1])
+					firstAt := f.e.now()
+					n, err = io.ReadFull(body, dst[:1])
+					received = received || n > 0
+					firstBodyWait = f.e.now().Sub(firstAt)
 					if err == nil {
 						dst = dst[1:]
 					}
 				}
 				if err == nil {
 					readAt := f.e.now()
-					_, err = io.ReadFull(body, dst)
-					bodyElapsed += f.e.now().Sub(readAt)
+					n, err = io.ReadFull(body, dst)
+					elapsed := f.e.now().Sub(readAt)
+					bodyElapsed += elapsed
+					if i == 0 {
+						firstBlockElapsed = elapsed
+					}
 				}
 			} else {
-				_, err = io.ReadFull(body, buf)
+				n, err = io.ReadFull(body, buf)
 			}
-			if err == nil || reqCtx.Err() != nil || bodyRetries >= maxRangeAttempts-1 {
+			received = received || n > 0
+			if err == nil || reqCtx.Err() != nil || bodyRetries >= maxRangeAttempts-1 || errors.Is(err, errFirstByteStalled) {
+				// A first byte that outlasted the plugin first-byte wait used the
+				// retry budget already; asking again would hold for it again.
 				break
 			}
 			// Headers and the first byte can succeed before the CDN drops
@@ -1666,10 +1975,25 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			} else if bodyRetries == 1 && !f.replayOnly() {
 				f.moveFromHost(reqCtx, gen)
 			}
-			body, tm, served, err = f.rangeGet(httpCtx, idx*f.e.block, end, mode == fetchUrgent || mode == fetchDurable)
+			retryCtx := httpCtx
+			if received && p.PluginStream {
+				retryCtx = context.WithValue(httpCtx, pluginBodyStartedKey{}, true)
+			}
+			body, tm, served, err = f.rangeGet(retryCtx, idx*f.e.block, end, mode == fetchUrgent || mode == fetchDurable)
+			if fallBack(err) {
+				if i == len(fls) {
+					// Everything the fallback keeps is published.
+					body, err, stopped = nil, nil, true
+					break
+				}
+				body, tm, served, err = f.rangeGet(retryCtx, idx*f.e.block, end, mode == fetchUrgent || mode == fetchDurable)
+			}
 			if err != nil {
 				break
 			}
+		}
+		if stopped {
+			break
 		}
 		if err != nil {
 			if ctx.Err() != nil || reqCtx.Err() != nil {
@@ -1681,11 +2005,19 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			fail(err)
 			break
 		}
+		fls[i].data = buf
+		if idx == 0 {
+			fls[i].received.Store(true)
+		}
+		if i == 0 && stopCallerWatch != nil {
+			stopCallerWatch()
+		}
 		if served.host != "" {
 			// A block this edge delivered whole is evidence it can carry
 			// a replay (recentEdges); header-only answers never get here.
 			f.e.recent.record(served.provider, served.host, f.e.now())
 		}
+		f.hasMedia.Store(true)
 		got += int64(len(buf))
 		remaining.Store(max(0, end+1-(idx*f.e.block+int64(len(buf)))))
 		f.e.stats.fetched.Add(1)
@@ -1697,11 +2029,14 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			// Publish only once on disk: prefetched blocks skip memory, and
 			// a checked head block must outlive the check's handle.
 			f.diskPut(idx, buf)
-			f.finish(idx, fls[i], buf, nil, mode)
+			f.finish(idx, fls[i], mode)
 		} else {
-			f.finish(idx, fls[i], buf, nil, mode)
+			f.finish(idx, fls[i], mode)
 			f.diskPut(idx, buf)
 		}
+		// A published block belongs to the cache and its readers now; do
+		// not keep it alive until the rest of a long run has arrived.
+		fls[i] = nil
 	}
 	elapsed := f.e.now().Sub(began)
 	if got > 0 && elapsed > 0 {
@@ -1710,6 +2045,18 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 		f.bmu.Unlock()
 	}
 	if err != nil || bodyRetries != 0 || ctx.Err() != nil || reqCtx.Err() != nil || httpCtx.Err() != nil {
+		bodyElapsed = 0
+	}
+	if measureSpan && tm.headerWait > 0 && bodyElapsed > firstBlockElapsed && got > f.e.block {
+		// Some edges flush headers or a byte and then wait for the
+		// media. Estimate transfer from later blocks so that wait is
+		// counted as startup, less the first block's normal transfer.
+		transfer := bodyElapsed - firstBlockElapsed
+		firstBlockTransfer := time.Duration(float64(transfer) * float64(f.e.block-1) / float64(got-f.e.block))
+		startup := tm.headerWait + tm.bodyWait + firstBodyWait + max(0, firstBlockElapsed-firstBlockTransfer)
+		f.e.spans.record(served.host, f.e.now(), startup, transfer, got-f.e.block)
+	}
+	if !measureAccount {
 		bodyElapsed = 0
 	}
 	f.e.svc.recordStream(served.provider, tm.connect, tm.ttfb, got, bodyElapsed)
@@ -1731,6 +2078,8 @@ type fetchPreemptKey struct{}
 type readPriorityKey struct{}
 type playheadDemandKey struct{}
 type accountSampleKey struct{}
+type pluginReadCallerKey struct{}
+type pluginBodyStartedKey struct{}
 
 func withAccountSample(run, caller context.Context) context.Context {
 	if !callerUrgent(caller) || core.IsPlaybackProbe(caller) {
@@ -1749,6 +2098,12 @@ func callerUrgent(ctx context.Context) bool {
 func inheritReadPriority(dst, src context.Context) context.Context {
 	origin := core.SourceReadOrigin(src)
 	dst = core.WithReadOrigin(dst, origin.Component, origin.Reason)
+	if core.IsReleaseHealthCheck(src) {
+		dst = core.WithReleaseHealthCheck(dst)
+	}
+	// A detached range worker can refresh or reacquire a stale source.
+	// Keep the caller's add permission, including live Play promotion.
+	dst = context.WithValue(dst, inheritedAddPermissionKey{}, func() bool { return mayTrialAdd(src) })
 	return context.WithValue(dst, readPriorityKey{}, func() bool { return callerUrgent(src) })
 }
 
@@ -1893,12 +2248,14 @@ func (f *remoteFile) prefetch(ctx context.Context, ranges [][2]int64) error {
 // ---------------------------------------------------------------------------
 // HTTP.
 
-type timing struct{ connect, ttfb time.Duration }
+type timing struct {
+	connect, ttfb        time.Duration
+	headerWait, bodyWait time.Duration
+}
 
 // rangeGet requests bytes [start, end] and returns the body positioned at
-// start, retrying transient failures and refreshing the link on 401, 403,
-// 404, 410 or expiry. Native provider CDN failures are transient;
-// provider refresh can confirm core.ErrOriginalLost. Error responses can also
+// start, retrying transient failures and renewing links that expire in use.
+// Provider refresh can confirm core.ErrOriginalLost. Error responses can also
 // report core.ErrArticleMissing (a missing file) or core.ErrArticleCorrupt
 // (the file is not what the payload describes).
 func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool) (result io.ReadCloser, measured timing, served servedBy, resultErr error) {
@@ -1982,13 +2339,20 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		// routing, replay marker and, for a short link, its expiry check.
 		prepare := func() context.Context {
 			rctx := ctx
+			ext := strings.TrimPrefix(path.Ext(payload.Name()), ".")
+			if nzb.IsVideoExt(ext) {
+				rctx = context.WithValue(rctx, videoRangeKey{}, true)
+			}
 			// One flag for both lanes: the mark that mints the request with a
 			// redirect-refusing client also decides who answers its 3xx below.
 			replayRead = !payload.IsDirect() && !payload.IsPluginProvider() && payload.OnReplayEdge
 			if payload.IsDirect() || payload.IsPluginProvider() {
-				rctx = withDirect(ctx, payload)
-			} else if replayRead {
-				rctx = withReplay(ctx)
+				rctx = withDirect(rctx, payload)
+			} else {
+				rctx = f.e.providerMediaContext(rctx, payload.Provider, payload.URL)
+				if replayRead {
+					rctx = withReplay(rctx)
+				}
 			}
 			if p := payload; p.hardExpiry() {
 				rctx = context.WithValue(rctx, linkExpiredKey{}, func() bool { return f.e.svc.expired(p) })
@@ -2010,10 +2374,27 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		}
 		wireStart, wireEnd, wireSize := payload.wireRange(start, end)
 		relinkFailed, replaced := false, false
+		allDebridMedia := func() bool {
+			if f.e.svc == nil || payload.IsDirect() || payload.IsPluginProvider() {
+				return false
+			}
+			e := f.e.svc.entryByID(payload.Provider)
+			return e != nil && e.config().Kind == config.DebridAllDebrid
+		}
 		resp, tm, err := f.e.get(rctx, u, wireStart, wireEnd, wireSize, urgent, f.conns, func() (admittedRequest, error) {
 			// A link can expire while the request waits for a connection:
 			// take one new link before sending, never the old. Past its
 			// refresh point alone it is still sent.
+			f.mu.Lock()
+			expired := f.expiredGen == gen
+			f.mu.Unlock()
+			if expired {
+				return admittedRequest{}, errLinkExpired
+			}
+			if err := f.checkMediaPause(payload.Provider, u); err != nil {
+				relinkFailed = true
+				return admittedRequest{}, err
+			}
 			if !payload.hardExpiry() || !f.e.svc.expired(payload) {
 				return admittedRequest{rctx, u, wireStart, wireEnd, wireSize}, nil
 			}
@@ -2077,9 +2458,18 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			continue
 		}
 		switch {
+		case (f.hasMedia.Load() || resp.StatusCode/100 == 4 && payload.redirectedFromAddon()) &&
+			expiredRangeResponse(resp, wireStart, wireSize):
+			resp.Body.Close()
+			f.markLinkExpired(gen)
+			lastErr = core.ErrSourceUnavailable
+			rerouted = true // refresh and retry the same range without the retry delay
 		case resp.StatusCode == http.StatusPartialContent:
 			if err := checkPartialResponse(resp, wireStart, wireEnd, wireSize); err != nil {
 				resp.Body.Close()
+				if short, ok := err.(*shortRangeError); ok {
+					short.host = resp.Request.URL.Host
+				}
 				return nil, tm, servedBy{}, directMediaError(payload, err)
 			}
 			if !payload.IsDirect() {
@@ -2091,15 +2481,25 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				served.host = resp.Request.URL.Host
 			}
 			f.mu.Lock()
-			if final := resp.Request.URL.String(); payload.IsDirect() && final != u && f.gen == gen {
-				// Read the addon's redirect target directly until it fails.
-				f.pl.URL = final
+			if payload.IsDirect() && f.gen == gen {
+				if final := resp.Request.URL.String(); final != u {
+					// Read the addon's redirect target directly until it fails.
+					f.pl.URL = final
+					f.notifyAddonTargetLocked()
+				}
+				if st, _ := resp.Request.Context().Value(directHopStateKey{}).(*directHopState); st != nil && st.unsafe {
+					f.pl.DirectRedirectUnsafe = true
+				}
+				f.pl.directUnresolved = false
+			}
+			if served.host != "" && f.gen == gen {
+				f.spanHost, f.spanGen = served.host, gen
 			}
 			f.linkFails = 0
 			f.mediaHealthyKey = mediaPauseKey(payload.Provider, u)
 			f.mu.Unlock()
 			return f.e.svc.adBody(payload, resp.Body), tm, served, nil
-		case resp.StatusCode == http.StatusOK && wireStart == 0 && resp.ContentLength == wireSize:
+		case resp.StatusCode == http.StatusOK && wireStart == 0 && resp.ContentLength == wireSize && !rangeErrorDocument(resp):
 			// A server that ignores Range but serves exactly this file.
 			f.mu.Lock()
 			f.mediaHealthyKey = mediaPauseKey(payload.Provider, u)
@@ -2129,6 +2529,9 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				}
 				return nil, tm, servedBy{}, directMediaError(payload, fmt.Errorf("debrid: link for %s keeps failing (HTTP %d): %w", f.name(), resp.StatusCode, failure))
 			}
+			if payload.IsDirect() && payload.OnDemand && payload.URL == payload.Link {
+				return nil, tm, servedBy{}, core.ErrSourceUnavailable
+			}
 			if _, _, err := f.link(ctx, true, gen); err != nil {
 				return nil, tm, servedBy{}, err
 			}
@@ -2136,8 +2539,12 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 			drain(resp)
 			return nil, tm, servedBy{}, fmt.Errorf("debrid: %s is shorter than expected: %w", f.name(), core.ErrArticleCorrupt)
+		case resp.StatusCode == http.StatusNoContent && allDebridMedia():
+			resp.Body.Close()
+			after, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), analysisPauseLimit)
+			return nil, tm, servedBy{}, f.pauseMedia(payload.Provider, u, resp.StatusCode, after)
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-			ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), 0)
+			ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), analysisPauseLimit)
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			if resp.StatusCode == http.StatusTooManyRequests || ra > 0 {
 				// Error bodies can stall too. Headers establish the pause;
@@ -2153,7 +2560,8 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 							f.e.svc.analysisTotals.errors.Add(1)
 						}
 					}
-					if attempt == 0 && urgent && ra > 0 && ra <= 3*time.Second {
+					demand := urgent || (mode == fetchMetadata && gateUrgent(ctx))
+					if attempt == 0 && demand && ra > 0 && ra <= maxDemandMediaPause {
 						f.pauseMedia(payload.Provider, u, resp.StatusCode, ra)
 						jitter := time.Duration(uint64(start)%250) * time.Millisecond
 						if err := sleep(ctx, ra+jitter); err != nil {
@@ -2170,7 +2578,8 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				if resp.Request != nil && urlHost(resp.Request.URL.String()) != urlHost(u) {
 					f.e.pauseMedia(payload.Provider, resp.Request.URL.String(), resp.StatusCode, ra)
 				}
-				if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 && urgent && !payload.IsDirect() && !f.replayOnly() && f.e != nil && f.e.svc != nil && len(f.e.svc.active()) > 1 {
+				demand := urgent || (mode == fetchMetadata && gateUrgent(ctx))
+				if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 && demand && !payload.IsDirect() && !f.replayOnly() && f.e != nil && f.e.svc != nil && len(f.e.svc.active()) > 1 {
 					if _, _, rerr := f.link(ctx, true, gen); rerr == nil {
 						if np, _ := f.payload(); np.Provider != "" && np.Provider != payload.Provider {
 							continue
@@ -2227,7 +2636,55 @@ func drain(resp *http.Response) {
 	resp.Body.Close()
 }
 
+type videoRangeKey struct{}
+
+func isVideoRange(resp *http.Response) bool {
+	if resp.Request == nil {
+		return false
+	}
+	video, _ := resp.Request.Context().Value(videoRangeKey{}).(bool)
+	return video
+}
+
+// A short error document can be returned as 200 or even as a 206. Use
+// content type and size so small valid byte ranges do not trigger a relink.
+func rangeErrorDocument(resp *http.Response) bool {
+	ctype, _, _ := strings.Cut(strings.ToLower(resp.Header.Get("Content-Type")), ";")
+	return isVideoRange(resp) && resp.ContentLength <= 64<<10 &&
+		(strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml"))
+}
+
+func expiredRangeResponse(resp *http.Response, start, size int64) bool {
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	case http.StatusOK:
+		return start != 0 || resp.ContentLength != size || rangeErrorDocument(resp)
+	case http.StatusPartialContent:
+		total := contentRangeTotal(resp.Header.Get("Content-Range"))
+		return rangeErrorDocument(resp) || isVideoRange(resp) && total > 0 && total <= 64<<10 && size > 64<<10
+	default:
+		return false
+	}
+}
+
+// shortRangeError is a 206 that starts where asked and ends early, from a
+// host or proxy that serves ranges only up to some size.
+type shortRangeError struct {
+	first, last, end int64
+	host             string
+}
+
+func (e *shortRangeError) Error() string {
+	return fmt.Sprintf("debrid: range %d-%d, asked %d-%d: %v", e.first, e.last, e.first, e.end, core.ErrSourceUnavailable)
+}
+
+func (e *shortRangeError) Unwrap() error { return core.ErrSourceUnavailable }
+
 func checkPartialResponse(resp *http.Response, start, end, size int64) error {
+	if rangeErrorDocument(resp) {
+		return fmt.Errorf("debrid: media host returned a short error response: %w", core.ErrSourceUnavailable)
+	}
 	if err := checkContentRange(resp.Header.Get("Content-Range"), start, end, size); err != nil {
 		return err
 	}
@@ -2257,6 +2714,9 @@ func checkContentRange(v string, start, end, size int64) error {
 		if int64(n) != size {
 			return fmt.Errorf("debrid: file is %d bytes, expected %d: %w", n, size, core.ErrArticleCorrupt)
 		}
+	}
+	if int64(first) == start && int64(last) < min(end, size-1) {
+		return &shortRangeError{first: start, last: int64(last), end: end}
 	}
 	if int64(first) != start || int64(last) != min(end, size-1) {
 		return fmt.Errorf("debrid: range %d-%d, asked %d-%d: %w", first, last, start, end, core.ErrSourceUnavailable)
@@ -2322,7 +2782,12 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 	if !direct {
 		addr = dialAddr(u)
 	}
-	priority := func() bool { return gateUrgent(ctx) }
+	// The gate keeps calling this after admission. Bind it to the
+	// admission context so relinking can replace ctx without racing it.
+	priorityFor := func(admissionCtx context.Context) func() bool {
+		return func() bool { return gateUrgent(admissionCtx) }
+	}
+	var pluginDemand bool
 	send := func(c context.Context, hc *http.Client, w *connWatch, host func()) (*http.Response, timing, error) {
 		var once sync.Once
 		release := func() { once.Do(func() { host(); <-slots }) }
@@ -2337,12 +2802,17 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 				// also when this answer loses a hedge race.
 				e.reduceHostCap(resp.Request.URL.String())
 			}
-			resp.Body = newStallBody(resp.Body, e.stall, stop, release)
+			body := newStallBody(resp.Body, e.stall, stop, release)
+			resp.Body = body
+			if pluginDemand && (resp.StatusCode == http.StatusPartialContent ||
+				resp.StatusCode == http.StatusOK && start == 0 && resp.ContentLength == size && !rangeErrorDocument(resp)) {
+				resp.Body = &pluginFirstByteBody{stallBody: body}
+			}
 		}
 		return resp, tm, err
 	}
 	if !acquire(false) {
-		if priority() {
+		if gateUrgent(ctx) {
 			if stop, ok := e.speedChecks.Load(slots); ok {
 				stop.(context.CancelFunc)()
 			}
@@ -2352,7 +2822,7 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 		}
 	}
 	preempt, _ := ctx.Value(fetchPreemptKey{}).(context.CancelFunc)
-	host, err := e.gate.acquire(ctx, addr, priority, preempt)
+	host, err := e.gate.acquire(ctx, addr, priorityFor(ctx), preempt)
 	if err != nil {
 		<-slots
 		return nil, timing{}, err
@@ -2385,12 +2855,17 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 			done := e.gate.beginForeground(addr)
 			defer done()
 		}
-		if host, err = e.gate.acquire(ctx, addr, priority, preempt); err != nil {
+		if host, err = e.gate.acquire(ctx, addr, priorityFor(ctx), preempt); err != nil {
 			<-slots
 			return nil, timing{}, err
 		}
 	}
-	if !urgent || !priority() || e.delay < 0 {
+	// Bind the first-byte policy after admission, which may replace the link.
+	p, _ := ctx.Value(directKey{}).(Payload)
+	caller, _ := ctx.Value(pluginReadCallerKey{}).(context.Context)
+	started, _ := ctx.Value(pluginBodyStartedKey{}).(bool)
+	pluginDemand = p.PluginStream && caller != nil && !started
+	if !urgent || pluginDemand || !gateUrgent(ctx) || e.delay < 0 {
 		return send(ctx, e.hc, nil, host)
 	}
 	type result struct {
@@ -2417,12 +2892,15 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 				case http.StatusPartialContent:
 					usable = checkPartialResponse(resp, start, end, size) == nil
 				case http.StatusOK:
-					usable = start == 0 && resp.ContentLength == size
+					usable = start == 0 && resp.ContentLength == size && !rangeErrorDocument(resp)
 				}
 			}
 			if usable {
 				br := newPeekBody(resp.Body)
-				if head, perr := br.peek(); perr != nil && perr != io.EOF {
+				at := e.now()
+				head, perr := br.peek()
+				tm.bodyWait = e.now().Sub(at)
+				if perr != nil && perr != io.EOF {
 					resp.Body.Close()
 					err, usable = perr, false
 				} else if len(head) == 0 {
@@ -2470,12 +2948,11 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 		switch s := resp.StatusCode; {
 		case s == http.StatusTooManyRequests || s >= 500 && retryAfter(resp.Header.Get("Retry-After")) > 0:
 			return 2
+		case expiredRangeResponse(resp, start, size), s/100 == 3 && onReplayEdge(ctx):
+			return 1
 		case s == http.StatusPartialContent || s == http.StatusRequestedRangeNotSatisfiable:
 			// Prefer a retryable status over an unusable range.
 			return -1
-		case s == http.StatusUnauthorized || s == http.StatusForbidden || s == http.StatusNotFound || s == http.StatusGone || s == http.StatusOK,
-			s/100 == 3 && onReplayEdge(ctx):
-			return 1
 		}
 		return 0
 	}
@@ -2629,6 +3106,61 @@ func (b *stallBody) Close() error {
 	return err
 }
 
+// pluginFirstByteBody gives the first read its own timer. Once a byte
+// arrives, later reads use the ordinary stall watchdog.
+type pluginFirstByteBody struct {
+	*stallBody
+
+	mu      sync.Mutex // serializes expiry with first-byte arrival and Close
+	timer   *time.Timer
+	done    bool
+	expired bool
+}
+
+func (b *pluginFirstByteBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	b.mu.Lock()
+	if b.done {
+		b.mu.Unlock()
+		return b.stallBody.Read(p)
+	}
+	if b.timer == nil {
+		b.timer = time.AfterFunc(pluginFirstByteWait, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if !b.done {
+				b.expired = true
+				b.stop()
+			}
+		})
+	}
+	b.mu.Unlock()
+
+	n, err := b.rc.Read(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > 0 || err != nil || b.expired {
+		b.done = true
+		b.timer.Stop()
+	}
+	if b.expired {
+		return 0, errFirstByteStalled
+	}
+	return n, err
+}
+
+func (b *pluginFirstByteBody) Close() error {
+	b.mu.Lock()
+	b.done = true
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.mu.Unlock()
+	return b.stallBody.Close()
+}
+
 type cancelOnClose struct {
 	io.ReadCloser
 	cancel context.CancelFunc
@@ -2705,6 +3237,24 @@ func (e *Engine) reduceHostCap(raw string) {
 	if e.limit != nil {
 		e.limit.reduce(dialAddr(raw))
 	}
+}
+
+// providerMediaContext grants the current configured provider endpoint. A
+// returned media URL can use this grant only at that exact origin.
+func (e *Engine) providerMediaContext(ctx context.Context, provider, target string) context.Context {
+	if e.svc != nil {
+		if entry := e.svc.entryByID(provider); entry != nil {
+			ctx = withMediaOrigin(ctx, entry.config().BaseURL, target)
+		}
+	}
+	return ctx
+}
+
+func withMediaOrigin(ctx context.Context, configured, target string) context.Context {
+	if safefetch.SameOrigin(configured, target) {
+		return safefetch.WithTrustedOrigin(ctx, configured)
+	}
+	return ctx
 }
 
 func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end int64, w *connWatch) (*http.Response, timing, error) {
@@ -2797,6 +3347,9 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 		}
 	}
 	tm := timing{connect: time.Duration(connect.Load()), ttfb: time.Duration(ttfb.Load())}
+	if at := gotConn.Load(); at > 0 {
+		tm.headerWait = tm.ttfb - time.Duration(at)
+	}
 	if took := time.Since(began); took > time.Second {
 		// A slow first byte stalls ffmpeg at a start or seek; say whether
 		// the time went to waiting for a connection, dialing or the CDN.
@@ -2826,6 +3379,7 @@ type httpSource struct {
 	mu       sync.Mutex
 	last     int64       // last block a live read touched
 	priority func() bool // source-open role, including a promotable warm-up
+	allowAdd func() bool // source-open permission for readers without a request context
 	raCtx    context.Context
 	raCancel context.CancelFunc
 	closed   bool
@@ -2857,7 +3411,40 @@ var _ core.PlaybackRateSetter = (*httpSource)(nil)
 
 func (s *httpSource) MediaCapWaitKnown() bool { p, _ := s.f.payload(); return !p.IsDirect() }
 
-func (s *httpSource) Size() int64       { return s.f.size }
+// AddonResumePayload returns the current verified target and a notification
+// for the next change. Other sources do not need to rewrite their payload.
+func (s *httpSource) AddonResumePayload() (Payload, <-chan struct{}) {
+	f := s.f
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.pl.hasAddonLink() {
+		return Payload{}, nil
+	}
+	if f.addonChanged == nil {
+		f.addonChanged = make(chan struct{})
+	}
+	if f.pl.directUnresolved || f.expiredGen == f.gen {
+		return Payload{}, f.addonChanged
+	}
+	return f.pl, f.addonChanged
+}
+
+func (f *remoteFile) notifyAddonTargetLocked() {
+	if f.addonChanged != nil {
+		close(f.addonChanged)
+		f.addonChanged = nil
+	}
+}
+
+func (s *httpSource) Size() int64 { return s.f.size }
+
+// PlaybackFilename retains the original path until the display filter
+// can reject locators before extracting the basename.
+func (s *httpSource) PlaybackFilename() string {
+	p, _ := s.f.payload()
+	return p.Path
+}
+
 func (s *httpSource) Name() string      { p, _ := s.f.payload(); return p.Name() }
 func (s *httpSource) ReleaseID() string { return s.f.id }
 
@@ -2894,6 +3481,9 @@ func payloadOrigin(p Payload) string {
 		}
 		return "Libnup · " + mode + " · " + protocol
 	}
+	if p.DisplayOrigin != "" {
+		return p.DisplayOrigin
+	}
 	if p.IsDirect() {
 		if label, ok := kindLabel(p.StreamProvider); ok {
 			return label
@@ -2918,7 +3508,11 @@ func (s *httpSource) Origin() string {
 // RetryDirectPlay keeps the file representation stable across a temporary CDN
 // failure: native clients retry the same Range URL without a new decision.
 func (s *httpSource) RetryDirectPlay() bool {
-	return s == nil || s.f == nil || !s.f.isRateLimited()
+	if s == nil || s.f == nil {
+		return true
+	}
+	_, _, expired := s.f.linkSnapshot()
+	return !expired && !s.f.isRateLimited()
 }
 
 func (s *httpSource) Close() error {
@@ -2942,6 +3536,9 @@ func (s *httpSource) ReadAt(p []byte, off int64) (int, error) {
 	defer cancel()
 	if s.priority != nil {
 		ctx = context.WithValue(ctx, readPriorityKey{}, s.priority)
+	}
+	if s.allowAdd != nil {
+		ctx = context.WithValue(ctx, inheritedAddPermissionKey{}, s.allowAdd)
 	}
 	return s.read(ctx, p, off, fetchUrgent, true)
 }
@@ -3018,11 +3615,15 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 	}
 	var liveRun, meterEpoch context.Context
 	var firstFlight *blockFlight
+	var refillAfterFirst bool
 	if mode == fetchMetadata {
 		liveRun = ctx
 	}
 	n := 0
-	if live && callerUrgent(ctx) && !core.IsPlaybackProbe(ctx) && !core.IsSpeculative(ctx) {
+	foreground := live && callerUrgent(ctx) && !core.IsPlaybackProbe(ctx) && !core.IsSpeculative(ctx)
+	direct := core.DirectSeekReadFrom(ctx)
+	retain := foreground && f.e.passThrough()
+	if foreground {
 		s.beginConsumption(f.e.now())
 		defer func() {
 			s.recordConsumption(n, off, meterEpoch)
@@ -3055,9 +3656,15 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			sequential = f.presentLocked(first)
 			f.bmu.Unlock()
 		}
-		// The first live read needs the same handover as a seek, even at
-		// the head: preparation must yield before playback takes a slot.
-		seek := s.last < 0 || !sequential
+		// A disjoint head/tail probe can arrive between the player's seek
+		// ranges. Keep its producer independent of the playhead epoch.
+		sideRead := retain && direct.Span != nil && direct.Length <= 2<<20 &&
+			s.last >= 0 && f.pinnedBlock(first) &&
+			(first < s.last-2 || first > s.last+2)
+		backward := s.last >= 0 && first < s.last
+		// The first live read also needs the handover from preparation.
+		seek := !sideRead && (s.last < 0 || !sequential)
+		warmSeek := seek && s.last >= 0 && retain && direct.Span != nil
 		var oldRuns *seekRuns
 		seekEnded := false
 		if seek {
@@ -3075,15 +3682,19 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 		if sequential {
 			runLen = min(maxRun, 4)
 		}
-		s.last = lastBlock
+		if !sideRead {
+			s.last = lastBlock
+		}
 		// Encoder range bytes belong to their active request. A concurrent
 		// Matroska header/tail/seek range may retire the source's speculative
 		// epoch, but cannot cancel another live HTTP response's producer.
 		// Request cancellation still retires the urgent run; joined readers
 		// retry an abandoned flight under their own request context.
 		liveRun = s.raCtx
-		meterEpoch = s.raCtx
-		if concurrent, _ := ctx.Value(concurrentRangeKey{}).(bool); concurrent {
+		if !sideRead {
+			meterEpoch = s.raCtx
+		}
+		if concurrent, _ := ctx.Value(concurrentRangeKey{}).(bool); concurrent || sideRead {
 			liveRun = ctx
 		}
 		s.mu.Unlock()
@@ -3098,22 +3709,59 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 				return 0, err
 			}
 		}
+		if mode == fetchUrgent && foreground {
+			if payload, _ := f.payload(); payload.PluginStream {
+				liveRun = context.WithValue(liveRun, pluginReadCallerKey{}, ctx)
+			}
+		}
+
 		// Every client range registers foreground demand before speculation,
 		// including the first head range and overlapping startup ranges.
 		f.bmu.Lock()
 		present := f.presentLocked(first)
 		fl := f.flights[first]
 		f.bmu.Unlock()
+		demandBlocks := min(maxRun, max(runLen, lastBlock-first+1))
 		if !present {
-			fl, _ = f.startRun(withAccountSample(inheritReadPriority(liveRun, ctx), ctx), first,
-				min(maxRun, max(runLen, lastBlock-first+1)), mode, false)
+			runCtx, release := liveRun, context.CancelFunc(nil)
+			if seek && foreground && !warmSeek {
+				if span := s.seekSpan(maxRun); span > demandBlocks {
+					runCtx = context.WithValue(runCtx, spanFallbackKey{}, demandBlocks)
+					demandBlocks = span
+					if liveRun != meterEpoch {
+						// The span is this position's refill as much as this
+						// response's producer: it runs while the response is
+						// open or the seek is current, so neither a short
+						// first range nor a concurrent range elsewhere ends it.
+						// It ends at the next seek or when the stream closes,
+						// as read-ahead does.
+						runCtx, release = whileEither(runCtx, meterEpoch)
+						runCtx = context.WithValue(runCtx, runDoneKey{}, release)
+					}
+				}
+			}
+			var started bool
+			fl, started = f.startRun(withAccountSample(inheritReadPriority(runCtx, ctx), ctx), first,
+				demandBlocks, mode, false)
+			if !started && release != nil {
+				release()
+			}
 		}
 		firstFlight = fl
 		if fl != nil && fl.demand != nil && callerUrgent(ctx) {
 			f.promoteDemand(fl)
 		}
-		// Start the entire bounded burst before waiting for the playhead.
-		s.readAhead(ctx, lastBlock)
+		warmed := warmSeek && !present && f.warmSeekNeighbours(inheritReadPriority(meterEpoch, ctx), first, demandBlocks, backward, direct.Span)
+		// The seek burst already uses this read's speculative budget. The
+		// next range tops up ordinary read-ahead after it has landed.
+		if !sideRead && !warmed {
+			// Let the new playhead get its first block before starting a
+			// large refill. Keep the existing startup ramp on unknown edges.
+			refillAfterFirst = seek && f.readAheadSpan(maxRun) > min(maxRun, freshRunBlocks)
+			if !refillAfterFirst {
+				s.readAhead(ctx, meterEpoch, lastBlock)
+			}
+		}
 	}
 	for idx := first; idx <= lastBlock; idx++ {
 		var initial *blockFlight
@@ -3136,6 +3784,12 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			from = off - idx*f.e.block
 		}
 		n += copy(p[n:], data[from:])
+		if idx == first && refillAfterFirst {
+			s.readAhead(ctx, meterEpoch, lastBlock)
+		}
+		if retain {
+			s.rememberDelivery(idx, data)
+		}
 	}
 	// Cached deliveries must keep a degraded route exploring too: a fully
 	// buffered reader may otherwise never complete another network fetch.
@@ -3148,8 +3802,69 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 	return n, nil
 }
 
+// spanFallbackKey marks a span run with the length, in blocks, of the
+// request it would make without the span: a seek's ordinary first request,
+// or read-ahead's largest range request.
+type spanFallbackKey struct{}
+
+// runDoneKey carries a function startRun calls when the run it starts ends.
+type runDoneKey struct{}
+
+// whileEither returns a context with a's values that ends once both a and b
+// have ended, and a function that ends it early.
+func whileEither(a, b context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(a))
+	var open atomic.Int32
+	open.Store(2)
+	end := func() {
+		if open.Add(-1) == 0 {
+			cancel()
+		}
+	}
+	stopA, stopB := context.AfterFunc(a, end), context.AfterFunc(b, end)
+	return ctx, func() {
+		stopA()
+		stopB()
+		cancel()
+	}
+}
+
+// seekSpan is the length of the first request at a new playhead on a host
+// whose requests carry a measured start cost. A 4 MiB request followed by a
+// refill pays the start cost twice before the bytes after the first 4 MiB
+// arrive; one request pays it once. The request is the host's adaptive span
+// (at most 64 MiB, or the largest range request when the owner set one).
+// Zero when read-ahead is fixed or off, the source is rate limited or a
+// plugin stream, or the host has no adaptive span.
+func (s *httpSource) seekSpan(maxRun int64) int64 {
+	f := s.f
+	if _, _, fixed := f.e.tuning(); fixed != 0 || f.isRateLimited() {
+		return 0
+	}
+	if p, _ := f.payload(); p.PluginStream {
+		return 0
+	}
+	span := min(f.readAheadSpan(maxRun), s.aheadBudget()/f.e.block)
+	// A cap at or below the fresh-run size leaves the first request as it
+	// was.
+	if span <= min(maxRun, freshRunBlocks) {
+		return 0
+	}
+	return span
+}
+
+// spanLimit is the longest adaptive span, in blocks, that read-ahead and a
+// seek's first request may ask a slow-start host for: the largest range
+// request when the owner set one, else the largest adaptive span.
+func (e *Engine) spanLimit(maxRun int64) int64 {
+	if e.svc.Config().ChunkBytes > 0 {
+		return maxRun
+	}
+	return max(maxRun, maxAdaptiveSpan/e.block)
+}
+
 // readAhead is topped up only by a live reader; it has no background pump.
-func (s *httpSource) readAhead(caller context.Context, from int64) {
+func (s *httpSource) readAhead(caller, epoch context.Context, from int64) {
 	f := s.f
 	maxRun, _, fixed := f.e.tuning()
 	if fixed < 0 || f.isRateLimited() {
@@ -3158,13 +3873,12 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 	s.mu.Lock()
 	ctx, closed, rate, measured := s.raCtx, s.closed, s.sustain.rate, s.sustain.measured
 	s.mu.Unlock()
-	if closed || ctx.Err() != nil {
+	if closed || ctx != epoch || ctx.Err() != nil {
 		return
 	}
 	// Evaluate the source's current reserve when the transport actually dials,
 	// including retries after a run has waited in admission.
-	epoch := ctx
-	ctx = withAccountSample(ctx, caller)
+	ctx = withAccountSample(inheritReadPriority(ctx, caller), caller)
 	ctx = core.WithReadOrigin(ctx, "debrid.readahead", "after client read")
 	ctx = context.WithValue(ctx, readAheadDialKey{}, func() bool { return s.readAheadDialUrgent(epoch) })
 	capRuns := min(cap(f.conns), defaultHostConnections)
@@ -3178,14 +3892,25 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 	f.bmu.Lock()
 	tput := f.tput
 	f.bmu.Unlock()
-	window, parallel := sustainPolicy(rate, float64(f.bitrateFloor.Load()), tput, s.aheadBudget(), fixed, capRuns, measured)
+	budget := s.aheadBudget()
+	window, parallel := sustainPolicy(rate, float64(f.bitrateFloor.Load()), tput, budget, fixed, capRuns, measured)
+	baseRun := min(maxRun, freshRunBlocks)
+	span := f.readAheadSpan(maxRun)
+	if fixed == 0 && span > baseRun {
+		window = max(window, min(budget, (span+maxRun)*f.e.block))
+	}
+	span = min(span, window/f.e.block)
+	adaptive := span > baseRun
 	lastIdx := min(f.nblocks-1, from+window/f.e.block)
-	run := min(maxRun, freshRunBlocks)
+	run := baseRun
 	if measured {
 		run = maxRun
 		if parallel == 1 && capRuns > 1 && s.readAheadDialUrgent(epoch) {
 			parallel = 2
 		}
+	}
+	if adaptive {
+		run = max(run, span)
 	}
 	for idx := from + 1; idx <= lastIdx; {
 		f.bmu.Lock()
@@ -3195,6 +3920,11 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 		if present {
 			idx++
 			continue
+		}
+		// Once the reserve is healthy, batch new space at the window
+		// edge. A depleted reserve or an EOF tail can still refill now.
+		if adaptive && lastIdx-idx+1 < run && lastIdx < f.nblocks-1 && !s.readAheadDialUrgent(epoch) {
+			return
 		}
 		if runs >= parallel {
 			return
@@ -3219,15 +3949,20 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 			}
 		}
 		n := min(run, lastIdx-idx+1)
-		if !measured {
+		if !measured && !adaptive {
 			// Share even a small startup horizon across all available slots,
 			// including when the foreground run already covers its head.
 			n = min(n, max(1, (lastIdx-idx+1)/int64(max(1, parallel-runs))))
+		}
+		if n > maxRun {
+			runCtx = context.WithValue(runCtx, spanFallbackKey{}, maxRun)
 		}
 		if _, started := f.startRun(runCtx, idx, n, fetchReadAhead, true); !started {
 			<-slot
 		}
 		idx += n
-		run = min(run*2, maxRun)
+		if !adaptive {
+			run = min(run*2, maxRun)
+		}
 	}
 }

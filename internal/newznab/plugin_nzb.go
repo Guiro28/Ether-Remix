@@ -100,6 +100,12 @@ type pluginNZBReference struct {
 	Size      int64
 	Category  int
 	ContentID string
+	Fallbacks []pluginNZBReference `json:",omitempty"`
+}
+
+func (r pluginNZBReference) release() core.Release {
+	return core.Release{ID: r.ID, GUID: r.GUID, IndexerID: r.IndexerID, NZBURL: r.Link,
+		Name: r.Name, Size: r.Size, Category: r.Category, ContentID: r.ContentID}
 }
 
 const pluginRefVersion = "r1:"
@@ -211,6 +217,12 @@ func (m *Manager) PluginReleaseReferences(ctx context.Context, releases []core.R
 				descriptors[i] = pluginRefDescriptor{pluginNZBSeal, pluginNZBReference{Key: key}}
 			} else if r.NZBURL != "" || r.GUID != "" {
 				descriptors[i] = m.pluginRefDescriptor(r, pluginNZBSeal)
+				for _, fallback := range r.Fallbacks {
+					if fallback.IndexerID != "" && fallback.IndexerID != r.IndexerID && (fallback.NZBURL != "" || fallback.GUID != "") {
+						d := m.pluginRefDescriptor(fallback, pluginNZBSeal)
+						descriptors[i].release.Fallbacks = append(descriptors[i].release.Fallbacks, d.release)
+					}
+				}
 			}
 		}
 	}
@@ -310,6 +322,7 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 	var data []byte
 	var storedAlready bool
 	var nativeIdentity bool
+	var fallbacks []pluginNZBReference
 	var err error
 	switch {
 	case ref != "":
@@ -319,8 +332,8 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 		}
 		key = stored.Key
 		storedAlready = key != ""
-		hint = core.Release{ID: stored.ID, GUID: stored.GUID, IndexerID: stored.IndexerID,
-			NZBURL: stored.Link, Name: stored.Name, Size: stored.Size, Category: stored.Category, ContentID: stored.ContentID}
+		hint = stored.release()
+		fallbacks = stored.Fallbacks
 	case hint.NZBURL != "":
 		hint, err = m.legacyPluginDownload(hint)
 	case hint.IndexerID != "" && hint.GUID != "":
@@ -329,19 +342,24 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 	default:
 		return nil, "", errPluginNZB
 	}
+	var linkAlias string
+	if err == nil && hint.IndexerID != "" && hint.NZBURL != "" {
+		for _, c := range m.Clients() {
+			if c.indexerID() == hint.IndexerID {
+				linkAlias = c.nzbLinkAlias(hint.NZBURL)
+				break
+			}
+		}
+	}
+	if err == nil {
+		defer vault.Hold(m.opts.Vault, string(key), hint.ID, nzbFlightKey(hint), hint.ContentID, linkAlias)()
+	}
 	if key == "" && err == nil && hint.IndexerID != "" && hint.ID != "" {
 		key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, hint.ID)
-		if key == "" && err == nil && hint.NZBURL != "" {
+		if key == "" && err == nil && linkAlias != "" {
 			// Feed GUIDs can differ from the download ID; look up the
 			// keyless link alias even if the original indexer is disabled.
-			for _, c := range m.Clients() {
-				if c.indexerID() == hint.IndexerID {
-					if alias := c.nzbLinkAlias(hint.NZBURL); alias != "" {
-						key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, alias)
-					}
-					break
-				}
-			}
+			key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, linkAlias)
 		}
 	}
 	if key == "" && err == nil && vaultedOnly {
@@ -366,18 +384,39 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 		return nil, "", errPluginNZB
 	}
 	if err == nil && key != "" {
+		defer vault.Hold(m.opts.Vault, string(key))()
 		data, err = m.FetchNZB(ctx, core.Release{IndexerID: vault.IndexerID, GUID: "vault:" + string(key)})
 	} else if err == nil {
-		data, err = m.FetchNZB(context.WithValue(ctx, pluginNZBContextKey{}, true), hint)
+		grabCtx := context.WithValue(ctx, pluginNZBContextKey{}, true)
+		data, err = m.FetchNZB(grabCtx, hint)
+		if errors.Is(err, core.ErrBudgetExhausted) {
+			for _, fallback := range fallbacks {
+				if ctx.Err() != nil {
+					return nil, "", ctx.Err()
+				}
+				alternate := fallback.release()
+				defer vault.Hold(m.opts.Vault, alternate.ID, nzbFlightKey(alternate), alternate.ContentID)()
+				var nextErr error
+				data, nextErr = m.FetchNZB(grabCtx, alternate)
+				if nextErr == nil {
+					err = nil
+					break
+				}
+				err = errors.Join(err, nextErr)
+			}
+		}
 	}
 	if err != nil {
+		if errors.Is(err, core.ErrBudgetExhausted) {
+			return nil, "", core.PublicIndexerBudget(err)
+		}
 		var refusal *GrabRefusal
 		if errors.As(err, &refusal) {
 			return nil, "", refusal
 		}
 		// Keep classifications used for scheduling and fallback, without
 		// returning indexer errors, identifiers, or URLs to a plugin.
-		for _, public := range []error{context.Canceled, context.DeadlineExceeded, core.ErrBudgetExhausted, core.ErrForegroundOnly, core.ErrReleaseRejected} {
+		for _, public := range []error{context.Canceled, context.DeadlineExceeded, core.ErrForegroundOnly, core.ErrReleaseRejected} {
 			if errors.Is(err, public) {
 				return nil, "", public
 			}
@@ -429,7 +468,7 @@ func (m *Manager) legacyPluginDownload(hint core.Release) (core.Release, error) 
 			continue
 		}
 		basePath := strings.TrimRight(base.Path, "/")
-		root := strings.TrimSuffix(strings.TrimSuffix(basePath, "/api/newznab"), "/api")
+		root := indexerDownloadRoot(basePath)
 		var guid string
 		download := *u
 		download.RawPath = ""
@@ -623,6 +662,9 @@ const pluginTorrentSeal = "plugin-indexer-torrent/v1"
 
 // ResolvePluginTorrent accepts issued refs and validated native download routes.
 func (m *Manager) ResolvePluginTorrent(ctx context.Context, rel core.Release) (core.Release, error) {
+	if err := ctx.Err(); err != nil {
+		return rel, err
+	}
 	ref := rel.TorrentRef
 	if ref == "" {
 		ref, _ = strings.CutPrefix(rel.NZBURL, core.PluginTorrentRefPrefix)
@@ -630,6 +672,9 @@ func (m *Manager) ResolvePluginTorrent(ctx context.Context, rel core.Release) (c
 	if ref != "" {
 		stored, err := m.openPluginRef(ctx, pluginTorrentSeal, strings.TrimPrefix(ref, core.PluginTorrentRefPrefix))
 		if err != nil {
+			if ctx.Err() != nil {
+				return rel, ctx.Err()
+			}
 			return rel, core.ErrReleaseRejected
 		}
 		rel.ID, rel.GUID, rel.IndexerID = stored.ID, stored.GUID, stored.IndexerID
@@ -643,8 +688,14 @@ func (m *Manager) ResolvePluginTorrent(ctx context.Context, rel core.Release) (c
 	}
 	result, err := m.ResolveTorrent(ctx, rel)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return rel, err
+		}
+		if ctx.Err() != nil {
+			return rel, ctx.Err()
+		}
 		if errors.Is(err, core.ErrBudgetExhausted) {
-			return rel, core.ErrBudgetExhausted
+			return rel, core.PublicIndexerBudget(err)
 		}
 		return rel, core.ErrReleaseRejected
 	}

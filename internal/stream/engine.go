@@ -36,6 +36,7 @@ import (
 	disccache "github.com/braedonsaunders/ether/internal/disc/cache"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -45,6 +46,7 @@ const DefaultBackoffHold = 45 * time.Second
 
 // Options tune the engine. Zero values take the defaults noted.
 type Options struct {
+	MemoryCache *ramcache.Cache
 	// WantLayout skips background discovery for releases that cannot save layouts.
 	WantLayout func(releaseID string) bool
 	OnLayout   func(releaseID string, l vault.Layout)
@@ -280,6 +282,18 @@ type HealthTrace struct {
 	// says which probe decided it.
 	FailFast   bool   `json:"failFast"`
 	FailReason string `json:"failReason,omitempty"`
+	// How the STAT sample ran (usenet StatStream): its wall time, the most
+	// connections a pass used, the deepest pipeline, straggler ids re-sent
+	// on an idle connection (and how many of those the re-send answered
+	// first), the longest a straggler had waited on its provider, and how
+	// many providers were asked last as past their learned retention.
+	StatWall         time.Duration `json:"statWall,omitempty"`
+	StatConns        int           `json:"statConns,omitempty"`
+	StatDepth        int           `json:"statDepth,omitempty"`
+	StatResent       int           `json:"statResent,omitempty"`
+	StatResentWon    int           `json:"statResentWon,omitempty"`
+	StatResentWait   time.Duration `json:"statResentWait,omitempty"`
+	RetentionDemoted int           `json:"retentionDemoted,omitempty"`
 }
 
 // HealthTimings returns timing for the most recent Check call.
@@ -320,6 +334,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		persisting:    map[persistKey]*persisting{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
+	e.hot.extended = opts.MemoryCache
 	e.playAhead.Store(int64(max(opts.PlaybackReadAhead, 0)))
 	e.UpdateArticlePrefix(opts.ArticlePrefix)
 	e.playMaxSpans = playMaxSpans

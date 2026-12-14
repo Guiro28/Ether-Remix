@@ -29,7 +29,7 @@ func Builtins() []Builtin {
 			}},
 			{ID: "streams", Title: extend.T("Who can watch at once"), Description: extend.T("Leave these at the defaults unless too many people are watching at the same time."), Fields: []Field{}, More: []Field{
 				{Key: "defaultStreamLimit", Label: extend.T("Streams per viewer"), Kind: KindNumber, Help: extend.T("Default simultaneous streams for each viewer. 0 = unlimited."), Min: F(0), Step: F(1)},
-				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up."), Min: F(0), Step: F(1)},
+				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up."), Min: F(0), Step: F(1)},
 			}},
 		}}},
 		// PLEX
@@ -48,14 +48,16 @@ func Builtins() []Builtin {
 				{Key: "certFile", Label: extend.T("Certificate file"), Kind: KindText, Help: extend.T("Leave empty to use the plex.direct certificate Ether manages."), Wide: true},
 				{Key: "keyFile", Label: extend.T("Key file"), Kind: KindText, Help: extend.T("The private key that matches the certificate file."), Wide: true},
 			}},
-			{ID: "delivery", Title: extend.T("Media delivery"), Description: extend.T("How a direct play reaches the player."), Fields: []Field{
-				{Key: "delivery", Label: extend.T("Delivery"), Kind: KindSelect, Help: extend.T("Relay is the default. Redirect gives eligible Plex players a temporary TorBox file URL that they can use until it expires. Ether cannot measure bytes delivered directly by TorBox."), Options: []Option{{Value: "relay", Label: extend.T("Relay through Ether")}, {Value: "redirect", Label: extend.T("Redirect to the provider")}}},
-			}},
 			{ID: "compatibility", Title: extend.T("Compatibility"), Fields: []Field{
 				{Key: "trackLatestVersion", Label: extend.T("Report the latest public PMS version"), Kind: KindBool, Help: extend.T("Off reports the version Ether is verified against. Plex enables features by server version.")},
 				{Key: "latestCompatibilityVersion", Label: extend.T("Latest public PMS version"), Kind: KindReadonly},
 			}, More: []Field{
 				{Key: "compatibilityVersion", Label: extend.T("Compatibility version override"), Kind: KindText, Help: extend.T("Leave empty to use the verified version, or the latest public version when tracking is on.")},
+			}},
+		}}},
+		{ID: "mediaDelivery", ConfigKey: "server", Label: extend.T("Media delivery"), Schema: Schema{Groups: []Group{
+			{ID: "delivery", Title: extend.T("Media delivery"), Fields: []Field{
+				{Key: "mediaDelivery", Label: extend.T("Delivery"), Kind: KindSelect, Help: extend.T("This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats."), Options: []Option{{Value: "relay", Label: extend.T("Relay through Ether")}, {Value: "auto", Label: extend.T("Auto")}, {Value: "redirect", Label: extend.T("Redirect to the source")}}},
 			}},
 		}}},
 		// CACHE
@@ -174,7 +176,6 @@ func Builtins() []Builtin {
 				{Key: "maintenanceStart", Label: extend.T("Maintenance window starts"), Kind: KindText, Help: extend.T("24-hour local time."), Placeholder: "03:00"},
 				{Key: "maintenanceEnd", Label: extend.T("Maintenance window ends"), Kind: KindText, Help: extend.T("May wrap past midnight."), Placeholder: "06:00"},
 				{Key: "feedUrl", Label: extend.T("Update feed"), Kind: KindText, Help: extend.T("Leave empty for the official feed."), Wide: true},
-				{Key: "maxDrain", Label: extend.T("Wait for playback to finish"), Kind: KindDuration, Help: extend.T("How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching.")},
 			}},
 		}}},
 		// SPIKE
@@ -201,10 +202,11 @@ func Builtins() []Builtin {
 				{Key: "playbackRelink", Label: extend.T("Link renewal during playback"), Kind: KindSelect, Help: extend.T("What a media server failure during playback triggers. Renew asks your debrid service for a new link, or another service, which uses its link quota. Keep the link only retries the same link; a link that is really dead (expired or refused) is still renewed, at most every 30 seconds."), Options: []Option{{Value: "", Label: extend.T("Renew the link")}, {Value: "replay", Label: extend.T("Keep the link and retry")}}},
 			}},
 			{Title: extend.T("Advanced"), Description: extend.T("Leave at 0 for the built-in behaviour."), Fields: []Field{
-				{Key: "chunkBytes", Label: extend.T("Largest range request"), Kind: KindBytes, Help: extend.T("Requests start at 512 KiB for a fast first byte and grow up to this size. 0 = 8 MiB; at most 64 MiB."), Unit: extend.Text{Source: "MiB"}},
+				{Key: "chunkBytes", Label: extend.T("Largest range request"), Kind: KindBytes, Help: extend.T("Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request."), Unit: extend.Text{Source: "MiB"}},
 				{Key: "readAheadChunks", Label: extend.T("Fixed read-ahead"), Kind: KindNumber, Help: extend.T("0 adapts read-ahead to the measured download speed. Set up to 32 chunks to fix the window; -1 turns read-ahead off."), Min: F(-1), Max: F(32), Step: F(1), Unit: extend.T("chunks")},
 				{Key: "maxConnections", Label: extend.T("Connections per file"), Kind: KindNumber, Help: extend.T("Concurrent range requests per open file. 0 = 4; at most 16."), Min: F(0), Max: F(16), Step: F(1)},
 				{Key: "realDebridAddSpacingSeconds", Label: extend.T("Real-Debrid add spacing"), Kind: KindNumber, Help: extend.T("Minimum time between adds on each Real-Debrid account. Reads are unaffected. 0 = 20 seconds; at most 300 seconds."), Min: F(0), Max: F(300), Step: F(1), Unit: extend.T("seconds")},
+				{Key: "realDebridSkipAddNames", Label: extend.T("Skip Real-Debrid adds for names containing"), Kind: KindList, Help: extend.T("A release whose name contains one of these is not added to a Real-Debrid account; Ether tries your next debrid service instead. If an entry contains an uppercase letter, its text must match exactly. Otherwise, Ether lowercases both strings before matching. Torrents already on the account still play. Empty checks nothing.")},
 			}},
 		}}},
 		// DOWNLOADS
@@ -252,7 +254,7 @@ func Builtins() []Builtin {
 			}},
 			{ID: "streams", Title: extend.T("Who can watch at once"), Description: extend.T("Leave these at the defaults unless too many people are watching at the same time."), Fields: []Field{}, More: []Field{
 				{Key: "defaultStreamLimit", Label: extend.T("Streams per viewer"), Kind: KindNumber, Help: extend.T("Default simultaneous streams for each viewer. 0 = unlimited."), Min: F(0), Step: F(1)},
-				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up."), Min: F(0), Step: F(1)},
+				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up."), Min: F(0), Step: F(1)},
 			}},
 			{ID: "node", Title: extend.T("This computer"), Description: extend.T("These apply only to this computer. Every other setting is shared by the cluster."), Fields: []Field{
 				{Key: "port", Label: extend.T("Port"), Kind: KindNumber, Help: extend.T("Plex apps expect 32400. A restart is needed after changing it."), Min: F(1), Max: F(65535), Step: F(1)},
@@ -263,6 +265,11 @@ func Builtins() []Builtin {
 				{Key: "trustedProxyCIDRs", Label: extend.T("Trusted reverse proxies"), Kind: KindList, Help: extend.T("IP addresses, CIDR ranges or host names of reverse proxies on other machines (such as Caddy or Nginx) whose forwarded client IP headers Ether should trust. A Docker container name such as nginx-proxy-manager also works and keeps working when the container gets a new address. Proxies on this computer are already trusted."), Placeholder: "192.168.1.5, 10.0.0.0/8"},
 				{Key: "logLevel", Label: extend.T("Log level"), Kind: KindSelect, Options: []Option{{Value: "debug", Label: extend.T("Debug")}, {Value: "info", Label: extend.T("Info")}, {Value: "warn", Label: extend.T("Warnings")}, {Value: "error", Label: extend.T("Errors only")}}},
 				{Key: "clusterWeight", Label: extend.T("Node weight"), Kind: KindNumber, Help: extend.T("This computer's share of each provider's connections and request limits, relative to the others. 2 gets twice the share of a computer at 1; 0 means 1."), Min: F(0), Max: F(100), Step: F(1)},
+			}},
+		}}},
+		{ID: "clusterUpdates", ConfigKey: "updates", Label: extend.T("Cluster updates"), Schema: Schema{Groups: []Group{
+			{Title: extend.T("Cluster updates"), Fields: []Field{
+				{Key: "maxDrain", Label: extend.T("Wait for playback to finish"), Kind: KindDuration, Help: extend.T("Leave this blank to let each node wait up to 30 minutes for playback to finish before updating.")},
 			}},
 		}}},
 		// QUALITY_*

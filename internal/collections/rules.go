@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +30,7 @@ type rule struct {
 	op    string
 	label string
 
-	tags []string  // lower-cased (classTags)
+	tags []string  // lower-cased (classTags) or canonical keys (classTitle)
 	refs []ref     // classRefs
 	nums []float64 // classNumber: one value, a [lo,hi] pair, or a list
 	// classDate: absolute bounds or a relative window resolved at
@@ -37,8 +38,9 @@ type rule struct {
 	from, to   dateValue
 	within     time.Duration
 	boolVal    bool
-	region     string // watchProvider rules
-	ratingRank int    // contentRating gte/lte
+	region     string  // watchProvider rules
+	ratingRank int     // contentRating gte/lte
+	children   []*rule // rating and vote conditions that must all match
 }
 
 // dateValue is an absolute date or an offset from "now".
@@ -133,6 +135,23 @@ func compileRules(rs []core.CollectionRule) ([]*rule, error) {
 }
 
 func compileRule(cr core.CollectionRule) (*rule, error) {
+	if cr.Field == "group" {
+		var children []core.CollectionRule
+		if cr.Op != "is" || json.Unmarshal(cr.Value, &children) != nil || len(children) == 0 || len(children) > 50 {
+			return nil, fmt.Errorf("expected a group of 1 to 50 rating or vote conditions")
+		}
+		for _, child := range children {
+			if child.Field != "rating" && child.Field != "votes" {
+				return nil, fmt.Errorf("only rating and vote conditions can be grouped")
+			}
+		}
+		compiled, err := compileRules(children)
+		if err != nil {
+			return nil, err
+		}
+		return &rule{field: "group", children: compiled}, nil
+	}
+
 	class, ok := ruleFields[cr.Field]
 	if !ok {
 		return nil, fmt.Errorf("unknown field %q", cr.Field)
@@ -147,6 +166,18 @@ func compileRule(cr core.CollectionRule) (*rule, error) {
 		return nil, fmt.Errorf("%s needs a value", cr.Field)
 	}
 	switch class {
+	case classTitle:
+		vals, err := stringList(raw)
+		if err != nil || len(vals) == 0 || len(vals) > 500 {
+			return nil, fmt.Errorf("choose between 1 and 500 titles")
+		}
+		for _, val := range vals {
+			val = strings.TrimSpace(val)
+			if !isValidHandPickToken(val) {
+				return nil, fmt.Errorf("invalid title reference %q", val)
+			}
+			r.tags = append(r.tags, val)
+		}
 	case classTags:
 		vals, err := stringList(raw)
 		if err != nil {
@@ -506,13 +537,23 @@ type evalCtx struct {
 // keywords were never fetched, say) fails positive conditions and passes
 // negative ones.
 func (r *rule) match(e *entry, ec *evalCtx) bool {
+	if r.field == "group" {
+		return !slices.ContainsFunc(r.children, func(child *rule) bool { return !child.match(e, ec) })
+	}
 	switch r.class {
+	case classTitle:
+		return setOp(r.op, len(r.tags), func(i int) bool {
+			return r.tags[i] == e.key.String() || r.tags[i] == string(e.itemRef)
+		})
 	case classTags:
 		return r.matchTags(e)
 	case classRefs:
 		return r.matchRefs(e, ec)
 	case classNumber:
 		v, known := r.numberOf(e)
+		if !known && (r.field == "year" || r.field == "decade") {
+			return r.op == "isNot" || r.op == "notIn"
+		}
 		return matchNumber(r.op, r.nums, v, known)
 	case classDate:
 		if r.airDateRule() {
@@ -668,11 +709,11 @@ func (r *rule) numberOf(e *entry) (float64, bool) {
 	case "decade":
 		return float64(e.year / 10 * 10), e.year > 0
 	case "rating":
-		return e.rating, e.votes > 0 || e.rating > 0
+		return e.rating, e.rating > 0
 	case "votes":
-		return float64(e.votes), true
+		return float64(e.votes), e.votes > 0
 	case "popularity":
-		return e.pop, true
+		return e.pop, e.pop > 0
 	case "runtime":
 		return float64(e.runtime), e.runtime > 0
 	}
@@ -680,18 +721,18 @@ func (r *rule) numberOf(e *entry) (float64, bool) {
 }
 
 func matchNumber(op string, nums []float64, v float64, known bool) bool {
+	if !known {
+		return false
+	}
 	eq := func(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 	switch op {
 	case "gte":
-		return known && v >= nums[0]
+		return v >= nums[0]
 	case "lte":
-		return known && v <= nums[0]
+		return v <= nums[0]
 	case "between":
-		return known && v >= nums[0] && v <= nums[1]
+		return v >= nums[0] && v <= nums[1]
 	case "is", "in":
-		if !known {
-			return false
-		}
 		for _, n := range nums {
 			if eq(v, n) {
 				return true
@@ -699,9 +740,6 @@ func matchNumber(op string, nums []float64, v float64, known bool) bool {
 		}
 		return false
 	case "isNot", "notIn":
-		if !known {
-			return true
-		}
 		for _, n := range nums {
 			if eq(v, n) {
 				return false

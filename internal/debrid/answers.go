@@ -334,7 +334,7 @@ func (p *accountPacer) acquireRemembered(ctx context.Context, req AcquireRequest
 	defer unlock()
 	key := answerKey{hash: req.InfoHash}
 	a := p.answer(ctx, key, now())
-	if err := a.refusal(); err != nil && (a.verdict != answerCold || req.CachedOnly) {
+	if err := a.refusal(); err != nil && (a.verdict != answerCold || req.CachedOnly && req.TorrentID == "") {
 		p.noteRemembered()
 		return nil, err
 	}
@@ -373,6 +373,8 @@ func (p *accountPacer) acquireRemembered(ctx context.Context, req AcquireRequest
 		if p.answer(ctx, file, now()).verdict != answerBlockedFile {
 			p.writeAnswer(ctx, file, learnedAnswer{verdict: answerBlockedFile}, now())
 		}
+	case errors.Is(err, errAddNameSkipped):
+		// Real-Debrid was not asked: nothing is learned about the hash.
 	case errors.Is(err, errRDAddBlockedRecorded):
 		err = ErrBlockedHash // Recorded with the add pacing update.
 	case errors.Is(err, ErrBlockedHash) || errors.Is(err, ErrBlocked) && !errors.Is(err, ErrBlockedFile):

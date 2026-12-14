@@ -3,10 +3,53 @@ package sessions
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sort"
 
 	"github.com/braedonsaunders/ether/internal/handles/capability"
 )
+
+func viewerLazyUsedInTx(ctx context.Context, tx *sql.Tx, viewerID int64) (int, error) {
+	var used int
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT used FROM sessions_lazy_viewer_capacity WHERE viewer_id=?),0)`, viewerID).Scan(&used)
+	return used, err
+}
+
+// Retire up to one viewer's normal allotment in one transaction. The
+// viewer/expiry index bounds the candidate search to this viewer's expired
+// rows, and a transfer's retirement-owner claim protects its header.
+func pruneExpiredViewerLazyInTx(ctx context.Context, tx *sql.Tx, viewerID, cutoff int64) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM capability_headers
+		WHERE namespace='lazy-stream' AND expires<=? AND digest IN (
+			SELECT s.hash FROM sessions_lazy_streams s WHERE s.viewer_id=? AND s.expires<=?
+			AND EXISTS (SELECT 1 FROM capability_headers h WHERE h.namespace='lazy-stream' AND h.digest=s.hash)
+			AND NOT EXISTS (SELECT 1 FROM capability_claims c
+				WHERE c.namespace='lazy-stream' AND c.digest=s.hash AND c.purpose=?)
+			ORDER BY s.expires LIMIT ?
+		) AND NOT EXISTS (SELECT 1 FROM capability_claims c
+			WHERE c.namespace='lazy-stream' AND c.digest=capability_headers.digest AND c.purpose=?)`,
+		cutoff, viewerID, cutoff, capability.RetirementOwnerClaim, maxLazyViewerCapabilities, capability.RetirementOwnerClaim)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE hash IN (
+		SELECT s.hash FROM sessions_lazy_streams s WHERE s.viewer_id=? AND s.expires<=?
+		AND NOT EXISTS (SELECT 1 FROM capability_headers h WHERE h.namespace='lazy-stream' AND h.digest=s.hash)
+		ORDER BY s.expires LIMIT ?)`, viewerID, cutoff, maxLazyViewerCapabilities)
+	return err
+}
+
+// tagCapacityDomain names the quota that refused an admission, so logs and
+// callers can tell a lazy-stream refusal from a transfer one.
+func tagCapacityDomain(err error, domain string) error {
+	var capacity *capability.CapacityError
+	if errors.As(err, &capacity) && capacity.Domain == "" {
+		tagged := *capacity
+		tagged.Domain = domain
+		return &tagged
+	}
+	return err
+}
 
 // The admission shard lock serializes this transaction with cluster-wide
 // transfer claims. Locally the lazy gate also protects a request preparing to

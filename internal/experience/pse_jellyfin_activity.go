@@ -35,7 +35,7 @@ func (s *Service) pseResumeVisible(ctx context.Context, viewer *core.User, title
 	if !ok || (scope.library != nil && section != scope.library.ID) || (scope.themed && !scope.theme.contains(title)) {
 		return false
 	}
-	if !SectionAllowed(viewer, section) {
+	if !SectionAllowed(viewer, section) && !(scope.library == nil && vis.CustomLibraryAllowed(ctx, viewer, title)) {
 		if s.d.Protocol != "jellyfin" || scope.library != nil || !frontend.ThemeExplicit(viewer) || !s.sectionOrFilterAllowed(ctx, viewer, title, vis.SectionFor) {
 			return false
 		}

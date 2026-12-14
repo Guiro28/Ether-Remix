@@ -91,7 +91,7 @@ func (a *App) startPSENuvio() {
 	if svc == nil {
 		return
 	}
-	a.background.start(svc.Run)
+	a.background.Start(svc.Run)
 	unsub := a.state.Subscribe(svc.Handle)
 	frontend.SetPSENuvioBackend(nuvioBackend{a})
 	frontend.SetPSENuvioIncoming(func(user int64, key core.RatingKey) { svc.MarkIncoming(user, key) })

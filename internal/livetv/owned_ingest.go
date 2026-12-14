@@ -58,6 +58,8 @@ type hlsIngest struct {
 	ownTarget bool
 	// split may cut a segment into several (a relay's overlong copy cut).
 	split func(*ownedSegment) []*ownedSegment
+	// copyFits checks the whole cut before any split piece can be queued.
+	copyFits func([]*ownedSegment) bool
 	// accept may veto a segment (the relay drops keyframe-starved
 	// overlong segments); a vetoed segment is not ingested.
 	accept func(*ownedSegment) bool
@@ -271,6 +273,10 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 		if in.split != nil {
 			parts = in.split(seg)
 		}
+		if in.copyFits != nil && !in.copyFits(parts) {
+			init, _ := in.tl.resource(seg.mapRes)
+			return progress, &overlongRelayCut{playlist: m, segment: s, data: seg.data, init: init.data}
+		}
 		disc := s.disc && in.lastMSN >= 0
 		in.lastMSN, in.lastURI = s.msn, s.uri
 		for _, part := range parts {
@@ -300,6 +306,10 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 	return progress, nil
 }
 
+// Retain a bounded number of origin lookups. The timeline owns the copies
+// referenced by published segments, so dropping these entries is safe.
+const maxIngestResources = 256
+
 func (in *hlsIngest) fetch(ctx context.Context, s playlistSegment, target time.Duration) (*ownedSegment, error) {
 	seg := &ownedSegment{dur: s.dur, origin: in.origin.label()}
 	if seg.dur <= 0 {
@@ -311,7 +321,7 @@ func (in *hlsIngest) fetch(ctx context.Context, s playlistSegment, target time.D
 		// After a discontinuity the map applies anew (RFC 8216 4.3.2.5),
 		// and a local producer serves its restarted run's init under the
 		// same URI: fetch it again rather than reuse the old program's.
-		if !ok || s.disc {
+		if !ok || s.disc || !in.tl.hasResource(res) {
 			data, err := in.origin.get(ctx, s.mapURI, s.mapLen, s.mapOff)
 			if err != nil {
 				return nil, fmt.Errorf("init section: %w", err)
@@ -326,6 +336,9 @@ func (in *hlsIngest) fetch(ctx context.Context, s playlistSegment, target time.D
 			}
 			res = "om-" + stableID(string(data)) + ".mp4"
 			in.tl.addResource(res, data, "video/mp4")
+			if !ok && len(in.maps) >= maxIngestResources {
+				clear(in.maps)
+			}
 			in.maps[mapKey] = res
 		}
 		seg.mapRes = res
@@ -344,6 +357,9 @@ func (in *hlsIngest) fetch(ctx context.Context, s playlistSegment, target time.D
 			}
 			k = keyEntry{res: "ok-" + stableID(s.key.uri, string(data)), data: data}
 			in.tl.addResource(k.res, data, "application/octet-stream")
+			if len(in.keys) >= maxIngestResources {
+				clear(in.keys)
+			}
 			in.keys[s.key.uri] = k
 		}
 		if !in.tl.hasResource(k.res) {

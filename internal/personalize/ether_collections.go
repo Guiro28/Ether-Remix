@@ -19,7 +19,7 @@ const etherCollectionPrefix = "ether-row-"
 const etherSourcePrefix = "ether-row:"
 
 type etherCollections interface {
-	RegisterEtherRow(core.RowSourceInfo, func(context.Context, *core.User, core.RowSource, string) ([][]core.Title, error)) error
+	RegisterEtherRow(core.RowSourceInfo, func(context.Context, *core.User, core.RowSource, string, core.CollectionSpec) ([][]core.Title, error)) error
 	EnsureEtherRow(context.Context, string, string, core.CollectionSource, string, string) error
 	EtherRowSpec(context.Context, string) *core.CollectionSpec
 	FilterEtherRow(context.Context, core.CollectionSpec, *core.User, time.Time, []core.Title) ([]core.Title, error)
@@ -29,7 +29,7 @@ type rawEtherRowsKey struct{}
 
 func editableEtherSource(kind string) bool {
 	switch kind {
-	case SourceSurface, SourceCollection, SourceCollectionCards, KindLive, KindPlaylists, KindLibraryPlaylists:
+	case core.RowSourceSeasonal, SourceSurface, SourceCollection, SourceCollectionCards, KindPickedByEther, KindLive, KindPlaylists, KindLibraryPlaylists:
 		return false
 	}
 	return !strings.HasPrefix(kind, "surface:")
@@ -308,8 +308,8 @@ func (e *Engine) resolveEtherOptions(ctx context.Context, p core.RowPage) core.R
 
 // rawEtherTitles runs the normal row producers against a one-row draft. A
 // context marker prevents the draft from applying its own saved collection.
-func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core.RowSource, plugin string) ([][]core.Title, error) {
-	ctx = context.WithValue(ctx, rawEtherRowsKey{}, true)
+func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core.RowSource, plugin string, spec core.CollectionSpec) ([][]core.Title, error) {
+	ctx = context.WithValue(ctx, rawEtherRowsKey{}, &spec)
 	if src.Kind == KindFeaturedBanner {
 		src.Kind = KindTrending
 	}
@@ -335,6 +335,48 @@ func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core
 		ID: stableRowID(key, src.Kind), Source: src,
 		Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1},
 	}
+	if src.Kind == KindWatchlist && e.opts.WatchlistHubs != nil {
+		if viewer.ID <= 0 {
+			return nil, nil
+		}
+		if e.opts.UserPolicy != nil {
+			viewer = e.opts.UserPolicy(viewer)
+		}
+		hubs, err := e.opts.WatchlistHubs(ctx, viewer, []core.Row{row}, 200)
+		if err != nil {
+			return nil, err
+		}
+		now := e.now().In(e.loc)
+		var out [][]core.Title
+		for _, hub := range hubs {
+			items := hub.Items
+			if e.opts.Allowed != nil {
+				filtered := make([]core.Title, 0, len(items))
+				for _, title := range items {
+					if e.opts.Allowed(viewer, &title) {
+						filtered = append(filtered, title)
+					}
+				}
+				items = filtered
+			}
+			if len(items) == 0 {
+				continue
+			}
+			if cs, ok := e.opts.Collections.(etherCollections); ok {
+				items, err = cs.FilterEtherRow(ctx, spec, viewer, now, items)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(items) > 0 {
+				out = append(out, items)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	draft := core.RowPage{Key: key, Rows: []core.Row{row}}
 	hc := core.HubContext{Device: core.DeviceWeb, Now: e.now().In(e.loc)}
 	hc.Daypart, hc.Weekend = core.DaypartAt(hc.Now), core.IsWeekend(hc.Now)
@@ -342,11 +384,22 @@ func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var out [][]core.Title
 	for _, r := range rows {
-		if !r.Hidden && len(r.Items) > 0 {
-			out = append(out, r.Items)
+		if r.Hidden || len(r.Items) == 0 || src.Kind == KindTop10Today && r.Kind != src.Kind {
+			continue
 		}
+		items := r.Items
+		if cs, ok := e.opts.Collections.(etherCollections); ok && !r.Hub.CollectionEdited {
+			items, err = cs.FilterEtherRow(ctx, spec, viewer, hc.Now, items)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, items)
 	}
 	return out, nil
 }
@@ -378,7 +431,7 @@ func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *p
 		id = shelfCollectionID(e.shelfPlugin(ctx, pl.page.Key, libraries, shelf), shelf)
 	}
 	sp := cs.EtherRowSpec(ctx, id)
-	if sp == nil || len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
+	if sp == nil || !sp.HasLibraryScope() && len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
 		sp.Rotate == nil && sp.MediaType == "mixed" {
 		return nil
 	}
@@ -409,7 +462,7 @@ func (e *Engine) applyEtherCollections(ctx context.Context, pl *pagePlan, user *
 			e.log.Warn("recommendations: could not evaluate row collection", "id", sp.ID, "err", err)
 			items = nil
 		}
-		r.Items, r.Hub.Items = items, items
+		r.Items, r.Hub.Items, r.Hub.Backfill = items, items, nil
 		r.Hub.ItemCount = len(items)
 		r.Hub.CollectionEdited = true
 		r.Hub.More = false
@@ -421,7 +474,21 @@ func (e *Engine) applyEtherCollections(ctx context.Context, pl *pagePlan, user *
 // already exist. A nil result leaves the normal assembly and memo untouched.
 func (e *Engine) etherCandidateFilters(ctx context.Context, a *assembly, rows ...[]*candRow) map[string]*core.CollectionSpec {
 	cs, ok := e.opts.Collections.(etherCollections)
-	if !ok || ctx.Value(rawEtherRowsKey{}) != nil {
+	if !ok {
+		return nil
+	}
+	if spec, raw := ctx.Value(rawEtherRowsKey{}).(*core.CollectionSpec); raw {
+		// A studio draft starts with the whole chart so Contains, sort and
+		// limit are applied in the same order as on the live page.
+		if len(spec.Sources) == 1 && spec.Sources[0].Kind == etherSourcePrefix+KindTop10Today {
+			for _, group := range rows {
+				for _, c := range group {
+					if c.kind == KindTop10Today {
+						return map[string]*core.CollectionSpec{a.hubID(c): spec}
+					}
+				}
+			}
+		}
 		return nil
 	}
 	if !reqmemo.Active(ctx) {

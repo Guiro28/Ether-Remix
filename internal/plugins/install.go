@@ -4,15 +4,21 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/plugins/pkgdigest"
 	"github.com/braedonsaunders/ether/internal/stremio"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,6 +63,7 @@ type Preview struct {
 	// Icon is a browser-loadable URL or rasterized PNG data URI for preview.
 	Icon                 string   `json:"icon,omitempty"`
 	PermissionLines      []string `json:"permissions"`
+	ReviewFingerprint    string   `json:"reviewFingerprint"`
 	NeedsViewers         bool     `json:"needsViewers"`
 	NeedsFolders         bool     `json:"needsFolders"`
 	NeedsOperatorHosts   bool     `json:"needsOperatorHosts,omitempty"`
@@ -72,6 +79,26 @@ type Preview struct {
 	manifestRaw          json.RawMessage
 	resolvedSettings     json.RawMessage
 	resolvedStrings      map[string]map[string]string
+}
+
+// InstallReviewMessage tells an owner how to recover from a changed preview.
+const InstallReviewMessage = "Review this plugin again before installing it."
+
+// PackageDigest covers the loaded manifest and files used by Install.
+func (p *Preview) PackageDigest() string {
+	h := sha256.New()
+	write := func(data []byte) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(data)))
+		h.Write(size[:])
+		h.Write(data)
+	}
+	write(p.manifestRaw)
+	for _, name := range slices.Sorted(maps.Keys(p.files)) {
+		write([]byte(name))
+		write(p.files[name])
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // IsGitHubURL classifies a github.com repo URL.
@@ -147,6 +174,9 @@ func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Sourc
 		}
 		art, err := cat.Resolve(ctx, key, src.Version)
 		if err != nil {
+			return src, err
+		}
+		if err := CheckMinEther(art.MinEther); err != nil {
 			return src, err
 		}
 		src.ID = art.ID
@@ -483,7 +513,7 @@ const (
 )
 
 func previewSourceCacheKey(src Source) string {
-	if src.Kind != "url" && src.Kind != "catalogue" {
+	if len(src.Pkg) > 0 || (src.Kind != "url" && src.Kind != "catalogue") {
 		return ""
 	}
 	if strings.TrimSpace(src.URL) == "" {
@@ -600,11 +630,19 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 		}
 		man.ID, src.URL = id, base
 	}
+	if err := CheckMinEther(man.MinEther); err != nil {
+		return nil, err
+	}
 	if err := man.Validate(); err != nil {
 		return nil, err
 	}
 	if err := m.requireRuntimeAllowed(man); err != nil {
 		return nil, err
+	}
+	if src.Kind != "catalogue" {
+		if err := m.checkCatalogueVersion(ctx, man); err != nil {
+			return nil, err
+		}
 	}
 	if src.reviewed != nil {
 		reviewed := src.reviewed
@@ -654,6 +692,17 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 		p.InstalledVersion = cur.Version
 		p.AddedPermissions = m.permissionDiff(cur.Manifest, man)
 	}
+	review, err := json.Marshal(struct {
+		Package, Kind, URL                    string
+		Permissions, LocalHosts, PendingHosts []string
+		AddedPermissions                      []string
+		LAN, Verified                         bool
+	}{p.PackageDigest(), src.Kind, src.URL, p.PermissionLines, p.LocalHosts, p.PendingOperatorHosts,
+		p.AddedPermissions, src.LAN, p.Verified})
+	if err != nil {
+		return nil, err
+	}
+	p.ReviewFingerprint = digestOf(review)
 	return p, nil
 }
 
@@ -697,6 +746,8 @@ type InstallOptions struct {
 	ReplaceLibraries           bool
 	rebuildConfirmation        string
 	requireRebuildConfirmation bool
+	fileUpdateDigest           string
+	permissionConfirmation     string
 }
 
 type libraryLevelChangeError struct {
@@ -738,6 +789,24 @@ func mediaKindsOf(m Manifest) []MediaKindMeta {
 	return m.Ether.Contributes.MediaKinds
 }
 
+// checkCatalogueVersion also checks known versions installed from outside the
+// marketplace. An unlisted version can still carry its own manifest minimum.
+func (m *Manager) checkCatalogueVersion(ctx context.Context, man Manifest) error {
+	cat := m.getCatalogue()
+	if cat == nil {
+		return nil
+	}
+	art, err := cat.Resolve(ctx, man.ID, man.Version)
+	if err == nil {
+		return CheckMinEther(art.MinEther)
+	}
+	var versionErr *EtherVersionError
+	if errors.Is(err, ErrRevoked) || errors.As(err, &versionErr) {
+		return err
+	}
+	return nil
+}
+
 // Install installs (or updates to) a previewed source.
 func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) (Record, error) {
 	if p.source.Kind == "catalogue" {
@@ -751,13 +820,19 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		m.previewMu.Unlock()
 	}
 	man := p.Manifest
+	if err := CheckMinEther(man.MinEther); err != nil {
+		return Record{}, err
+	}
 	if err := m.requireRuntimeAllowed(man); err != nil {
 		return Record{}, err
 	}
-	if cat := m.getCatalogue(); cat != nil {
-		if p.source.Kind == "catalogue" {
+	if p.source.Kind == "catalogue" {
+		if cat := m.getCatalogue(); cat != nil {
 			current, err := cat.Resolve(ctx, man.ID, man.Version)
 			if err != nil {
+				return Record{}, err
+			}
+			if err := CheckMinEther(current.MinEther); err != nil {
 				return Record{}, err
 			}
 			if p.source.reviewed == nil || current.URL != p.source.URL || !strings.EqualFold(current.SHA256, p.source.SHA256) {
@@ -766,17 +841,30 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 			if man.Ether == nil || man.Ether.Kind != current.Kind || len(catalogueReviewDiff(current, man)) != 0 {
 				return Record{}, fmt.Errorf("plugins: catalogue review changed since the package was reviewed")
 			}
-		} else if _, err := cat.Resolve(ctx, man.ID, ""); err != nil && errors.Is(err, ErrRevoked) {
-			return Record{}, err
+		} else {
+			return Record{}, fmt.Errorf("plugins: no signed catalogue is configured")
 		}
-	} else if p.source.Kind == "catalogue" {
-		return Record{}, fmt.Errorf("plugins: no signed catalogue is configured")
+	} else if err := m.checkCatalogueVersion(ctx, man); err != nil {
+		return Record{}, err
 	}
 	cur, curErr := m.store.record(ctx, man.ID)
 	if curErr != nil && !errors.Is(curErr, ErrNotFound) {
 		return Record{}, curErr
 	}
 	existing := curErr == nil
+	if opts.fileUpdateDigest != "" {
+		if !existing {
+			return Record{}, ErrNotFound
+		}
+		if cur.Manifest.IsStremioOnly() || man.IsStremioOnly() {
+			return Record{}, &ValidationError{Fields: []FieldError{{Field: "package", Message: "The package could not be read."}}}
+		}
+		if (cur.Verified || cur.SourceKind == "catalogue") && !p.source.Verified {
+			return Record{}, ErrDigestMismatch
+		}
+		opts.Grants, opts.Settings = Grants{}, nil
+		opts.AutoUpdate, opts.Shadow = cur.AutoUpdate, cur.Shadow
+	}
 	replaceLibraries := false
 	if existing {
 		if CompareSemVer(man.Version, cur.Version) <= 0 && man.Version != cur.Version {
@@ -786,8 +874,14 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 			}
 		}
 		added := m.permissionDiff(cur.Manifest, man)
-		if len(added) > 0 && !opts.AcceptAddedPermissions {
-			return Record{}, &PermissionIncreaseError{Added: added}
+		if len(added) > 0 {
+			var confirmation string
+			if opts.fileUpdateDigest != "" {
+				confirmation = digestOf(append(bytes.Clone(cur.ManifestRaw), opts.fileUpdateDigest...))
+			}
+			if !opts.AcceptAddedPermissions || (confirmation != "" && opts.permissionConfirmation != confirmation) {
+				return Record{}, &PermissionIncreaseError{Added: added, confirmation: confirmation}
+			}
 		}
 		prevKinds, nextKinds := mediaKindsOf(cur.Manifest), mediaKindsOf(man)
 		if err := ValidateMediaKindsUpgrade(prevKinds, nextKinds); err != nil {
@@ -806,16 +900,26 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 			replaceLibraries = true
 		}
 	}
-	if man.Ether != nil && man.Ether.Runtime.Kind == "data" {
-		if m.deps.ImportStylePack == nil {
-			return Record{}, fmt.Errorf("plugins: style import is unavailable")
+	var writeStyle func(context.Context, *sql.Tx) error
+	var publishStyle func()
+	if man.RuntimeKind() == "data" {
+		if opts.fileUpdateDigest != "" {
+			if m.deps.StageStyleUpdate == nil {
+				return Record{}, fmt.Errorf("plugins: style import is unavailable")
+			}
+			var err error
+			writeStyle, publishStyle, err = m.deps.StageStyleUpdate(ctx, man.ID, p.files)
+			if err != nil {
+				return Record{}, err
+			}
+		} else {
+			if m.deps.ImportStylePack == nil {
+				return Record{}, fmt.Errorf("plugins: style import is unavailable")
+			}
+			if err := m.deps.ImportStylePack(ctx, man.ID, p.files); err != nil {
+				return Record{}, err
+			}
 		}
-		if err := m.deps.ImportStylePack(ctx, man.ID, p.files); err != nil {
-			return Record{}, err
-		}
-	}
-	if err := m.store.putFiles(ctx, man.ID, man.Version, p.files); err != nil {
-		return Record{}, err
 	}
 	r := Record{
 		ID: man.ID, Name: man.Name, Version: man.Version, Manifest: man, ManifestRaw: p.manifestRaw,
@@ -828,6 +932,9 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	if existing {
 		r.InstalledAt = cur.InstalledAt
 		r.Enabled = cur.Enabled
+		if opts.fileUpdateDigest != "" && !cur.Verified && cur.SourceKind != "catalogue" && cur.SourceURL != "" {
+			r.SourceKind, r.SourceURL = cur.SourceKind, cur.SourceURL
+		}
 		if cur.Version != man.Version {
 			r.PrevVersion = cur.Version
 		} else {
@@ -838,9 +945,11 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	// on fresh install, pre-grant any local-network hosts declared in the manifest.
 	g := opts.Grants
 	if existing && g.Viewers == nil && g.Folders == nil && g.LocalHosts == nil && g.OperatorHosts == nil && g.Revoked == nil {
-		if old, err := m.store.grants(ctx, man.ID); err == nil {
-			g = old
+		old, err := m.store.grants(ctx, man.ID)
+		if err != nil {
+			return Record{}, err
 		}
+		g = old
 	} else if !existing && g.LocalHosts == nil {
 		g.LocalHosts = DeclaredLocalHosts(man)
 	}
@@ -861,45 +970,95 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	if p.source.LAN {
 		g.LAN = true
 	}
-	row, err := m.store.settings(ctx, man.ID)
-	if err != nil {
-		return Record{}, err
+	// Pause new calls to this plugin while its bundle changes. Other plugins
+	// can keep using their cached runtimes while the write is in progress.
+	m.mu.Lock()
+	if m.runtimeReplacing[man.ID] {
+		m.mu.Unlock()
+		return Record{}, ErrBusy
 	}
-	if existing {
-		if _, err := m.store.sealSettings(cur, row); err != nil {
-			return Record{}, err
+	if m.runtimeReplacing == nil {
+		m.runtimeReplacing = map[string]bool{}
+	}
+	m.runtimeReplacing[man.ID] = true
+	m.mu.Unlock()
+	dropped, err := m.store.saveGrants(ctx, r, &g, cur.Manifest, opts.fileUpdateDigest != "", func(tx *sql.Tx) error {
+		if opts.fileUpdateDigest != "" {
+			// Lock the installed row and make sure the update we reviewed is
+			// still based on the installed package and its current controls.
+			result, err := tx.ExecContext(ctx, `UPDATE plugins_installed SET version=version
+				WHERE id=? AND manifest=? AND verified=? AND source_kind=? AND enabled=? AND shadow=? AND auto_update=? AND prev_version=?`,
+				cur.ID, string(cur.ManifestRaw), bi(cur.Verified), cur.SourceKind, bi(cur.Enabled), bi(cur.Shadow), bi(cur.AutoUpdate), cur.PrevVersion)
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				return &ValidationError{Fields: []FieldError{{Field: "package", Message: "The request was not understood."}}}
+			}
 		}
-	}
-	row.Strings = p.resolvedStrings
-	row.Schema = p.resolvedSettings
-	if _, err := m.store.sealSettings(r, row); err != nil {
-		return Record{}, err
-	}
-	if opts.Settings != nil {
-		if err := m.store.applySettings(r, &row, opts.Settings); err != nil {
-			return Record{}, err
+		row, err := readSettingsRow(ctx, tx, man.ID)
+		if err != nil {
+			return err
 		}
-	}
-	if err := m.store.putSettings(ctx, man.ID, row); err != nil {
-		return Record{}, err
-	}
-	dropped, err := m.store.saveGrants(ctx, r, g, cur.Manifest, true)
+		if existing {
+			if _, err := m.store.sealSettings(cur, row); err != nil {
+				return err
+			}
+		}
+		row.Strings = p.resolvedStrings
+		row.Schema = p.resolvedSettings
+		if _, err := m.store.sealSettings(r, row); err != nil {
+			return err
+		}
+		if opts.Settings != nil {
+			if err := m.store.applySettings(r, &row, opts.Settings); err != nil {
+				return err
+			}
+		}
+		if err := m.store.putFiles(ctx, tx, man.ID, man.Version, p.files); err != nil {
+			return err
+		}
+		if err := m.store.writeSettings(ctx, tx, man.ID, row); err != nil {
+			return err
+		}
+		if err := m.store.upsertRecord(ctx, tx, r); err != nil {
+			return err
+		}
+		if writeStyle != nil {
+			if err := writeStyle(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if existing {
+			return dropPluginVersions(ctx, tx, man.ID, r.Version, r.PrevVersion)
+		}
+		return nil
+	})
+	m.mu.Lock()
 	if err != nil {
+		delete(m.runtimeReplacing, man.ID)
+		m.mu.Unlock()
 		return Record{}, err
+	}
+	m.store.invalidateSettings()
+	runtimes := m.detachRuntimesLocked(man.ID)
+	m.mu.Unlock()
+	if m.store.publishSettingsChange != nil {
+		m.store.publishSettingsChange(ctx)
+	}
+	m.finishRuntimeClose(man.ID, runtimes)
+	m.mu.Lock()
+	delete(m.runtimeReplacing, man.ID)
+	m.mu.Unlock()
+	if publishStyle != nil {
+		publishStyle()
 	}
 	m.pruneBlockedOperatorHosts(man.ID, g.OperatorHosts)
 	m.noteOutboxDrops(ctx, r, dropped)
-	if existing {
-		// Only the current and previous bundles are ever read again
-		// (runtime, rollback); older ones are dead blobs.
-		if err := m.store.dropOtherVersions(ctx, man.ID, r.Version, r.PrevVersion); err != nil {
-			m.log.Warn("plugin install: dropping old artifacts failed", "plugin", man.ID, "err", err)
-		}
-	}
 	if h, err := m.store.health(ctx, man.ID); err == nil && h.Status == "" {
 		_ = m.store.putHealth(ctx, man.ID, Health{Status: "ok", Observed: map[string]int{}})
 	}
-	m.closeRuntime(man.ID)
+	ctx = context.WithoutCancel(ctx)
 	saved, err := m.store.record(ctx, man.ID)
 	if err != nil {
 		return Record{}, err
@@ -950,7 +1109,10 @@ func sourceKindOf(s Source) string {
 var ErrNoUpdateSource = errors.New("this plugin was installed from a file and the marketplace does not list it, so Ether cannot check it for updates")
 
 // PermissionIncreaseError reports an update that asks for more access.
-type PermissionIncreaseError struct{ Added []string }
+type PermissionIncreaseError struct {
+	Added        []string
+	confirmation string
+}
 
 func (e *PermissionIncreaseError) Error() string {
 	return "plugins: this update asks for more access: " + strings.Join(e.Added, "; ")
@@ -988,7 +1150,10 @@ func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, er
 			return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
 		}
 		if _, err := cat.Resolve(ctx, id, ""); err != nil {
-			return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
+			if errors.Is(err, ErrNotFound) {
+				return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
+			}
+			return nil, false, err
 		}
 		sourceKind = "catalogue"
 	}
@@ -1043,6 +1208,47 @@ WHERE id = ? AND manifest = ?`, p.Manifest.Version, string(p.manifestRaw), strin
 	return p, true, nil
 }
 
+// UpdateFromPackage updates an already-installed plugin in place from an
+// uploaded .etherpkg archive, verifying the manifest ID matches id and
+// preserving existing grants, settings, secrets, KV, enabled, shadow, and
+// auto-update state.
+func (m *Manager) UpdateFromPackage(ctx context.Context, id string, pkg []byte, opts InstallOptions) (Record, error) {
+	cur, err := m.store.record(ctx, id)
+	if err != nil {
+		return Record{}, err
+	}
+	src := Source{Kind: "pkg", Pkg: pkg}
+	if cur.Verified || cur.SourceKind == "catalogue" {
+		// Ether signs the catalogue, which pins the archive's SHA-256.
+		// An archive's optional internal digest cannot prove who published it.
+		raw, _, err := readPkg(pkg)
+		if err != nil {
+			return Record{}, err
+		}
+		man, err := ParseManifest(raw)
+		if err != nil {
+			return Record{}, err
+		}
+		if man.ID != id {
+			return Record{}, packageIDMismatch()
+		}
+		src.Kind, src.ID, src.Version = "catalogue", id, man.Version
+	}
+	p, err := m.PreviewInstall(ctx, src)
+	if err != nil {
+		return Record{}, err
+	}
+	if p.Manifest.ID != id {
+		return Record{}, packageIDMismatch()
+	}
+	opts.fileUpdateDigest = digestOf(pkg)
+	return m.Install(ctx, p, opts)
+}
+
+func packageIDMismatch() error {
+	return &ValidationError{Fields: []FieldError{{Field: "package", Message: "The package could not be read."}}}
+}
+
 // ApplyUpdate installs a pending update previously stored by CheckUpdate.
 func (m *Manager) ApplyUpdate(ctx context.Context, id string, acceptAdded bool) (Record, error) {
 	return m.applyUpdate(ctx, id, InstallOptions{AcceptAddedPermissions: acceptAdded})
@@ -1057,7 +1263,7 @@ func (m *Manager) applyUpdate(ctx context.Context, id string, opts InstallOption
 		return Record{}, fmt.Errorf("plugins: no update is waiting for %s", id)
 	}
 	opts.AutoUpdate, opts.Shadow = r.AutoUpdate, r.Shadow
-	if r.SourceKind == "catalogue" {
+	if r.SourceKind == "catalogue" || (r.SourceKind != "studio" && r.SourceURL == "") {
 		g, _ := m.store.grants(ctx, id)
 		p, err := m.PreviewInstall(ctx, Source{Kind: "catalogue", ID: id, Version: r.UpdateVersion, LAN: g.LAN})
 		if err != nil {
@@ -1100,6 +1306,12 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Record, error) {
 		return Record{}, err
 	}
 	man.ID = r.ID
+	if err := CheckMinEther(man.MinEther); err != nil {
+		return Record{}, err
+	}
+	if err := m.checkCatalogueVersion(ctx, man); err != nil {
+		return Record{}, err
+	}
 	prev := r.PrevVersion
 	r.Version, r.Manifest, r.ManifestRaw, r.Name = prev, man, manRaw, man.Name
 	if man.Ether != nil {
@@ -1277,10 +1489,10 @@ func (s *storage) applySettings(rec Record, row *settingsRow, incoming map[strin
 // (secrets sealed per plugin; a "Saved" value keeps the stored secret),
 // then calls the plugin's /ether/configure and surfaces its field errors.
 func (m *Manager) Configure(ctx context.Context, id string, incoming map[string]any) (map[string]string, error) {
-	return m.configure(ctx, id, incoming, false)
+	return m.configure(ctx, id, incoming, false, "")
 }
 
-func (m *Manager) configure(ctx context.Context, id string, incoming map[string]any, integrationPatch bool) (map[string]string, error) {
+func (m *Manager) configure(ctx context.Context, id string, incoming map[string]any, integrationPatch bool, setupStep string) (map[string]string, error) {
 	lock := m.notificationLock(id)
 	lock.Lock()
 	defer lock.Unlock()
@@ -1292,6 +1504,14 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if err != nil {
 		return nil, err
 	}
+	var setupFields []string
+	if setupStep != "" {
+		step, ok := setupStepOf(r, setupStep)
+		if !ok {
+			return nil, ErrNotFound
+		}
+		setupFields = step.Fields
+	}
 	owned := integrationFields(r.Manifest)
 	if integrationPatch {
 		for key, value := range row.Settings {
@@ -1301,6 +1521,11 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 		}
 	} else {
 		for key := range owned {
+			if _, supplied := incoming[key]; supplied && slices.Contains(setupFields, key) {
+				if _, env := contentEnvironment(r.Manifest, key); env == "" {
+					continue
+				}
+			}
 			delete(incoming, key)
 			if value, exists := row.Settings[key]; exists {
 				incoming[key] = value
@@ -1328,6 +1553,7 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if err := m.store.putSettings(ctx, id, row); err != nil {
 		return nil, err
 	}
+	m.forgetSeasons(id)
 	for k := range row.Secrets {
 		_ = m.store.deleteDerivedSecret(ctx, id, k)
 	}
@@ -1368,6 +1594,10 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if len(resolved) == 0 && r.Manifest.HasCapability(CapDebridProvider) {
 		m.syncDescriptors(ctx, r)
 	}
+	if len(resolved) == 0 && r.Manifest.Ether != nil && r.Manifest.Ether.Contributes.Seasons != nil {
+		m.forgetSeasons(id)
+		m.broadcast(ctx)
+	}
 	return resolved, nil
 }
 
@@ -1387,8 +1617,20 @@ func validateSettingsValues(schema json.RawMessage, values map[string]any) error
 						f = append(f, FieldError{"/" + name, "is required"})
 					}
 				}
+				if v, ok := values[name]; ok && v != nil {
+					if kind == "rows" {
+						f = append(f, validateRowsSetting("/"+name, t["columns"], v)...)
+					} else if msg := settingValueProblem(kind, v); msg != "" {
+						f = append(f, FieldError{"/" + name, msg})
+					}
+				}
 			}
-			for _, v := range t {
+			for k, v := range t {
+				// A rows field's columns describe each row, not top-level
+				// settings.
+				if k == "columns" {
+					continue
+				}
 				walk(v)
 			}
 		case []any:
@@ -1405,6 +1647,120 @@ func validateSettingsValues(schema json.RawMessage, values map[string]any) error
 		return &ValidationError{f}
 	}
 	return nil
+}
+
+// maxTextareaBytes bounds one textarea value; maxRows bounds a rows field.
+const (
+	maxTextareaBytes = 64 << 10
+	maxRows          = 200
+)
+
+// settingValueProblem checks the shape of the value kinds whose structure
+// the console does not already enforce.
+func settingValueProblem(kind string, v any) string {
+	switch kind {
+	case "textarea":
+		s, ok := v.(string)
+		if !ok {
+			return "must be text"
+		}
+		if len(s) > maxTextareaBytes {
+			return "is longer than 64 KB"
+		}
+	case "color":
+		s, ok := v.(string)
+		if !ok || (s != "" && !validHexColor(s)) {
+			return "must be a colour like #e3424f"
+		}
+	case "bool":
+		if _, ok := v.(bool); !ok {
+			return "must be true or false"
+		}
+	case "number":
+		switch v.(type) {
+		case float64, int, int64, json.Number:
+		default:
+			return "must be a number"
+		}
+	case "url":
+		s, ok := v.(string)
+		if !ok || (s != "" && !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://")) {
+			return "must be an http or https URL"
+		}
+	case "text", "language":
+		s, ok := v.(string)
+		if !ok {
+			return "must be text"
+		}
+		if len(s) > maxTextareaBytes {
+			return "is longer than 64 KB"
+		}
+	case "rows":
+		rows, ok := v.([]any)
+		if !ok {
+			return "must be a list of rows"
+		}
+		if len(rows) > maxRows {
+			return "has too many rows"
+		}
+		for _, r := range rows {
+			if _, ok := r.(map[string]any); !ok {
+				return "must be a list of rows"
+			}
+		}
+	}
+	return ""
+}
+
+func validateRowsSetting(ptr string, rawCols, v any) []FieldError {
+	if msg := settingValueProblem("rows", v); msg != "" {
+		return []FieldError{{ptr, msg}}
+	}
+	rows, _ := v.([]any)
+	cols, _ := rawCols.([]any)
+	if len(cols) == 0 {
+		return nil
+	}
+	var errs []FieldError
+	for i, rawRow := range rows {
+		row, _ := rawRow.(map[string]any)
+		for _, rawCol := range cols {
+			col, ok := rawCol.(map[string]any)
+			if !ok {
+				continue
+			}
+			colName, hasName := firstString(col, "key", "name", "id", "field")
+			colKind, _ := col["kind"].(string)
+			if !hasName || colKind == "" {
+				continue
+			}
+			colPtr := fmt.Sprintf("%s/%d/%s", ptr, i, colName)
+			val, exists := row[colName]
+			if req, _ := col["required"].(bool); req && (!exists || val == nil || val == "") {
+				errs = append(errs, FieldError{colPtr, "is required"})
+				continue
+			}
+			if !exists || val == nil {
+				continue
+			}
+			if msg := settingValueProblem(colKind, val); msg != "" {
+				errs = append(errs, FieldError{colPtr, msg})
+			}
+		}
+	}
+	return errs
+}
+
+func validHexColor(s string) bool {
+	if len(s) != 7 || s[0] != '#' {
+		return false
+	}
+	for _, c := range s[1:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // TestResult is the plugin's /ether/test answer.

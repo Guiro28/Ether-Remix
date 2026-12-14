@@ -32,7 +32,7 @@ import {
   TestButton,
   type TestState,
 } from "../../components/fields";
-import { Section } from "../../components/layout";
+import { Section, SubtabNav } from "../../components/layout";
 import { SortableList } from "../../components/Sortable";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -153,7 +153,7 @@ function IndexerRequestSummary({
               ? tn(cap, "{count} API request a day", "{count} API requests a day")
               : t("Automatic limits")}
         {sourceNote ? ` · ${sourceNote}` : ""}
-        {usage.retryAt
+        {usage.enabled && usage.retryAt
           ? ` · ${t("Retries {time}", { time: relativeTime(new Date(usage.retryAt * 1000)) })}`
           : ""}
       </p>
@@ -412,6 +412,13 @@ export function IndexerList({
   } | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [params, setParams] = useSearchParams();
+  function selectDefinitions(show: boolean) {
+    const next = new URLSearchParams(params);
+    if (show) next.set("section", "definitions");
+    else next.delete("section");
+    setParams(next);
+  }
+  const definitionsTab = view !== "stremio" && params.get("section") === "definitions";
   const rulesLinked = params.get("identity") === "1";
   function closeRules() {
     setRulesOpen(false);
@@ -520,6 +527,7 @@ export function IndexerList({
     if (!saving) setEditing(null);
   };
   const addSite = (def: SiteDefinition) => {
+    if (definitionsTab) selectDefinitions(false);
     setInstalled(def);
     open(indexers.length, blankSiteIndexer(def, newPriority()));
   };
@@ -685,259 +693,276 @@ export function IndexerList({
 
   return (
     <>
-      {needsDebrid ? (
-        <Alert variant="info" role="status">
-          <AlertDescription>
-            {t("Torrent indexers need a debrid account to stream from.")}{" "}
-            <Link to="/sources/debrid" className="font-medium underline underline-offset-2">
-              {t("Add a debrid provider")}
-            </Link>
-          </AlertDescription>
-        </Alert>
-      ) : null}
-      <IdentityRulesCard
-        rules={identityRules}
-        defaultUserAgent={defaultUserAgent}
-        onOpen={() => setRulesOpen(true)}
-      />
-      <Section
-        id="sources-indexers"
-        title={view === "stremio" ? pseStremioText.title() : t("Indexers")} // PSE-HOOK: onglet Stremio — voir docs/pse/FORK.fr.md
-        description={
-          view === "stremio"
-            ? pseStremioText.description()
-            : t(
-                "Searched in order when someone presses Play. Ether follows each service's limits automatically.",
-              )
-        }
-        actions={
-          view === "stremio" ? (
-            <Button
-              size="sm"
-              onClick={() => open(indexers.length, blankStremioIndexer(indexers.length))}
-            >
-              <Plus size={14} /> {pseStremioText.add()}
-            </Button>
-          ) : (
-            <ActionMenu
-              label={t("Add indexer")}
-              variant="default"
-              size="sm"
-              items={[
-                {
-                  key: "site",
-                  label: t("Site…"),
-                  icon: Globe,
-                  onSelect: () => {
-                    setEditing(null);
-                    setPicking(true);
-                  },
-                },
-                {
-                  key: "newznab",
-                  label: t("Newznab or Torznab URL…"),
-                  icon: Link2,
-                  onSelect: () => open(indexers.length, blankIndexer(indexers.length)),
-                },
-                {
-                  key: "stremio",
-                  label: t("Stremio addon URL…"),
-                  icon: Puzzle,
-                  onSelect: () => open(indexers.length, blankStremioIndexer(indexers.length)),
-                },
-                {
-                  key: "zilean",
-                  label: t("Zilean instance…"),
-                  icon: Server,
-                  onSelect: () => open(indexers.length, blankZileanIndexer(indexers.length)),
-                },
-              ].filter((item) => view === "all" || item.key !== "stremio")}
-            >
-              <Plus size={14} /> {t("Add indexer")}
-            </ActionMenu>
-          )
-        }
-        bodyClassName="space-y-3 p-4"
-      >
-        {rows.length === 0 ? (
-          view === "stremio" ? (
-            <EmptyState
-              icon={<Puzzle />}
-              title={pseStremioText.emptyTitle()}
-              description={pseStremioText.emptyDescription()}
-            />
-          ) : (
-            <EmptyState
-              icon={<Search />}
-              title={t("No indexers")}
-              description={
-                view === "indexers"
-                  ? pseStremioText.indexersEmpty()
-                  : t(
-                      "Add a site, a Newznab or Torznab indexer, a Stremio addon or a Zilean instance so Ether can find releases.",
-                    )
-              }
-            />
-          )
-        ) : (
-          <SortableList
-            items={rows}
-            getId={(row) => row.id}
-            className="space-y-3"
-            onReorder={(next) => void saveOrder(next)}
-            canDrag={(row) => !isFileSource(row.id)}
-            renderItem={(row, handle, i) => {
-              const order = (
-                <OrderButtons
-                  label={row.kind === "plugin" ? row.source.name : indexerName(row.ix, i)}
-                  i={i}
-                  n={rows.length}
-                  onMove={(d) => void move(i, d)}
-                  disabled={isFileSource(row.id)}
-                />
-              );
-              if (row.kind === "plugin") {
-                const source = row.source;
-                const usage = usageFor(source);
-                const test = tests[source.id];
-                return (
-                  <PluginIndexerCard
-                    source={source}
-                    position={i + 1}
-                    plugin={pluginsById.get(source.plugin)}
-                    details={usage ? <IndexerRequestSummary usage={usage} /> : null}
-                    status={<LiveStatusBadge s={statFor(source)} dailyLimit={0} dailyGrabs={0} />}
-                    tested={
-                      test?.status === "ok"
-                        ? { ok: true, message: test.message }
-                        : test?.status === "fail"
-                          ? { ok: false, message: test.message }
-                          : undefined
-                    }
-                    order={order}
-                    handle={handle}
-                    onEdit={() => {
-                      setError(null);
-                      setPluginEditing({ source, enabled: source.enabled });
-                    }}
-                  />
-                );
-              }
-              const ix = row.ix;
-              const at = i;
-              const s = statFor(ix);
-              const label = indexerName(ix, at);
-              const usage = usageFor(ix);
-              const site = isBuiltin(ix);
-              const def = site ? defFor(ix) : undefined;
-              const tested = site ? statusFor(ix) : undefined;
-              return (
-                <SourceCard
-                  name={label}
-                  position={at + 1}
-                  logo={isStremio(ix) ? <StremioMark /> : undefined}
-                  description={
-                    <div className="space-y-1">
-                      <p>
-                        {[
-                          ix.kind !== "stremio" ? indexerOrigin(ix).label : "",
-                          at === 0
-                            ? t("Searched first")
-                            : t("Priority {number}", { number: at + 1 }),
-                          site && ix.url ? hostOf(ix.url) : "",
-                          site && def && def.name !== label
-                            ? t("{name} definition", { name: def.name })
-                            : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </p>
-                      {usage?.last24Hours ? (
-                        <IndexerRequestSummary usage={usage} prowlarrImport={ix.prowlarrImport} />
-                      ) : ix.prowlarrImport ? (
-                        <p className="text-xs text-fg-subtle">
-                          {formatDailyLimitLabel(ix.dailyLimit, ix.unlimitedDailyLimit)}
-                          {" · "}
-                          {prowlarrLimitMatches(
-                            ix.dailyLimit,
-                            ix.unlimitedDailyLimit,
-                            ix.prowlarrImport,
-                          )
-                            ? t("Synced from Prowlarr")
-                            : t("Set on this indexer")}
-                        </p>
-                      ) : null}
-                    </div>
-                  }
-                  meta={
-                    <>
-                      {site ? (
-                        <>
-                          <Badge variant="outline">{siteKindLabel(ix.protocol)}</Badge>
-                          {(definitions && !def) || s?.missingDefinition === true ? (
-                            <Badge variant="destructive">{t("Definition missing")}</Badge>
-                          ) : null}
-                          {tested ? (
-                            <Badge
-                              variant={tested.ok ? "success" : "destructive"}
-                              title={tested.message}
-                            >
-                              {tested.ok ? t("Test passed") : t("Test failed")}
-                            </Badge>
-                          ) : null}
-                        </>
-                      ) : isStremio(ix) ? (
-                        <>
-                          <Badge variant="outline">{t("Stremio addon")}</Badge>
-                          {ix.useAddonOrder ? (
-                            <Badge variant="outline">{t("Add-on order")}</Badge>
-                          ) : null}
-                        </>
-                      ) : isZilean(ix) ? (
-                        <Badge variant="outline">{t("Zilean")}</Badge>
-                      ) : (
-                        <Badge variant="outline">{protocolLabel(ix)}</Badge>
-                      )}
-                      {isFileSource(ix.id) ? (
-                        <Badge variant="outline">{t("From the sources file")}</Badge>
-                      ) : null}
-                      {!ix.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
-                      <LiveStatusBadge
-                        s={s}
-                        dailyLimit={ix.dailyLimit}
-                        unlimitedDailyLimit={ix.unlimitedDailyLimit}
-                        dailyGrabs={ix.dailyGrabs}
-                      />
-                    </>
-                  }
-                  order={order}
-                  handle={isFileSource(ix.id) ? undefined : handle}
-                  fileLocked={isFileSource(ix.id)}
-                  editLabel={
-                    isFileSource(ix.id)
-                      ? t("View {name}", { name: label })
-                      : t("Edit {name}", { name: label })
-                  }
-                  onEdit={() => open(row.index, ix)}
-                />
-              );
-            }}
+      {view !== "stremio" && (
+        <SubtabNav
+          ariaLabel={t("Indexers")}
+          active={definitionsTab ? "definitions" : "indexers"}
+          onSelect={(key) => selectDefinitions(key === "definitions")}
+          tabs={[
+            { key: "indexers", label: t("Indexers") },
+            { key: "definitions", label: t("Site definitions") },
+          ]}
+        />
+      )}
+      {!definitionsTab ? (
+        <>
+          {needsDebrid ? (
+            <Alert variant="info" role="status">
+              <AlertDescription>
+                {t("Torrent indexers need a debrid account to stream from.")}{" "}
+                <Link to="/sources/debrid" className="font-medium underline underline-offset-2">
+                  {t("Add a debrid provider")}
+                </Link>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          <IdentityRulesCard
+            rules={identityRules}
+            defaultUserAgent={defaultUserAgent}
+            onOpen={() => setRulesOpen(true)}
           />
-        )}
-      </Section>
-
-      {view !== "stremio" ? (
+          <Section
+            id="sources-indexers"
+            title={view === "stremio" ? pseStremioText.title() : t("Indexers")} // PSE-HOOK: onglet Stremio — voir docs/pse/FORK.fr.md
+            description={
+              view === "stremio"
+                ? pseStremioText.description()
+                : t(
+                    "Searched in order when someone presses Play. Ether follows each service's limits automatically.",
+                  )
+            }
+            actions={
+              view === "stremio" ? (
+                <Button
+                  size="sm"
+                  onClick={() => open(indexers.length, blankStremioIndexer(newPriority()))}
+                >
+                  <Plus size={14} /> {pseStremioText.add()}
+                </Button>
+              ) : (
+                <ActionMenu
+                  label={t("Add indexer")}
+                  variant="default"
+                  size="sm"
+                  items={[
+                    {
+                      key: "site",
+                      label: t("Site…"),
+                      icon: Globe,
+                      onSelect: () => {
+                        setEditing(null);
+                        setPicking(true);
+                      },
+                    },
+                    {
+                      key: "newznab",
+                      label: t("Newznab or Torznab URL…"),
+                      icon: Link2,
+                      onSelect: () => open(indexers.length, blankIndexer(newPriority())),
+                    },
+                    {
+                      key: "stremio",
+                      label: t("Stremio addon URL…"),
+                      icon: Puzzle,
+                      onSelect: () => open(indexers.length, blankStremioIndexer(newPriority())),
+                    },
+                    {
+                      key: "zilean",
+                      label: t("Zilean instance…"),
+                      icon: Server,
+                      onSelect: () => open(indexers.length, blankZileanIndexer(newPriority())),
+                    },
+                  ].filter((item) => view === "all" || item.key !== "stremio")}
+                >
+                  <Plus size={14} /> {t("Add indexer")}
+                </ActionMenu>
+              )
+            }
+            bodyClassName="space-y-3 p-4"
+          >
+            {rows.length === 0 ? (
+              view === "stremio" ? (
+                <EmptyState
+                  icon={<Puzzle />}
+                  title={pseStremioText.emptyTitle()}
+                  description={pseStremioText.emptyDescription()}
+                />
+              ) : (
+                <EmptyState
+                  icon={<Search />}
+                  title={t("No indexers")}
+                  description={
+                    view === "indexers"
+                      ? pseStremioText.indexersEmpty()
+                      : t(
+                          "Add a site, a Newznab or Torznab indexer, a Stremio addon or a Zilean instance so Ether can find releases.",
+                        )
+                  }
+                />
+              )
+            ) : (
+              <SortableList
+                items={rows}
+                getId={(row) => row.id}
+                className="space-y-3"
+                onReorder={(next) => void saveOrder(next)}
+                canDrag={(row) => !isFileSource(row.id)}
+                renderItem={(row, handle, i) => {
+                  const order = (
+                    <OrderButtons
+                      label={row.kind === "plugin" ? row.source.name : indexerName(row.ix, i)}
+                      i={i}
+                      n={rows.length}
+                      onMove={(d) => void move(i, d)}
+                      disabled={isFileSource(row.id)}
+                    />
+                  );
+                  if (row.kind === "plugin") {
+                    const source = row.source;
+                    const usage = usageFor(source);
+                    const test = tests[source.id];
+                    return (
+                      <PluginIndexerCard
+                        source={source}
+                        position={i + 1}
+                        plugin={pluginsById.get(source.plugin)}
+                        details={usage ? <IndexerRequestSummary usage={usage} /> : null}
+                        status={
+                          <LiveStatusBadge s={statFor(source)} dailyLimit={0} dailyGrabs={0} />
+                        }
+                        tested={
+                          test?.status === "ok"
+                            ? { ok: true, message: test.message }
+                            : test?.status === "fail"
+                              ? { ok: false, message: test.message }
+                              : undefined
+                        }
+                        order={order}
+                        handle={handle}
+                        onEdit={() => {
+                          setError(null);
+                          setPluginEditing({ source, enabled: source.enabled });
+                        }}
+                      />
+                    );
+                  }
+                  const ix = row.ix;
+                  const s = statFor(ix);
+                  const label = indexerName(ix, i);
+                  const usage = usageFor(ix);
+                  const site = isBuiltin(ix);
+                  const def = site ? defFor(ix) : undefined;
+                  const tested = site ? statusFor(ix) : undefined;
+                  return (
+                    <SourceCard
+                      name={label}
+                      position={i + 1}
+                      logo={isStremio(ix) ? <StremioMark /> : undefined}
+                      description={
+                        <div className="space-y-1">
+                          <p>
+                            {[
+                              ix.kind !== "stremio" ? indexerOrigin(ix).label : "",
+                              i === 0
+                                ? t("Searched first")
+                                : t("Priority {number}", { number: i + 1 }),
+                              site && ix.url ? hostOf(ix.url) : "",
+                              site && def && def.name !== label
+                                ? t("{name} definition", { name: def.name })
+                                : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </p>
+                          {usage?.last24Hours ? (
+                            <IndexerRequestSummary
+                              usage={usage}
+                              prowlarrImport={ix.prowlarrImport}
+                            />
+                          ) : ix.prowlarrImport ? (
+                            <p className="text-xs text-fg-subtle">
+                              {formatDailyLimitLabel(ix.dailyLimit, ix.unlimitedDailyLimit)}
+                              {" · "}
+                              {prowlarrLimitMatches(
+                                ix.dailyLimit,
+                                ix.unlimitedDailyLimit,
+                                ix.prowlarrImport,
+                              )
+                                ? t("Synced from Prowlarr")
+                                : t("Set on this indexer")}
+                            </p>
+                          ) : null}
+                        </div>
+                      }
+                      meta={
+                        <>
+                          {site ? (
+                            <>
+                              <Badge variant="outline">{siteKindLabel(ix.protocol)}</Badge>
+                              {(definitions && !def) || s?.missingDefinition === true ? (
+                                <Badge variant="destructive">{t("Definition missing")}</Badge>
+                              ) : null}
+                              {tested ? (
+                                <Badge
+                                  variant={tested.ok ? "success" : "destructive"}
+                                  title={tested.message}
+                                >
+                                  {tested.ok ? t("Test passed") : t("Test failed")}
+                                </Badge>
+                              ) : null}
+                            </>
+                          ) : isStremio(ix) ? (
+                            <>
+                              <Badge variant="outline">{t("Stremio addon")}</Badge>
+                              {ix.useAddonOrder ? (
+                                <Badge variant="outline">{t("Add-on order")}</Badge>
+                              ) : null}
+                            </>
+                          ) : isZilean(ix) ? (
+                            <Badge variant="outline">{t("Zilean")}</Badge>
+                          ) : (
+                            <Badge variant="outline">{protocolLabel(ix)}</Badge>
+                          )}
+                          {isFileSource(ix.id) ? (
+                            <Badge variant="outline">{t("From the sources file")}</Badge>
+                          ) : null}
+                          {!ix.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
+                          {ix.enabled ? (
+                            <LiveStatusBadge
+                              s={s}
+                              dailyLimit={ix.dailyLimit}
+                              unlimitedDailyLimit={ix.unlimitedDailyLimit}
+                              dailyGrabs={ix.dailyGrabs}
+                            />
+                          ) : null}
+                        </>
+                      }
+                      order={order}
+                      handle={isFileSource(ix.id) ? undefined : handle}
+                      fileLocked={isFileSource(ix.id)}
+                      editLabel={
+                        isFileSource(ix.id)
+                          ? t("View {name}", { name: label })
+                          : t("Edit {name}", { name: label })
+                      }
+                      onEdit={() => open(row.index, ix)}
+                    />
+                  );
+                }}
+              />
+            )}
+          </Section>
+        </>
+      ) : (
         <SiteDefinitions
-          cfg={cfg}
           definitions={definitions}
           definitionsError={sites.error}
           inUse={inUse}
           onAdd={addSite}
           onUpload={() => setUploading("install")}
-          onConfigSaved={() => config.reload()}
           onDefinitionsChanged={notifyDefinitionsChanged}
         />
-      ) : null}
+      )}
 
       <UploadDrawer
         open={uploading !== null}
@@ -954,7 +979,7 @@ export function IndexerList({
         open={picking}
         onClose={() => setPicking(false)}
         title={t("Add a site")}
-        description={t("Pick the site's definition. Its settings come next.")}
+
         size="lg"
       >
         {sites.error ? (
@@ -1346,6 +1371,11 @@ export function IndexerList({
               )}
               {builtin || stremio ? null : (
                 <SettingsSection title={t("Categories")}>
+                  {order?.animeOnly?.includes(draft.id) ? (
+                    <p className="px-4 py-2 text-sm text-fg-muted">
+                      {t("Anime only: Ether skips this source for other titles")}
+                    </p>
+                  ) : null}
                   <SettingsRow
                     stacked
                     title={t("Movie categories")}

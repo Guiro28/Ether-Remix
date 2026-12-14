@@ -155,6 +155,12 @@ adds the number the plugin returns for a release to its score.
 The minimum score counts only the owner's and imported formats, not
 built-ins, Prefer rules or plugin points.
 
+**Likely has chapters** is a separate tiebreak score, set to 3 by default.
+It matches a WEB-DL with a streaming service tag in its release name. It
+does not add to the total format score, change eligibility, or outrank
+any other release preference. Ether does not inspect the file to make
+this guess. Set the score to 0 or remove the format to turn it off.
+
 ## Default profiles
 
 The shipped 4K, 1080p and 720p profiles are standard profiles: a quality
@@ -174,15 +180,14 @@ Viewer's language 10000, Series year differs −5000).
 
 ## Local files first
 
-A source plugin such as Local folders can serve files from a folder the
-owner granted it. By default those files rank like any other release, so a
-480p copy you already have loses to a 1080p stream. **Play local files
-first** (Releases › Profiles, `resolver.preferLocalFiles`, off by default)
-plays such a file before every release Ether would stream or download,
-whatever their qualities.
+When you play on Auto, Ether tries reachable files from connected Radarr
+and Sonarr libraries and folders you have shared before releases it would
+stream or download.
 
-- It applies only to granted files (`plugin:<id>:file:<path>`), not to
-  links or lazy streams a plugin resolves elsewhere.
+- Explicit version choices and owner pins take priority.
+- Local files include files from connected libraries and folders you
+  granted to a source plugin. Plugin links and lazy streams use the normal
+  ranking.
 - Filters still apply, and so do Never-play fallback tiers, the viewer's
   audio language and title identity: a local file outside them ranks as
   usual.

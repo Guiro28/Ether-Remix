@@ -19,10 +19,14 @@ import (
 // Jellyfin provides the native Jellyfin API on an independent surface.
 type Jellyfin struct{ MachineID string }
 
+func (Jellyfin) ReservedPaths() []string {
+	return []string{mountPath("jellyfin"), webPath}
+}
+
 func (Jellyfin) Describe() frontend.Descriptor {
 	return frontend.Descriptor{ID: "jellyfin", Name: "Jellyfin", Version: "12.4.0", DefaultPort: 8096, SettingsSchema: frontend.MediaBrowserSchema(true)}
 }
-func (Jellyfin) ValidateSettings(s frontend.Settings) error { return validatePersonalSettings(s) }
+func (Jellyfin) ValidateSettings(s frontend.Settings) error { return validatePersonalSettings(s, true) }
 func (f Jellyfin) Mount(ctx context.Context, host frontend.Host) (frontend.Instance, error) {
 	return mount(ctx, host, f.MachineID, "jellyfin")
 }
@@ -30,10 +34,14 @@ func (f Jellyfin) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 // Emby shares the MediaBrowser engine but has a separate identity and surface.
 type Emby struct{ MachineID string }
 
+func (Emby) ReservedPaths() []string {
+	return []string{mountPath("emby"), webPath}
+}
+
 func (Emby) Describe() frontend.Descriptor {
 	return frontend.Descriptor{ID: "emby", Name: "Emby", Version: "4.10.2.0", DefaultPort: 8097, SettingsSchema: frontend.MediaBrowserSchema(false)}
 }
-func (Emby) ValidateSettings(s frontend.Settings) error { return validatePersonalSettings(s) }
+func (Emby) ValidateSettings(s frontend.Settings) error { return validatePersonalSettings(s, false) }
 func (f Emby) Mount(ctx context.Context, host frontend.Host) (frontend.Instance, error) {
 	return mount(ctx, host, f.MachineID, "emby")
 }
@@ -50,7 +58,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 	r := &route.Router{}
 
 	life, cancel := context.WithCancel(ctx)
-	inst := &instance{host: host, info: info, router: r, protocol: protocol, life: life, cancel: cancel, extraClient: newExtraHTTPClient(host.DirectProxy), anon: newAnonIndex()}
+	inst := &instance{host: host, info: info, router: r, protocol: protocol, life: life, cancel: cancel, extraClient: newExtraHTTPClient(host.DirectProxy), anon: newAnonIndex(), plays: foregroundPlays}
 	if protocol == "jellyfin" && host.ClientsDir != "" {
 		inst.webClient = webclient.New(filepath.Join(host.ClientsDir, "jellyfin-web"), host.MetadataHTTP)
 		inst.webClient.ReadOnly = host.ClientsDirReadOnly
@@ -83,6 +91,9 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 			current.ServerName = frontend.AdvertisedName(host.Config())
 		}
 		current.LoginHint = inst.loginHint
+		if protocol == "jellyfin" {
+			current.BrandingCSS = inst.brandingCSS
+		}
 		return current
 	}, inst.publicViewers, host.ClientIP, host.Origin, host.SurfaceURL, inst.webClient, inst.playbackLAN); err != nil {
 		return nil, err
@@ -227,6 +238,7 @@ type instance struct {
 	pages       *browseCache
 	itemJSON    itemJSONCache
 	bookFiles   bookFileCache
+	listed      listedParents
 	credits     playCredits
 	personal    personalIdentityCache
 	views       viewFactCache
@@ -240,7 +252,13 @@ type instance struct {
 	unsupportedPolicyLogged sync.Map
 	// subtitleLists records whether the last item source sent to a viewer
 	// listed subtitle tracks (see subtitle_lists.go).
-	subtitleLists subtitleListShown
+	subtitleLists  subtitleListShown
+	timelineMisses timelineMissLog
+	findroidOffers findroidOffers
+	rokuSegments   rokuSegmentSources
+	// plays counts foreground play preparations; background saves wait for
+	// them (see play_preparation.go). Nil never waits.
+	plays *playPreparations
 }
 
 func (i *instance) Handler() http.Handler {
@@ -298,8 +316,10 @@ func (i *instance) listenerPort() int {
 	}
 	return 8096
 }
+func mountPath(protocol frontend.Protocol) string { return "/" + string(protocol) }
+
 func (i *instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Address: fmt.Sprintf(":%d", i.listenerPort())}, {Shared: true, PathPrefix: "/" + string(i.protocol)}}
+	return []frontend.ListenerSpec{{Address: fmt.Sprintf(":%d", i.listenerPort())}, {Shared: true, PathPrefix: mountPath(i.protocol)}}
 }
 
 // UDP discovery is multiplexed by the host via DiscoveryResponder.

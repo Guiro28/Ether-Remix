@@ -199,6 +199,9 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 			if ep.ShowYear == 0 {
 				ep.ShowYear = show.Year
 			}
+			if ep.ShowEpisodeCount == 0 && show.LeafCount > 0 {
+				ep.ShowEpisodeCount = show.LeafCount
+			}
 			if ep.Language == "" {
 				ep.Language = show.Language
 			}
@@ -324,7 +327,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 				continue
 			}
 			accepted, reason, e := s.d.Validator.FeedCandidate(rctx, &ep, raw)
-			if e != nil || reason != "" {
+			if e != nil || reason != "" || unverifiableHTTPStream(accepted, accepted.Protocol) {
 				continue
 			}
 			accepted = ensureEpisodeTarget(accepted, raw, ep)
@@ -359,17 +362,19 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 				}
 				break
 			}
-			if accepted.Protocol != core.ProtocolTorrent {
+			if accepted.Protocol == core.ProtocolHTTP || accepted.Protocol != core.ProtocolTorrent && checksUsed < seasonRevealMaxChecks {
 				acceptedList = append(acceptedList, candidatePair{raw: raw, accepted: accepted})
 			}
 		}
 
-		if chosen == nil && len(acceptedList) > 0 && checksUsed < seasonRevealMaxChecks {
+		if chosen == nil && len(acceptedList) > 0 {
 			sort.SliceStable(acceptedList, func(i, j int) bool {
 				return acceptedList[i].accepted.Score > acceptedList[j].accepted.Score
 			})
 			top := acceptedList[0].accepted
-			checksUsed++
+			if top.Protocol != core.ProtocolHTTP {
+				checksUsed++
+			}
 			hctx, stop := context.WithTimeout(rctx, 20*time.Second)
 			verr := s.d.Validator.VerifyFeedCandidate(hctx, &ep, top)
 			stop()
@@ -473,7 +478,7 @@ func candidateMayMatchEpisode(r core.Release, ep core.Title) bool {
 
 func ensureEpisodeTarget(accepted, raw core.Release, ep core.Title) core.Release {
 	baseID := cmp.Or(raw.ID, accepted.ID, strings.ToLower(accepted.InfoHash), accepted.Name)
-	if accepted.Info.FullSeason {
+	if accepted.Info.FullSeason || accepted.UsenetEpisodePack() {
 		if accepted.Target == nil {
 			target := core.ReleaseTarget{
 				Season:       ep.Season,

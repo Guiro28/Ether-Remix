@@ -416,6 +416,13 @@ func TestEstimateAudioLanguagesFromSourceLanguage(t *testing.T) {
 			wantDef:    "english",
 		},
 		{
+			name:       "source language when the release has no language tag",
+			release:    "Some.Film.2026.1080p.WEB-DL.DDP5.1-GRP",
+			sourceLang: "fr",
+			wantLangs:  []string{"french"},
+			wantDef:    "french",
+		},
+		{
 			// An explicit language in the name beats the source language.
 			name:       "explicit ITA wins over an English source",
 			release:    "Some.Film.2026.1080p.WEB-DL.ITA.ENG.DDP5.1-GRP",
@@ -842,5 +849,33 @@ func TestSourceVersionsReserveRequireAndKeepAuto(t *testing.T) {
 	}
 	if off[0] != legacy[0] || off[0] != required[0] {
 		t.Fatalf("Auto differs by mode: off=%s legacy=%s required=%s", off[0], legacy[0], required[0])
+	}
+}
+
+func TestReleaseChoicesKeepsEveryEligibleCopyAndPutsReadyFirst(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.OfferHigherVersions = true
+	cfg.Quality.Rules = nil // use the 1080p default
+	idx := &fakeIndexer{releases: variantReleases()}
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	svc.localCacheHas = func(id string) bool { return id == "sd720" }
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+
+	ctx := context.Background()
+	choices, err := svc.ReleaseChoices(ctx, req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, choice := range choices {
+		ids = append(ids, choice.ID)
+	}
+	if len(ids) != 4 || ids[0] != "sd720" || !slices.Contains(ids, "hd") || !slices.Contains(ids, "hdhevc") || !slices.Contains(ids, "dc") {
+		t.Fatalf("release choices: %v, want cached SD followed by all three 1080p releases", ids)
+	}
+	actual := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Width: 3840, Height: 2160}}}
+	if err := svc.CheckReleaseChoice(ctx, req, choices[0].Release, actual); err != core.ErrVersionUnavailable {
+		t.Fatalf("probe exceeding the quality ceiling: %v", err)
 	}
 }

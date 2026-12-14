@@ -279,6 +279,9 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 				i.completeFileSource(r, raw.(map[string]any), title, path)
 			}
 		}
+		if i.protocol == "emby" {
+			i.embyInfuseListFile(r, item, title)
+		}
 		return
 	}
 	setMissing(item, "ChannelId", nil)
@@ -572,7 +575,7 @@ func (i *instance) writeBoxSets(w http.ResponseWriter, r *http.Request, viewer *
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}
-	page, err := i.host.Experience.Collections(r.Context(), viewer, device(r), frontend.CollectionQuery{ViewID: collectionView(r), IndexedOnly: collectionView(r) != "", Query: q.Filter.Query, Offset: q.Offset, Limit: q.Limit})
+	page, err := i.host.Experience.Collections(r.Context(), viewer, device(r), frontend.CollectionQuery{ViewID: collectionView(r), IndexedOnly: collectionView(r) != "", Query: q.Filter.Query, Offset: q.Offset, Limit: q.Limit, Order: boxSetOrder(r)})
 	if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrNotFound) {
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
@@ -611,7 +614,7 @@ func (i *instance) boxSetDTO(collection frontend.Collection) map[string]any {
 	name := collection.Title
 	item := map[string]any{
 		"Id": id, "Name": name, "Type": "BoxSet", "IsFolder": true, "ChildCount": collection.ChildCount,
-		"Overview": collection.Summary, "ServerId": i.info.ID, "SortName": name, "CanDelete": false, "CanDownload": false,
+		"Overview": collection.Summary, "ServerId": i.info.ID, "SortName": collection.EffectiveSortTitle(), "CanDelete": false, "CanDownload": false,
 		"LocationType": "FileSystem", "ProviderIds": map[string]string{},
 	}
 	if i.protocol == "jellyfin" {
@@ -670,12 +673,34 @@ func (i *instance) prefetchSeriesFacts(r *http.Request, viewer *frontend.Viewer,
 }
 
 // fillSeriesTitles copies each episode or season's show title onto the row
-// when the list item did not carry it. One lookup serves each distinct show.
+// when the list item did not carry it. A batch serves the page.
 func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) {
 	if i == nil || r == nil || viewer == nil || i.host.Experience == nil {
 		return
 	}
 	names := map[frontend.RatingKey]string{}
+	if batch, ok := i.host.Experience.(frontend.TitleBatchReader); ok {
+		var keys []frontend.RatingKey
+		for _, title := range titles {
+			if title.ShowTitle != "" || (title.Type != "episode" && title.Type != "season") {
+				continue
+			}
+			show := parentShowKey(title)
+			if _, seen := names[show]; show.IsPluginKey() && !seen {
+				keys = append(keys, show)
+				names[show] = ""
+			}
+		}
+		if len(keys) > 0 {
+			parents, _ := batch.BatchTitles(r.Context(), viewer, keys)
+			for _, parent := range parents {
+				if parent.Title != "" && (parent.Type == "" || parent.Type == "show") {
+					names[parent.Key] = parent.Title
+					i.rememberSeriesStudio(r, parent.Key, parent.Studios)
+				}
+			}
+		}
+	}
 	for n := range titles {
 		title := &titles[n]
 		if title.ShowTitle != "" || (title.Type != "episode" && title.Type != "season") {
@@ -806,7 +831,7 @@ func attachParentIdentity(m map[string]any, t frontend.Title) {
 	if seasonKey == 0 && t.Type == frontend.TypeEpisode {
 		seasonKey = t.Key.Parent()
 	}
-	if show == 0 && t.MBItemType == "Video" && t.ParentKey != 0 {
+	if show == 0 && (t.MBItemType == "Video" || t.MBItemType == "MusicVideo") && t.ParentKey != 0 {
 		m["ParentId"] = ids.RatingKeyGUID(t.ParentKey)
 		if t.ItemIndex > 0 {
 			m["IndexNumber"] = t.ItemIndex
@@ -944,7 +969,7 @@ func (i *instance) jellyfinListFields(r *http.Request, item map[string]any, titl
 		return
 	}
 	fields := fieldSet(r)
-	if !fields["overview"] {
+	if !fields["overview"] && item["Overview"] == title.Summary {
 		delete(item, "Overview")
 	}
 	if !fields["datecreated"] {
@@ -985,12 +1010,12 @@ func (i *instance) jellyfinListFields(r *http.Request, item map[string]any, titl
 
 // jellyfinResumeFields drops keys a Jellyfin resume row does not carry unless
 // Fields asked for them. Parent artwork and series identity stay.
-func (i *instance) jellyfinResumeFields(r *http.Request, item map[string]any) {
+func (i *instance) jellyfinResumeFields(r *http.Request, item map[string]any, title frontend.Title) {
 	if i == nil || i.protocol != "jellyfin" || item == nil {
 		return
 	}
 	fields := fieldSet(r)
-	if !fields["overview"] {
+	if !fields["overview"] && item["Overview"] == title.Summary {
 		delete(item, "Overview")
 	}
 	if !fields["datecreated"] {
@@ -1041,7 +1066,7 @@ func (i *instance) jellyfinSeasonListFields(r *http.Request, item map[string]any
 		return
 	}
 	fields := fieldSet(r)
-	if !fields["overview"] {
+	if !fields["overview"] && item["Overview"] == title.Summary {
 		delete(item, "Overview")
 	}
 	if !fields["datecreated"] {
@@ -1542,10 +1567,9 @@ func (i *instance) prefetchParentArtwork(r *http.Request, titles []frontend.Titl
 	if len(shows) == 0 {
 		return
 	}
-	// A series the batch did not sign is left to cachedShowArtwork, which
-	// signs it alone as before.
-	for key, art := range i.gridImagesFor(r, shows) {
-		cache[key] = art
+	signed := i.gridImagesFor(r, shows)
+	for _, show := range shows {
+		cache[show.Key] = signed[show.Key]
 	}
 }
 

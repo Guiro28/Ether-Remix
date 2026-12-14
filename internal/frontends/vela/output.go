@@ -60,8 +60,13 @@ func (i *instance) refreshOutput(ctx context.Context, id string, s *playSession)
 		masterURL, query, _ := strings.Cut(url, "?")
 		master := hls && strings.HasSuffix(masterURL, "/master.m3u8")
 		if s.client.Features.AdaptiveHLS && hls && path["id"] == adaptivePathID && path["readiness"] == "on-demand" && url == "" {
-			path["adaptive"] = true
-			delete(path, "adaptiveUnavailable")
+			if s.adaptiveUnavailable != "" {
+				delete(path, "adaptive")
+				setAdaptiveUnavailable(path, s.adaptiveUnavailable, s.accessDevice.Language)
+			} else {
+				path["adaptive"] = true
+				delete(path, "adaptiveUnavailable")
+			}
 			continue
 		}
 		handoff := master && path["id"] == adaptivePathID && s.plan["selectedPathId"] == adaptivePathID && s.plan["serverHandoff"] == "completed"
@@ -157,6 +162,19 @@ func (i *instance) refreshOutput(ctx context.Context, id string, s *playSession)
 			if rungs == nil {
 				rungs = ladder.Rungs()
 			}
+			adaptive := path["adaptive"] == true
+			initial := s.rungFor(path)
+			if adaptive {
+				initial = ""
+				if opening, ok := hs.(interface{ PrimedOpeningRenditionID() string }); ok {
+					initial = opening.PrimedOpeningRenditionID()
+				}
+			} else if initial == "" {
+				initial = "base"
+				if len(adaptiveRungs) == 1 {
+					initial = adaptiveRungs[0].ID
+				}
+			}
 			for _, r := range rungs {
 				if r.Width <= 0 || r.Height <= 0 || r.Bandwidth <= 0 || r.ID == "" || strings.ContainsAny(r.ID, "/\\?#%\r\n") {
 					continue
@@ -178,16 +196,9 @@ func (i *instance) refreshOutput(ctx context.Context, id string, s *playSession)
 						}
 					}
 				}
-				initial := s.rungFor(path)
-				if initial == "" {
-					initial = "base"
-					if len(adaptiveRungs) == 1 {
-						initial = adaptiveRungs[0].ID
-					}
-				}
-				if r.ID == initial && path["adaptive"] != true {
+				if r.ID == initial {
 					path["initialRenditionId"] = r.ID
-					if path["quality"] != nil {
+					if !adaptive && path["quality"] != nil {
 						target := qualityTarget(r)
 						target["videoCodec"], target["codecStatus"] = q["videoCodec"], q["codecStatus"]
 						path["quality"] = target

@@ -414,6 +414,9 @@ func (s *Service) done(k core.RatingKey) {
 var validGUID = regexp.MustCompile(`^plex://(movie|show|season|episode)/[a-f0-9]{24}$`)
 
 func resolvableKey(k core.RatingKey) bool {
+	if k.Allocated() {
+		return true
+	}
 	switch k.Kind() {
 	case core.KindMovie, core.KindShow:
 		return k.TMDB() > 0
@@ -442,8 +445,21 @@ const identityExists = `EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating
 // staleCreditsRule marks proofs predating mandatory year verification (rule 2).
 const staleCreditsRule = `EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid AND i.credits_rule<>2)`
 
+// childGUIDCollision uses the reverse GUID index. If the reverse route
+// cannot identify a unique child, the forward route must fall back to its
+// local GUID as well. Reverify both claimants through their parent trees.
+var childGUIDCollision = `(` + verifiedKeyKind + ` IN (3,4) AND m.guid<>'' AND EXISTS
+ (SELECT 1 FROM plexguid_mappings peer WHERE peer.guid=m.guid AND peer.rating_key<>m.rating_key))`
+
 // identityCurrent is true when the mapping row carries a current rule-2 proof.
 const identityCurrent = `EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid AND i.credits_rule=2)`
+
+// VerifiedMappingSQL matches the same current proof required by Cached. Its
+// only parameter is the cache freshness cutoff in Unix seconds.
+func VerifiedMappingSQL(keyColumn, guidColumn string) (string, int64) {
+	return `EXISTS (SELECT 1 FROM plexguid_mappings m WHERE m.rating_key=` + keyColumn + ` AND m.guid=` + guidColumn +
+		` AND m.checked_at>? AND ` + identityVerified + ` AND ` + identityCurrent + `)`, time.Now().Add(-cacheTTL).Unix()
+}
 
 // unprovenMapping reports whether k currently has a stored guid not proved
 // under the current rule: a legacy row (no identity record) or one whose
@@ -531,12 +547,12 @@ func (s *Service) queueRepair(k core.RatingKey) bool {
 // Cached returns only current proofs and queues older ones without network I/O.
 func (s *Service) Cached(ctx context.Context, k core.RatingKey) string {
 	var guid string
-	var hasIdentity, staleCredits bool
-	_ = s.db.QueryRowContext(ctx, `SELECT m.guid, `+identityExists+`, `+staleCreditsRule+` FROM plexguid_mappings m WHERE m.rating_key=? AND m.checked_at>? AND `+identityVerified, int64(k), time.Now().Add(-cacheTTL).Unix()).Scan(&guid, &hasIdentity, &staleCredits)
+	var hasIdentity, staleCredits, collision bool
+	_ = s.db.QueryRowContext(ctx, `SELECT m.guid, `+identityExists+`, `+staleCreditsRule+`, `+childGUIDCollision+` FROM plexguid_mappings m WHERE m.rating_key=? AND m.checked_at>? AND `+identityVerified, int64(k), time.Now().Add(-cacheTTL).Unix()).Scan(&guid, &hasIdentity, &staleCredits, &collision)
 	if guid == "" {
 		return ""
 	}
-	if !hasIdentity || staleCredits {
+	if !hasIdentity || staleCredits || collision {
 		s.enqueuePriority(k)
 		return ""
 	}
@@ -571,7 +587,7 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 		end := min(start+chunkSize, len(uniq))
 		chunk := uniq[start:end]
 		var b strings.Builder
-		b.WriteString(`SELECT m.rating_key,m.guid, ` + identityExists + `, ` + staleCreditsRule + ` FROM plexguid_mappings m WHERE m.rating_key IN (`)
+		b.WriteString(`SELECT m.rating_key,m.guid, ` + identityExists + `, ` + staleCreditsRule + `, ` + childGUIDCollision + ` FROM plexguid_mappings m WHERE m.rating_key IN (`)
 		args := make([]any, 0, len(chunk)+1)
 		for i, k := range chunk {
 			if i > 0 {
@@ -593,14 +609,15 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 			guid         string
 			hasIdentity  bool
 			staleCredits bool
+			collision    bool
 		}
 		var cands []candidate
 		for rows.Next() {
 			var rk int64
 			var guid string
-			var hasIdentity, staleCredits bool
-			if err := rows.Scan(&rk, &guid, &hasIdentity, &staleCredits); err == nil && guid != "" {
-				cands = append(cands, candidate{key: core.RatingKey(rk), guid: guid, hasIdentity: hasIdentity, staleCredits: staleCredits})
+			var hasIdentity, staleCredits, collision bool
+			if err := rows.Scan(&rk, &guid, &hasIdentity, &staleCredits, &collision); err == nil && guid != "" {
+				cands = append(cands, candidate{key: core.RatingKey(rk), guid: guid, hasIdentity: hasIdentity, staleCredits: staleCredits, collision: collision})
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -609,7 +626,7 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 		_ = rows.Close()
 		for _, c := range cands {
 			// Old proofs must be re-verified before being exposed.
-			if !c.hasIdentity || c.staleCredits {
+			if !c.hasIdentity || c.staleCredits || c.collision {
 				s.enqueuePriority(c.key)
 				continue
 			}
@@ -623,7 +640,7 @@ func (s *Service) freshCached(ctx context.Context, k core.RatingKey) (string, bo
 	var cached string
 	var at int64
 	var hasIdentity, staleCredits bool
-	if e := s.db.QueryRowContext(ctx, `SELECT m.guid,m.checked_at, `+identityExists+`, `+staleCreditsRule+` FROM plexguid_mappings m WHERE m.rating_key=? AND (m.guid='' OR `+identityVerified+`) AND (m.rating_key<3000000000000000 OR m.rating_key>=5000000000000000 OR m.guid='' OR EXISTS (SELECT 1 FROM plexguid_parentage p WHERE p.rating_key=m.rating_key))`, int64(k)).Scan(&cached, &at, &hasIdentity, &staleCredits); e == nil && time.Since(time.Unix(at, 0)) < recheckInterval {
+	if e := s.db.QueryRowContext(ctx, `SELECT m.guid,m.checked_at, `+identityExists+`, `+staleCreditsRule+` FROM plexguid_mappings m WHERE m.rating_key=? AND (m.guid='' OR (`+identityVerified+` AND NOT `+childGUIDCollision+`)) AND (`+verifiedKeyKind+` NOT IN (3,4) OR m.guid='' OR EXISTS (SELECT 1 FROM plexguid_parentage p WHERE p.rating_key=m.rating_key))`, int64(k)).Scan(&cached, &at, &hasIdentity, &staleCredits); e == nil && time.Since(time.Unix(at, 0)) < recheckInterval {
 		// An unproven row on a namesake title is not fresh: it is withheld
 		// until re-verified, which either proves the guid or drops it.
 		if cached != "" && (!hasIdentity || staleCredits) {
@@ -644,10 +661,11 @@ func (s *Service) freshCached(ctx context.Context, k core.RatingKey) (string, bo
 // title: the canonical Plex record's TMDB id and, for movies and shows, its
 // title and year. An empty GUID (no verified identity) stores no record.
 type identityRecord struct {
-	GUID  string
-	TMDB  int64
-	Title string
-	Year  int
+	GUID      string
+	TMDB      int64
+	Title     string
+	Year      int
+	Allocated bool
 }
 
 // storeMapping records a title's own identity. A guid is stored with the
@@ -699,7 +717,7 @@ func (s *Service) storeMappingIdentity(ctx context.Context, k core.RatingKey, id
 		// Delete only children whose recorded parentage proves they belong
 		// to the old tree. Unknown legacy children stay available.
 		remove := func(query string, args ...any) error {
-			for _, table := range []string{"plexguid_verified", "plexguid_identity", "plexguid_mappings", "plexguid_parentage", "plexguid_title_credits"} {
+			for _, table := range []string{"plexguid_verified", "plexguid_identity", "plexguid_mappings", "plexguid_title_credits", "plexguid_parentage"} {
 				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE rating_key IN (`+query+`)`, args...); err != nil {
 					return err
 				}
@@ -727,6 +745,9 @@ func (s *Service) storeMappingIdentity(ctx context.Context, k core.RatingKey, id
 		case core.KindSeason:
 			ranges = append(ranges, [2]core.RatingKey{core.EpisodeKey(k.TMDB(), k.Season(), 0), core.EpisodeKey(k.TMDB(), k.Season()+1, 0)})
 		}
+		if k.Allocated() {
+			ranges = nil // recorded parentage is authoritative for allocated keys
+		}
 		for _, bounds := range ranges {
 			for _, table := range []string{"plexguid_verified", "plexguid_identity"} {
 				if _, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE rating_key>=? AND rating_key<?`, int64(bounds[0]), int64(bounds[1])); err != nil {
@@ -743,7 +764,7 @@ func (s *Service) storeMappingIdentity(ctx context.Context, k core.RatingKey, id
 	}
 	// Only a verified, externally identified record may be served; any other
 	// mapping is stored without proof so no client sees an unverified guid.
-	verified := id.TMDB > 0
+	verified := id.TMDB > 0 || (k.Allocated() && id.Allocated)
 	if _, err = tx.ExecContext(ctx, `DELETE FROM plexguid_identity WHERE rating_key=?`, int64(k)); err != nil {
 		return err
 	}
@@ -897,9 +918,13 @@ func (s *Service) resolve(ctx context.Context, k core.RatingKey, useCache bool) 
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM plexguid_mappings WHERE rating_key=? AND guid<>'' AND NOT EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=plexguid_mappings.rating_key AND i.guid=plexguid_mappings.guid)`, int64(k))
 		}
 		return guid, err
-	case core.KindSeason:
-		return s.resolveSeason(ctx, k)
-	case core.KindEpisode:
+	case core.KindSeason, core.KindEpisode:
+		if k.Allocated() {
+			return s.resolveAllocatedChild(ctx, k)
+		}
+		if k.Kind() == core.KindSeason {
+			return s.resolveSeason(ctx, k)
+		}
 		return s.resolveEpisode(ctx, k)
 	default:
 		return "", nil
@@ -1003,6 +1028,7 @@ func (s *Service) getChildren(ctx context.Context, hex string) ([]providerItem, 
 	for start := 0; start < maxChildrenItems; {
 		q := url.Values{
 			"X-Plex-Container-Start": {strconv.Itoa(start)},
+			"includeGuids":           {"1"},
 			"X-Plex-Container-Size":  {strconv.Itoa(childrenPageSize)},
 		}
 		page, totalSize, err := s.getPage(ctx, path, q)
@@ -1138,7 +1164,15 @@ func (s *Service) verifyItems(ctx context.Context, k core.RatingKey, kind, guid 
 
 func (s *Service) verifyItemsWithProof(ctx context.Context, k core.RatingKey, kind, guid string, items []providerItem, li localIdentity, wantIDs ...string) identityRecord {
 	tmdbID := fmt.Sprintf("tmdb://%d", k.TMDB())
-	if len(wantIDs) == 0 {
+	if k.Allocated() {
+		tmdbID = ""
+		if len(wantIDs) == 0 {
+			wantIDs = s.allocatedExternalIDs(ctx, k, li.imdb)
+		}
+		if len(wantIDs) == 0 {
+			return identityRecord{}
+		}
+	} else if len(wantIDs) == 0 {
 		wantIDs = []string{tmdbID}
 		if validIMDBID(li.imdb) {
 			wantIDs = append(wantIDs, "imdb://"+li.imdb)
@@ -1153,7 +1187,7 @@ func (s *Service) verifyItemsWithProof(ctx context.Context, k core.RatingKey, ki
 		if item.GUID != guid || item.Type != kind {
 			continue
 		}
-		if conflictingTMDB(item, tmdbID) {
+		if tmdbID != "" && conflictingTMDB(item, tmdbID) {
 			continue
 		}
 		if len(wantIDs) > 0 && !hasExternalID(item, wantIDs...) {
@@ -1185,7 +1219,7 @@ func (s *Service) verifyItemsWithProof(ctx context.Context, k core.RatingKey, ki
 				"rating_key", int64(k), "guid", guid, "kind", kind)
 			continue
 		}
-		return identityRecord{GUID: guid, TMDB: k.TMDB(), Title: item.Title, Year: item.Year}
+		return identityRecord{GUID: guid, TMDB: k.TMDB(), Title: item.Title, Year: item.Year, Allocated: k.Allocated()}
 	}
 	return identityRecord{}
 }
@@ -1345,6 +1379,13 @@ func validIMDBID(id string) bool {
 func (s *Service) resolveMovieOrShow(ctx context.Context, k core.RatingKey, kind, typ string) (string, error) {
 	tmdbID := fmt.Sprintf("tmdb://%d", k.TMDB())
 	li := s.localIdentity(ctx, k)
+	if k.Allocated() {
+		found, guid, err := s.resolveAllocatedTitle(ctx, k, kind, typ, li)
+		if err != nil {
+			return "", err
+		}
+		return guid, s.storeMapping(ctx, k, found, time.Now().Unix())
+	}
 	found, foundGUID, err := s.matchMovieOrShow(ctx, k, kind, li, url.Values{"type": {typ}, "guid": {tmdbID}, "includeGuids": {"1"}}, tmdbID)
 	if err != nil {
 		return "", err
@@ -1412,14 +1453,14 @@ func (s *Service) resolveSeason(ctx context.Context, k core.RatingKey) (string, 
 	now := time.Now().Unix()
 	found := ""
 	seen := make(map[int]string)
+	coordinates := make(map[string]int)
 	for _, item := range children {
 		if item.Type != "season" || !validKindGUID(item.GUID, "season") || item.Index == nil || *item.Index < 0 || *item.Index >= 9000 {
 			continue
 		}
-		if prior := seen[*item.Index]; prior != "" && prior != item.GUID {
-			return "", fmt.Errorf("ambiguous Plex season")
+		if err := noteChildGUID(seen, coordinates, *item.Index, item.GUID); err != nil {
+			return "", err
 		}
-		seen[*item.Index] = item.GUID
 	}
 	for n, guid := range seen {
 		sk := core.SeasonKey(showID, n)
@@ -1461,14 +1502,14 @@ func (s *Service) resolveEpisode(ctx context.Context, k core.RatingKey) (string,
 	now := time.Now().Unix()
 	found := ""
 	seen := make(map[int]string)
+	coordinates := make(map[string]int)
 	for _, item := range children {
 		if item.Type != "episode" || !validKindGUID(item.GUID, "episode") || item.Index == nil || *item.Index <= 0 || *item.Index >= 10000 || (item.ParentIndex != nil && *item.ParentIndex != seasonNum) {
 			continue
 		}
-		if prior := seen[*item.Index]; prior != "" && prior != item.GUID {
-			return "", fmt.Errorf("ambiguous Plex episode")
+		if err := noteChildGUID(seen, coordinates, *item.Index, item.GUID); err != nil {
+			return "", err
 		}
-		seen[*item.Index] = item.GUID
 	}
 	for n, guid := range seen {
 		ek := core.EpisodeKey(showID, seasonNum, n)
@@ -1485,4 +1526,17 @@ func (s *Service) resolveEpisode(ctx context.Context, k core.RatingKey) (string,
 		}
 	}
 	return found, nil
+}
+
+// A hierarchy proof requires a one-to-one correspondence between GUIDs and
+// positions. Identical rows can be repeated by the provider's pagination.
+func noteChildGUID(seen map[int]string, coordinates map[string]int, index int, guid string) error {
+	if prior := seen[index]; prior != "" && prior != guid {
+		return ErrAmbiguous
+	}
+	if prior, exists := coordinates[guid]; exists && prior != index {
+		return ErrAmbiguous
+	}
+	seen[index], coordinates[guid] = guid, index
+	return nil
 }

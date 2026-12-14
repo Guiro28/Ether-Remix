@@ -67,7 +67,6 @@ func (e *Engine) prepareLegacyTemplate(ctx context.Context, tx *sql.Tx, raw json
 			if sc.StartDate != "" || sc.EndDate != "" {
 				p.When.Dates = []core.DateRange{{From: sc.StartDate, To: sc.EndDate}}
 			}
-			p.Devices = sc.Devices
 		}
 		placements = append(placements, p)
 	}

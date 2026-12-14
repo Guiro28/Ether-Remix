@@ -56,6 +56,7 @@ vi.mock("../components/Drawer", () => ({
 }));
 vi.mock("../components/addons/AddAddonDrawer", () => ({ AddAddonDrawer: () => null }));
 vi.mock("../pages/sources/Indexers", () => ({
+  AddonStreamsSection: () => null,
   IndexerList: ({
     addRequest,
     onSaved,

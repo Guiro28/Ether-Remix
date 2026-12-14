@@ -163,7 +163,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 					Key: core.EpisodeKey(show.IDs.TMDB, 1, 1), Type: core.TypeEpisode, EpisodeOrder: entry.layout.Order,
 					ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title,
 					ShowOriginalTitle: show.OriginalTitle, ShowEnglishTitle: show.EnglishTitle, ShowYear: show.Year,
-					Season: 1, Episode: 1, Released: show.Released, Language: show.Language,
+					ShowEpisodeCount: show.LeafCount, Season: 1, Episode: 1, Released: show.Released, Language: show.Language,
 				}}
 			}
 			continue
@@ -182,6 +182,9 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				t.ShowTitle = show.Title
 			}
 			t.ShowOriginalTitle, t.ShowEnglishTitle, t.ShowYear = show.OriginalTitle, show.EnglishTitle, show.Year
+			if t.ShowEpisodeCount == 0 && show.LeafCount > 0 {
+				t.ShowEpisodeCount = show.LeafCount
+			}
 			if t.Language == "" {
 				t.Language = show.Language
 			}

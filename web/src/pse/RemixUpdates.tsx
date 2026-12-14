@@ -26,8 +26,32 @@ export function compareUpdateVersions(a: string, b: string): number | null {
 // Ajouter les nouveautés ici à chaque livraison, de la plus récente à la plus ancienne.
 export const REMIX_UPDATES = [
   {
-    id: "2026-12-14-alldebrid-playback",
+    id: "2026-12-14-ether-040-local",
     version: "current",
+    date: "2026-12-14",
+    title: ["Dossiers locaux et collections favorites", "Local folders and favourite collections"],
+    items: [
+      [
+        "Dans Bibliothèques, ajoutez vos dossiers de films, séries ou vidéos personnelles. Ether 0.4.0 conserve les titres au catalogue si un disque est déconnecté.",
+        "Add movie, TV or personal video folders under Libraries. Ether 0.4.0 keeps titles in the catalogue when a drive goes offline.",
+      ],
+      [
+        "Marquez vos collections favorites pour les retrouver dans la console. Chaque compte a sa propre sélection.",
+        "Mark favourite collections to find them in the console. Each account has its own selection.",
+      ],
+      [
+        "Les profils limités à des bibliothèques personnalisées peuvent reprendre les titres autorisés sans ouvrir les sections générales.",
+        "Profiles limited to custom libraries can resume allowed titles without access to the main sections.",
+      ],
+      [
+        "Plex demande les résumés et accroches dans la langue du catalogue. Les anciennes fiches se renouvellent à la consultation.",
+        "Plex requests summaries and taglines in the catalogue language. Existing entries refresh when opened.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-alldebrid-playback",
+    version: "0.2.37-remix.216.1",
     date: "2026-12-14",
     title: ["AllDebrid attend la lecture", "AllDebrid waits for playback"],
     items: [

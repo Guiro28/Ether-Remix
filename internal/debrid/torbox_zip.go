@@ -103,6 +103,9 @@ func (p *torBox) acquireFromZip(
 ) (*Acquired, error) {
 	zipErr := func(detail string, cause error) error {
 		cleanup()
+		if errors.Is(cause, ErrTransport) || errors.Is(cause, ErrRateLimited) || errors.Is(cause, ErrTransient) || errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, context.Canceled) {
+			return cause
+		}
 		if cause != nil {
 			return fmt.Errorf("torbox: torrent cached as zipped archive (%s): %s (%v): %w", torrentFileSummary(outerFiles), detail, cause, errProviderZipped)
 		}
@@ -124,7 +127,7 @@ func (p *torBox) acquireFromZip(
 		return nil, zipErr("could not link zip", err)
 	}
 
-	zr, err := newHTTPZipReaderAt(inspectCtx, p.opts.HTTPClient, dl.URL, outer.Size)
+	zr, err := newHTTPZipReaderAt(withMediaOrigin(inspectCtx, p.mediaOrigin, dl.URL), p.opts.MediaHTTPClient, dl.URL, outer.Size)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -379,9 +382,12 @@ func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, err
 	req.Header.Set("User-Agent", httpclient.UserAgent())
 	resp, err := r.hc.Do(req)
 	if err != nil {
-		return 0, "", nil, err
+		return 0, "", nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return resp.StatusCode, "", nil, statusError("torbox", resp.StatusCode, "")
+	}
 	cr := resp.Header.Get("Content-Range")
 	if resp.StatusCode != http.StatusPartialContent {
 		return resp.StatusCode, cr, nil, nil
@@ -396,7 +402,7 @@ func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, err
 	want := end - start + 1
 	body, err := io.ReadAll(io.LimitReader(resp.Body, want+1))
 	if err != nil {
-		return resp.StatusCode, cr, nil, err
+		return resp.StatusCode, cr, nil, fmt.Errorf("%w: %w", ErrTransport, err)
 	}
 	if int64(len(body)) > want {
 		body = body[:want]

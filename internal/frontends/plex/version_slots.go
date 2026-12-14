@@ -85,6 +85,15 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		pin = s.playIDs.pinned(ik, ps != nil || s.trackRestarts.pending(ik, now), now)
 	}
 	selected := pin.selected
+	caps := s.clientCapsForKey(pr, t.Key)
+	var warmRelease string
+	if ps == nil && !resumed.ok && pr.User != nil {
+		if source, ok := s.playback().(frontend.WarmReleaseProber); ok {
+			if warm, id, found := source.WarmProbeRelease(pr.User, caps, t.Key); found {
+				info, warmRelease = warm, id
+			}
+		}
+	}
 	var (
 		resumedInfo     = resumed.info
 		resumedRel      = resumed.rel
@@ -141,34 +150,48 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 					infoTarget = int64(t.Key)
 				}
 			}
-		} else if !info.Estimated && info.HasPlayableMedia() &&
-			(len(versions) == 0 || versions[0].Info.Estimated || !versions[0].Info.HasPlayableMedia()) {
-			infoTarget = int64(t.Key)
+		} else if !info.Estimated && info.HasPlayableMedia() && len(versions) > 0 {
+			auto := versions[0]
+			placeholder := auto.Release.ID == "" || strings.HasPrefix(auto.Release.ID, frontend.VersionSelectorPrefix)
+			if (placeholder || auto.Release.ID == warmRelease) && (auto.Info.Estimated || !auto.Info.HasPlayableMedia()) {
+				infoTarget = int64(t.Key)
+			}
 		}
 		if selected == 0 {
-			if infoTarget != 0 && !(len(versions) > 0 && versions[0].Remembered) {
-				selected = infoTarget
-			} else {
-				selected = int64(t.Key)
-			}
+			// A probe from a stopped explicit version can still describe
+			// that row. The default action should go through Auto.
+			selected = int64(t.Key)
 		}
 	}
 	out := make([]model.Media, 0, len(versions))
 	usedLabels := make(map[string]bool, len(versions))
-	caps := s.clientCapsForKey(pr, t.Key)
+	appleTV := strings.EqualFold(pr.Product, "Plex for Apple TV")
+	plexWeb := strings.EqualFold(pr.Product, "Plex Web")
+	htmlTV := plexSmartTVClient(pr)
 	stored := selection{}
 	if streams {
 		stored = s.selections.get(pr.User.ID, int64(t.Key))
 	}
+	probedRelease := ""
+	if ps != nil && ps.Resolution != nil {
+		probedRelease = ps.Resolution.Release.ID
+	} else if hasResumed {
+		probedRelease = resumedRel.ID
+	}
+	probed := !slotInfo.Estimated && slotInfo.HasPlayableMedia()
 	for _, v := range versions {
 		id := s.variantMediaID(t, v, ids)
 		claimed := v.Info
 		appliedSlotProbe := false
-		// A stopped session's persisted probe belongs only to the version
-		// that played; never stamp an explicit non-Auto pick onto Auto.
-		if id == infoTarget && (ps != nil || (!slotInfo.Estimated && slotInfo.HasPlayableMedia())) {
+		// An explicit slot and Auto can refer to the same release. Give
+		// Auto its real tracks when that release was probed through the
+		// explicit slot. A different Auto pick keeps its own facts.
+		sameRelease := probedRelease != "" && v.Release.ID == probedRelease
+		playedSlot := id == infoTarget && (probed || (ps != nil && (!sameRelease || v.Info.Estimated)))
+		probedAuto := v.Auto && sameRelease && probed
+		if playedSlot || probedAuto {
 			v.Info = slotInfo
-			appliedSlotProbe = !slotInfo.Estimated && slotInfo.Video() != nil
+			appliedSlotProbe = probed && slotInfo.Video() != nil
 			if ps != nil && ps.Resolution != nil && (ps.Resolution.Release.Name != "" || ps.Resolution.Release.Info.Height > 0) {
 				v.Release = ps.Resolution.Release
 			} else if ps == nil && hasResumed && (resumedRel.Name != "" || resumedRel.Info.Height > 0) {
@@ -176,11 +199,15 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 					v.Release = resumedRel
 				}
 			}
-		} else if ps == nil && v.Auto && v.Info.Estimated && infoTarget != int64(t.Key) {
-			if wp, ok := s.playback().(frontend.WarmProber); ok && pr != nil && pr.User != nil {
-				if warm, ok := wp.WarmProbeInfo(pr.User, caps, t.Key); ok && !warm.Estimated && warm.HasPlayableMedia() {
-					v.Info = warm
-					appliedSlotProbe = true
+		}
+		// The pinned menu keeps the same sources. A single-item request
+		// can still refresh Auto's facts from a probe for that source.
+		if v.Auto && v.Info.Estimated && pin.frozen && streams && !batchDetail && pr.versionItemKey == t.Key {
+			if cache, ok := s.playback().(frontend.CachedVariantPlayback); ok {
+				cached := cache.WithCachedVariantInfo(ctx, pr.User, t, []frontend.ReleaseVariant{v})
+				if len(cached) == 1 && !cached[0].Info.Estimated && cached[0].Info.HasPlayableMedia() {
+					v.Info = cached[0].Info
+					appliedSlotProbe = v.Info.Video() != nil
 				}
 			}
 		}
@@ -189,9 +216,23 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 				v.Release.Size = v.Info.Size
 			}
 			bareLabel := v.Label == "" || !strings.Contains(v.Label, " · ")
-			if appliedSlotProbe || bareLabel || probeDisagrees(claimed, v.Info) {
+			if !isReleaseChoice(v.ID) && (appliedSlotProbe || bareLabel || probeDisagrees(claimed, v.Info)) {
 				v.Label = probedVariantTitle(v.Auto, v.Release, claimed, v.Info)
 			}
+		}
+		// Plex apps choose a Media on their own for the main Play action, by
+		// its file facts, and send it exactly like a Watch Version pick.
+		// Listed release choices and versions that cannot start now get the
+		// cold-slot shape until admission on other clients. HTML TV apps
+		// need the facts to build MediaVersion. Plex Web also hides
+		// unverified alternatives, and Apple TV hides above-ceiling offers.
+		coldWebOffer := plexWeb && (v.Info.Estimated || !v.Info.HasPlayableMedia())
+		manualOffer := !v.Auto && id != selected && (coldWebOffer || (appleTV && v.AboveProfileLimit) ||
+			(!htmlTV && manualOnlyOffer(v, v.Info)))
+		if manualOffer {
+			v.Info = frontend.MediaInfo{Estimated: true, Duration: v.Info.Duration}
+		} else if htmlTV {
+			v.Info = s.tvVersionInfo(ctx, t, caps, v.Info)
 		}
 		v.Info = variantInfoForClient(v.Info, caps)
 		m := buildMediaVariant(t, v, stamp, id)
@@ -199,10 +240,10 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			// A list row: a picked release reports what its name and size
 			// claim; a cold slot (no release yet) claims nothing.
 			var claim *frontend.Release
-			if v.Release.ID != "" && !strings.HasPrefix(v.Release.ID, frontend.VersionSelectorPrefix) {
+			if !manualOffer && v.Release.ID != "" && !strings.HasPrefix(v.Release.ID, frontend.VersionSelectorPrefix) {
 				claim = &v.Release
 			}
-			unprobedListMedia(&m, t, claim)
+			unprobedListMedia(&m, t, claim, htmlTV)
 		}
 		if streams {
 			if issuePlayID {
@@ -210,11 +251,20 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			}
 			facts := s.withCachedSidecars(ctx, pr.User, t, v.Info)
 			var active *frontend.PlaySession
-			if id == infoTarget {
+			if id == infoTarget || probedAuto {
 				active = ps
 			}
-			sel := s.mediaTrackSelection(ctx, pr, t, active, facts, stored)
+			slotSelection := stored
+			if active == nil && !slotSelection.audioSet {
+				selector := v.ID
+				if v.Auto && sameRelease {
+					selector = resumedSelector
+				}
+				slotSelection = languageVersionSelection(slotSelection, facts, selector)
+			}
+			sel := s.mediaTrackSelection(ctx, pr, t, active, facts, slotSelection)
 			m.Part[0].Stream = s.issuedStreams(t.Key, streamIK, m.ID, facts, sel, pr.User, pr)
+			projectSelectedAudio(&m, facts, sel, s.audioLanguages(pr.User), pr)
 		}
 		if id == selected {
 			m.Selected = model.Ptr(true)
