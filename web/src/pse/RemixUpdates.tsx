@@ -26,8 +26,24 @@ export function compareUpdateVersions(a: string, b: string): number | null {
 // Ajouter les nouveautés ici à chaque livraison, de la plus récente à la plus ancienne.
 export const REMIX_UPDATES = [
   {
-    id: "2026-12-14-alkodiques-homonymes",
+    id: "2026-12-14-alkodiques-fichiers",
     version: "current",
+    date: "2026-12-14",
+    title: ["Noms de fichiers Alkodiques", "Alkodiques filenames"],
+    items: [
+      [
+        "Remix reconnaît les séries comme 1923, les années d’édition et les numéros d’épisode comme 05E08 ou S02E05MULTi. Les fichiers concernés sont réexaminés automatiquement.",
+        "Remix recognises shows like 1923, edition years and episode labels such as 05E08 or S02E05MULTi. Affected files are checked again automatically.",
+      ],
+      [
+        "Pour les films, Remix distingue les canaux audio collés au codec, comme 5.1x265, d’un numéro d’épisode.",
+        "For movies, Remix distinguishes audio channels joined to the codec, such as 5.1x265, from episode numbers.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-alkodiques-homonymes",
+    version: "0.2.37-remix.220.1",
     date: "2026-12-14",
     title: ["Films homonymes dans Alkodiques", "Alkodiques movies with the same title"],
     items: [

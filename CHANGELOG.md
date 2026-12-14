@@ -2,6 +2,7 @@
 
 ## Ether-Remix — 2026-12-14
 
+- Alkodiques (#279) distingue les titres numériques, les titres commençant par une année et les années d’édition. Remix vérifie aussi les numéros sans S ou collés à un mot et distingue `5.1x265` et `7.1x265` des numéros d’épisode. Les anciens rejets concernés sont réexaminés localement.
 - Après un import de fiches, Alkodiques réexamine les correspondances à un an près si un film homonyme apparaît ou disparaît (#279).
 - Alkodiques (#279) permet d’importer les fiches manquantes sans filtrer les autres sources. La console indique combien de fichiers portent une méthode d’identification. Le rapprochement tient compte du titre des films à un an près, des années de saison et des numéros explicites en français.
 - Plexamp (#312) utilise des identifiants d’éléments compatibles avec les entiers signés sur 32 bits. Les niveaux audio de substitution sont constants. Le serveur annonce le MP3 quand les seules sources sont OpenDeezer ou Audius et restitue le dernier bloc OpenDeezer même si la fin du flux arrive séparément.

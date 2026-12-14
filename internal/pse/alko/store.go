@@ -56,11 +56,18 @@ CREATE TABLE pse_alko_checked(
 	store.Register("pse_alko", 3, `ALTER TABLE pse_alko_files ADD COLUMN verified_by TEXT NOT NULL DEFAULT '';`+rereadSQL)
 	// Rejouer les refus concernés sans republier les fichiers déjà disponibles.
 	store.Register("pse_alko", 4, retryConflictsSQL())
+	store.Register("pse_alko", 5, `ALTER TABLE pse_alko_files ADD COLUMN label_state INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX pse_alko_labels ON pse_alko_files(label_state) WHERE label_state<>0;`+retryLabelsSQL())
 }
 
 // Prioriser les fiches concernées avant celles déjà programmées pour le rattrapage.
 func retryConflictsSQL() string {
-	const rejected = "pub=2 AND pub_reason IN ('year_conflict','episode_conflict')"
+	return retrySQL("pub=2 AND pub_reason IN ('year_conflict','episode_conflict')")
+}
+func retryLabelsSQL() string {
+	return retrySQL("pub=2 AND ((kind='episode' AND pub_reason IN ('year_conflict','episode_conflict')) OR (kind='movie' AND pub_reason='media_type_conflict'))")
+}
+func retrySQL(rejected string) string {
 	return `UPDATE pse_alko_checked SET checked_at=-1 WHERE title_key IN (
  SELECT tmdb+CASE kind WHEN 'movie' THEN ` + core.MovieKey(0).String() + ` ELSE ` + core.ShowKey(0).String() + ` END
  FROM pse_alko_files WHERE ` + rejected + `);
@@ -239,11 +246,12 @@ func (s Store) seen(ctx context.Context, ids []string, gen int64) error {
 
 // published enregistre l'état de publication de ces fichiers.
 type published struct {
-	Reason   string
-	ID       string
-	Pub      int
-	RelID    string
-	TitleKey int64
+	LabelState int
+	Reason     string
+	ID         string
+	Pub        int
+	RelID      string
+	TitleKey   int64
 }
 
 func (s Store) setPublished(ctx context.Context, sig string, list []published) error {
@@ -255,13 +263,13 @@ func (s Store) setPublished(ctx context.Context, sig string, list []published) e
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `UPDATE pse_alko_files SET pub=?,pub_sig=?,rel_id=?,title_key=?,pub_reason=? WHERE playback_id=?`)
+	stmt, err := tx.PrepareContext(ctx, `UPDATE pse_alko_files SET pub=?,pub_sig=?,rel_id=?,title_key=?,pub_reason=?,label_state=? WHERE playback_id=?`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, p := range list {
-		if _, err := stmt.ExecContext(ctx, p.Pub, sig, p.RelID, p.TitleKey, p.Reason, p.ID); err != nil {
+		if _, err := stmt.ExecContext(ctx, p.Pub, sig, p.RelID, p.TitleKey, p.Reason, p.LabelState, p.ID); err != nil {
 			return err
 		}
 	}
