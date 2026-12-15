@@ -48,7 +48,14 @@ const (
 	// homeRefreshQueue bounds pending background rebuilds; one runs at a time.
 	homeRefreshQueue   = 64
 	homeRefreshTimeout = 30 * time.Second
+	// homeBuildTimeout bounds a build that a request started; it keeps
+	// running after the client gives up so its screen is stored.
+	homeBuildTimeout = 2 * time.Minute
 )
+
+// homeStaleWait: how long a request waits for a build before it is
+// answered with the viewer's previous screen, when there is one.
+var homeStaleWait = 5 * time.Second
 
 // homeBuild is one built Home screen.
 type homeBuild struct {
@@ -99,10 +106,11 @@ type homeCache struct {
 	entries map[string]*homeEntry
 	bytes   int64
 	queue   chan string
+	calls   map[homeCallKey]*homeCall
 }
 
 func newHomeCache() *homeCache {
-	return &homeCache{entries: map[string]*homeEntry{}, queue: make(chan string, homeRefreshQueue)}
+	return &homeCache{entries: map[string]*homeEntry{}, queue: make(chan string, homeRefreshQueue), calls: map[homeCallKey]*homeCall{}}
 }
 
 // serveHome answers a Home route from the viewer's cached screen, or builds,
@@ -176,33 +184,147 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		s.homeCache().mu.Unlock()
 		break
 	}
-	b := s.buildHomeScreen(r, build)
+	// The screen is built apart from this request: a client that gives up
+	// (Plex for Android drops /hubs/promoted after about 15 s) no longer
+	// throws the work away, the next open finds it stored, and the requests
+	// a client sends together for one screen share one build.
+	call := s.startHomeBuild(key, route, hard, soft, r, pr, build)
+	var stale <-chan time.Time
+	if old := s.staleHome(key, pr); old != nil {
+		t := time.NewTimer(homeStaleWait)
+		defer t.Stop()
+		stale = t.C
+	}
+	select {
+	case <-call.done:
+	case <-stale:
+		// The build is slow: answer with the viewer's previous screen; the
+		// build carries on and stores the new one for the next request.
+		if old := s.staleHome(key, pr); old != nil {
+			s.writeBody(w, r, http.StatusOK, old.body, old.gz, old.offset, old.total)
+			s.recordCompactImpressions(pr, s.hubContext(pr, old.section), old.impressions)
+			return
+		}
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return
+		}
+	case <-ctx.Done():
+		return
+	}
+	b := call.b
 	if b.err != nil {
 		writePluginShelfError(w, b.err)
 		return
 	}
-	body, err := s.encodeResponse(r, b.mc)
-	if err != nil {
-		s.log.Error("encode response", "path", r.URL.Path, "err", err)
+	if call.err != nil {
+		s.log.Error("encode response", "path", r.URL.Path, "err", call.err)
 		writeHTTPError(w, http.StatusInternalServerError)
 		return
 	}
-	gz := gzipBody(body)
 	if b.skipCache {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	s.writeBody(w, r, http.StatusOK, body, gz, b.mc.Offset, b.mc.TotalSize)
-	impressions := s.impressionHubs(pr, b.mc.Hub, b.served)
-	s.recordCompactImpressions(pr, s.hubContext(pr, b.section), impressions)
-	warm, _ := firstBrowseWarmKey(b.mc.Hub)
-	s.warmKey(ctx, pr, warm)
-	if b.skipCache || ctx.Err() != nil {
-		return
+	s.writeBody(w, r, http.StatusOK, call.body, call.gz, b.mc.Offset, b.mc.TotalSize)
+	s.recordCompactImpressions(pr, s.hubContext(pr, b.section), call.impressions)
+	s.warmKey(ctx, pr, call.warm)
+}
+
+// homeCallKey names one build: the screen and the revision it is built for.
+type homeCallKey struct {
+	key  string
+	hard homeStamp
+}
+
+// homeCall is one Home build that outlives the request that started it.
+type homeCall struct {
+	done        chan struct{}
+	b           homeBuild
+	err         error // encoding error
+	body, gz    []byte
+	impressions []homeImpression
+	warm        frontend.RatingKey
+}
+
+// startHomeBuild returns the running build of this screen and revision, or
+// starts one. The build runs on the request's values without its
+// cancellation, bounded by homeBuildTimeout, and stores what it built.
+func (s *Server) startHomeBuild(key, route string, hard homeStamp, soft string, r *http.Request, pr *Request, build homeBuildFunc) *homeCall {
+	c := s.homeCache()
+	id := homeCallKey{key: key, hard: hard}
+	c.mu.Lock()
+	if call := c.calls[id]; call != nil {
+		c.mu.Unlock()
+		return call
 	}
+	call := &homeCall{done: make(chan struct{})}
+	c.calls[id] = call
+	c.mu.Unlock()
 	tmpl, prc := detachedTemplate(r, pr)
-	s.storeHome(ctx, &homeEntry{key: key, route: route, hard: hard, soft: soft, body: body, gz: gz, offset: b.mc.Offset, total: b.mc.TotalSize,
-		builtAt: time.Now(), usedAt: time.Now(), provisional: b.provisional, pluginItems: b.pluginItems, impressions: impressions, warm: warm, section: b.section,
-		build: build, tmpl: tmpl, pr: prc})
+	ctx, cancel := context.WithTimeout(frontend.DetachQueryStats(context.WithoutCancel(r.Context())), homeBuildTimeout)
+	stop := func() bool { return false }
+	if s.ctx != nil {
+		stop = context.AfterFunc(s.ctx, cancel) // server shutdown
+	}
+	br := r.WithContext(ctx)
+	go func() {
+		defer func() {
+			stop()
+			cancel()
+			c.mu.Lock()
+			if c.calls[id] == call {
+				delete(c.calls, id)
+			}
+			c.mu.Unlock()
+			close(call.done)
+		}()
+		defer func() {
+			if p := recover(); p != nil {
+				s.log.Error("home build panic", "route", route, "panic", fmt.Sprint(p))
+				call.b = homeBuild{err: fmt.Errorf("plex: home build: %v", p)}
+			}
+		}()
+		b := s.buildHomeScreen(br, build)
+		call.b = b
+		if b.err != nil {
+			return
+		}
+		body, err := s.encodeResponse(br, b.mc)
+		if err != nil {
+			call.err = err
+			return
+		}
+		call.body, call.gz = body, gzipBody(body)
+		call.impressions = s.impressionHubs(pr, b.mc.Hub, b.served)
+		call.warm, _ = firstBrowseWarmKey(b.mc.Hub)
+		if b.skipCache || ctx.Err() != nil {
+			return
+		}
+		now := time.Now()
+		s.storeHome(ctx, &homeEntry{key: key, route: route, hard: hard, soft: soft, body: call.body, gz: call.gz, offset: b.mc.Offset, total: b.mc.TotalSize,
+			builtAt: now, usedAt: now, provisional: b.provisional, pluginItems: b.pluginItems, impressions: call.impressions, warm: call.warm, section: b.section,
+			build: build, tmpl: tmpl, pr: prc})
+	}()
+	return call
+}
+
+// staleHome is the viewer's previous screen for this key, which may be
+// served while a slow build runs. A restricted viewer never gets one: a
+// policy change must not show content from before it.
+func (s *Server) staleHome(key string, pr *Request) *homeEntry {
+	if s.viewerRestricted(pr.User) {
+		return nil
+	}
+	c := s.homeCache()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e == nil || len(e.body) == 0 {
+		return nil
+	}
+	copied := *e
+	return &copied
 }
 
 // A HEAD probe can send representation headers without producing the
