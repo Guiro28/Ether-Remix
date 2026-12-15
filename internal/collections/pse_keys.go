@@ -28,7 +28,7 @@ func (s *Service) PSEKeys(ctx context.Context, id string, user *core.User) []cor
 	}
 	// Sans le filtre de découverte : l'indexeur et les exceptions de langue
 	// partent de ces titres, y compris ceux qui ne sont pas encore lisibles.
-	keys, err := s.pseServeMembers(ctx, row, user, false)
+	keys, err := s.pseServeMembers(context.WithValue(ctx, noDiscoveryKey{}, true), row, user, false)
 	if err != nil {
 		return nil
 	}
@@ -131,10 +131,39 @@ func (s *Service) pseFilterTitles(ctx context.Context, items []core.Title) ([]co
 	return out, nil
 }
 
+// noDiscoveryKey désactive le filtre de découverte pendant le service : les
+// bibliothèques à thème partent de tous les membres (voir PSEKeys).
+type noDiscoveryKey struct{}
+
+// discoveryBeforeCut dit si le filtre de découverte (français, lisible) doit
+// précéder la limite et la rotation : sans cela, une limite de 4 peut ne
+// laisser qu'un titre une fois les titres écartés retirés. Sans limite ni
+// rotation, l'ordre est le même avant ou après : le filtre reste en aval.
+func (s *Service) discoveryBeforeCut(ctx context.Context, row *specRow, sp core.CollectionSpec) bool {
+	if s.pseDiscovery == nil || includesFuture(row.spec) || ctx.Value(noDiscoveryKey{}) != nil {
+		return false
+	}
+	return sp.Limit > 0 || (sp.Rotate != nil && sp.Rotate.Size > 0)
+}
+
+// pseDiscoverKeys présélectionne avant la limite ; en cas d'erreur les clés
+// restent intactes, le filtre en aval remontant l'erreur comme avant.
+func (s *Service) pseDiscoverKeys(ctx context.Context, row *specRow, keys []core.RatingKey) []core.RatingKey {
+	out, err := s.pseDiscovery(core.WithPSECollection(ctx, pseRowID(row)), keys)
+	if err != nil {
+		s.log.Warn("collections: discovery filter", "collection", row.id, "err", err)
+		return keys
+	}
+	return out
+}
+
 func (s *Service) serveWithMembers(ctx context.Context, row *specRow, user *core.User, wait bool) ([]core.RatingKey, *memberSet, error) {
 	keys, ms, err := s.rawServeWithMembers(ctx, row, user, wait)
-	if err == nil && s.pseDiscovery != nil && !includesFuture(row.spec) {
-		keys, err = s.pseDiscovery(core.WithPSECollection(ctx, pseRowID(row)), keys)
+	if err != nil || s.pseDiscovery == nil || includesFuture(row.spec) {
+		return keys, ms, err
 	}
+	// Le filtre en amont de la limite n'est qu'une présélection : ce filtre
+	// reste l'autorité (rangées dynamiques, erreurs remontées).
+	keys, err = s.pseDiscovery(core.WithPSECollection(ctx, pseRowID(row)), keys)
 	return keys, ms, err
 }
