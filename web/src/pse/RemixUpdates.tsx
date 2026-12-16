@@ -26,8 +26,40 @@ export function compareUpdateVersions(a: string, b: string): number | null {
 // Ajouter les nouveautés ici à chaque livraison, de la plus récente à la plus ancienne.
 export const REMIX_UPDATES = [
   {
-    id: "2026-12-16-lecture-plex-alldebrid",
+    id: "2026-12-16-jeton-plex-spectateur",
     version: "current",
+    date: "2026-12-16",
+    title: ["Synchronisation des visionnages Plex", "Plex watch history sync"],
+    items: [
+      [
+        "Modèles : « Famille » s’installe en quelques clics, avec ses bibliothèques, ses rangées, un accueil pour les adultes et un autre pour le profil enfant de votre choix. Aucun droit n’est modifié. Vos propres configurations s’exportent de la même façon.",
+        "Templates: “Famille” installs in a few clicks, with its libraries, its rows, one home screen for adults and another for the kids profile you pick. No permission is changed. Your own setups export the same way.",
+      ],
+      [
+        "Les rangées de l’Accueil dans les applications Plex se chargent plus vite : l’Accueil n’est plus recalculé pour chaque rangée.",
+        "Home rows load faster in Plex apps: Home is no longer recomputed for every row.",
+      ],
+      [
+        "Il n’y a plus de jeton Plex à coller pour chaque personne : Ether récupère son accès auprès de plex.tv. Si le serveur ne lui est pas partagé, un lien « Se connecter avec Plex » suffit.",
+        "There is no Plex token to paste for each person any more: Ether gets their access from plex.tv. If the server is not shared with them, a “Sign in with Plex” link is enough.",
+      ],
+      [
+        "Un serveur Plex lié s’ajoute avec « Se connecter avec Plex » : on choisit le serveur dans la liste, l’adresse se remplit. La saisie du jeton reste dans les options avancées.",
+        "A linked Plex server is added with “Sign in with Plex”: pick the server from the list and the address is filled in. Entering a token remains under the advanced options.",
+      ],
+      [
+        "Quand le serveur Plex refuse l’adresse d’Ether (pare-feu, reverse proxy, CrowdSec), la console le dit et les essais s’espacent.",
+        "When the Plex server refuses Ether’s address (firewall, reverse proxy, CrowdSec), the console says so and retries slow down.",
+      ],
+      [
+        "Si une association existante utilise le jeton d’un autre compte, l’envoi vers Plex et l’import complet sont coupés pour cette personne. Les historiques déjà importés ne sont pas modifiés.",
+        "If an existing mapping uses another account’s token, sending to Plex and full imports are turned off for that person. History already imported is left unchanged.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-16-lecture-plex-alldebrid",
+    version: "0.2.37-remix.229.1",
     date: "2026-12-16",
     title: ["Lecture Plex avec AllDebrid", "Plex playback with AllDebrid"],
     items: [

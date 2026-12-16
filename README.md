@@ -123,7 +123,7 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 - **Un espace par spectateur** : bibliothèques autorisées, sources privées ou partagées, contrôle parental et limites de flux.
 - **Reprise entre applications** : historique et "Continuer à regarder", avec les nouveaux épisodes des séries suivies.
 - **Profils restreints** — La reprise fonctionne dans les bibliothèques personnalisées sans ouvrir les sections générales. Publiez chaque bibliothèque dans les applications utilisées, dont Vela et Stremio pour Nuvio. Les rangées de collection y sont réduites aux titres de ces bibliothèques. Les filtres et les limites d’âge restent actifs.
-- **Suivi externe** : import Plex de l’historique et des films/épisodes marqués "vus", même sans historique de lecture ; synchronisation Scrob et liaison Nuvio par spectateur.
+- **Suivi externe** : serveur Plex ajouté avec « Se connecter avec Plex » ; import Plex de l’historique et des films/épisodes marqués "vus", même sans historique de lecture, sans jeton à saisir : l’accès de chaque personne vient des partages plex.tv, ou d’une connexion « Se connecter avec Plex » ; synchronisation Scrob et liaison Nuvio par spectateur.
 - **Activité vidéo et musicale** : lectures en cours, historique, tendances et erreurs ; source et débrideur affichés lorsqu’ils sont connus. Les anciennes lectures sans provenance restent indiquées comme inconnues.
 
 ### <img src="docs/assets/icons/adjustments-horizontal.svg" width="24" height="24" alt=""> Administrer depuis la WebUI
@@ -154,7 +154,7 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 <details>
 <summary><strong>Personnalisation, partage et fichiers locaux</strong></summary>
 
-- Composez l’accueil et les recommandations des bibliothèques, puis enregistrez des modèles de disposition : aperçu avant application, application par profil, annulation, export et import.
+- Composez l’accueil et les recommandations des bibliothèques, puis enregistrez des modèles de disposition : aperçu avant application, application par profil, annulation, export et import. Un modèle peut emporter une configuration complète (bibliothèques à créer, collections, accueils adultes et enfants) ; le modèle « Famille » est fourni, et [chacun peut proposer le sien](internal/pse/layouts/gallery/README.md).
 - Les droits des bibliothèques Remix s’appliquent dans Plex, Stremio et Jellyfin. Jellyfin permet aussi des exclusions dans ses derniers ajouts.
 - Si vous publiez un dossier local séparément, accordez aussi l’accès à ce dossier. Sans publication distincte, ses films et épisodes reconnus peuvent alimenter les bibliothèques autorisées.
 - Dossiers locaux et comptes iBroadcast sont privés par défaut, partageables au choix. Les listes légères chargent les détails à l’ouverture d’une fiche ou à la lecture.

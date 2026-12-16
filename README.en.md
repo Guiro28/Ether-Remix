@@ -122,7 +122,7 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 - **Per-viewer access**: permitted libraries, private or shared sources, parental controls and stream limits.
 - **Resume across apps**: history and Continue Watching, including new episodes of followed shows.
 - **Restricted profiles** can resume titles in custom libraries without access to the main sections. Publish each library to the apps in use, including Vela and Stremio for Nuvio. Collection rows are limited to the titles of those libraries. Filters and age limits still apply.
-- **External tracking**: Plex history and watched movie/episode imports, including marks without playback history; Scrob sync and per-viewer Nuvio linking.
+- **External tracking**: add a Plex server with “Sign in with Plex”; Plex history and watched movie/episode imports, including marks without playback history, with no token to paste: each person’s access comes from plex.tv shares or a “Sign in with Plex” link; Scrob sync and per-viewer Nuvio linking.
 - **Video and music activity**: current sessions, history, trends and errors; source and debrid service shown when known. Older sessions without provenance remain marked as unknown.
 
 ### <img src="docs/assets/icons/adjustments-horizontal.svg" width="24" height="24" alt=""> Manage everything from the WebUI
@@ -153,7 +153,7 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 <details>
 <summary><strong>Customisation, sharing and local files</strong></summary>
 
-- Compose home and library recommendation rows, then save layout templates: preview before applying, per-profile application, undo, export and import.
+- Compose home and library recommendation rows, then save layout templates: preview before applying, per-profile application, undo, export and import. A template can carry a whole setup (libraries to create, collections, adult and kids home screens); a “Famille” template is included, and [anyone can propose theirs](internal/pse/layouts/gallery/README.md).
 - Remix library permissions apply to Plex, Stremio and Jellyfin. Jellyfin also supports exclusions from latest additions.
 - A separately published folder requires its own access grant. Otherwise its matched movies and episodes can appear in the viewer’s permitted libraries.
 - Local folders and iBroadcast accounts are private by default, with optional sharing. Lightweight lists load details when opening a title or starting playback.
