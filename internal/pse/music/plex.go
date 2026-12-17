@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -125,6 +126,25 @@ func (q *psemReq) artistMD(a Artist) model.Metadata {
 	q.section(&md)
 	q.userState(&md, KindArtist, a.ID)
 	return md
+}
+
+const psemArtistArtTag = "wiki"
+
+func (q *psemReq) enrichArtist(md *model.Metadata, id int64) {
+	ctx, cancel := context.WithTimeout(q.ctx(), 6*time.Second)
+	defer cancel()
+	info := q.m.plexArtistInfo(ctx, id)
+	md.Summary = info.Bio
+	for _, genre := range info.Genres {
+		md.Genre = append(md.Genre, model.Tag{Tag: genre})
+	}
+	if info.Country != "" {
+		md.Country = append(md.Country, model.Tag{Tag: info.Country})
+	}
+	md.Art = md.Thumb
+	if info.Art != "" {
+		md.Art = "/library/metadata/" + md.RatingKey + "/art/" + psemArtistArtTag
+	}
 }
 
 func (q *psemReq) albumMD(a Album) model.Metadata {
@@ -676,6 +696,36 @@ func (q *psemReq) metadata(segs []string) bool {
 			http.Error(q.w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 			return true
 		}
+		// Fiche détaillée d'un artiste : artistes proches (étiquettes
+		// Similar, et rangées Related si le client les demande).
+		if len(refs) == 1 && first.kind == psemArtist {
+			q.enrichArtist(&out[0], first.id)
+			for _, a := range q.m.Similar(q.ctx(), first.id, 20) {
+				out[0].Similar = append(out[0].Similar, model.Tag{Tag: a.Name})
+			}
+			if v := q.r.URL.Query().Get("includePopularLeaves"); v == "1" || strings.EqualFold(v, "true") {
+				if top := q.popularTracks(first.id, 10); len(top) > 0 {
+					out[0].PopularLeaves = &model.PopularLeaves{
+						Key: "/library/metadata/" + out[0].RatingKey + "/popular", Size: len(top), Metadata: top,
+					}
+				}
+			}
+			if v := q.r.URL.Query().Get("includeRelated"); v == "1" || strings.EqualFold(v, "true") {
+				if hubs := q.relatedHubList(first.kind, first.id); len(hubs) > 0 {
+					out[0].Related = &model.Related{Hub: hubs}
+				}
+			}
+		}
+		q.p.Write(q.w, q.r, q.container(out, ""))
+	case "related":
+		return q.relatedHubs(segs[0])
+	case "similar":
+		q.similarArtists(first.kind, first.id)
+	case "popular":
+		var out []model.Metadata
+		if first.kind == psemArtist {
+			out = q.popularTracks(first.id, 50)
+		}
 		q.p.Write(q.w, q.r, q.container(out, ""))
 	case "children":
 		var out []model.Metadata
@@ -740,9 +790,14 @@ func (q *psemReq) image(kind int, id int64, tag string, size int) {
 			return
 		}
 	case psemArtist:
-		if a, _, err := q.m.ArtistAlbums(q.ctx(), id); err == nil && a.Picture != "" {
-			q.m.RelayImage(q.w, q.r, 'p', a.Picture, size)
-			return
+		if a, _, err := q.m.ArtistAlbums(q.ctx(), id); err == nil {
+			if tag == psemArtistArtTag && q.m.relayArtistArt(q.w, q.r, id) {
+				return
+			}
+			if a.Picture != "" {
+				q.m.RelayImage(q.w, q.r, 'p', a.Picture, size)
+				return
+			}
 		}
 	case psemAlbum:
 		if a, _, err := q.m.AlbumTracks(q.ctx(), id); err == nil && a.Cover != "" {
@@ -758,12 +813,28 @@ func (q *psemReq) image(kind int, id int64, tag string, size int) {
 	http.Error(q.w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 }
 
+// psemPhotoPath déroule jusqu'à trois URL de transcodage imbriquées
+// par Plexamp sur Mac avant de renvoyer le chemin de l'image.
+func psemPhotoPath(raw string) string {
+	for depth := 0; ; depth++ {
+		u, err := url.Parse(raw)
+		if err != nil || u.Path == "" {
+			return raw
+		}
+		if depth == 3 || u.Path != "/photo/:/transcode" {
+			return u.Path
+		}
+		nested := u.Query().Get("url")
+		if nested == "" {
+			return u.Path
+		}
+		raw = nested
+	}
+}
+
 // photo traite /photo/:/transcode?url=/library/metadata/{rk}/thumb/{tag}.
 func (q *psemReq) photo(v url.Values) bool {
-	raw := v.Get("url")
-	if u, err := url.Parse(raw); err == nil && u.Path != "" {
-		raw = u.Path
-	}
+	raw := psemPhotoPath(v.Get("url"))
 	if m := psemPlaylistRe.FindStringSubmatch(raw); m != nil && strings.HasPrefix(raw, "/playlists/") {
 		kind, id, ok := psemParse(m[1])
 		if !ok || kind != psemPlaylist {
