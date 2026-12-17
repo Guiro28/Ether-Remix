@@ -12,13 +12,12 @@ import { useMemo, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Field, NumberInput, Segmented } from "../../components/fields";
 import { TitleSearch, useViewers, viewerName } from "../../components/pickers";
-import type { ArtworkMode, CollectionSpec, CollectionUse, TitleCard } from "../../lib/contract";
-import type { AsyncState } from "../../lib/hooks";
+import type { ArtworkMode, CollectionSpec, TitleCard } from "../../lib/contract";
 import { getLocale, localized, t } from "../../i18n";
 import { PseRefreshField } from "../../pse/RefreshField";
 import type { SpecUpdate } from "./BuildPanel";
 import { artworkPreviewURL, artworkSource } from "./artwork";
-import { UsedOn } from "./UsedOn";
+import { UsedOn, originUseLabel, type OriginUse, type useCollectionUsage } from "./UsedOn";
 
 // ---- Refresh ----------------------------------------------------------------------
 
@@ -268,9 +267,6 @@ export function ArtworkPanel({
       >
         <div>
           <h3 className="text-sm font-semibold text-fg">{t("Use a title’s poster")}</h3>
-          <p className="mt-1 text-xs text-fg-muted">
-            {t("Choose an existing poster without changing the collection’s members.")}
-          </p>
         </div>
         <TitleSearch
           placeholder={t("Find a film or show for its poster…")}
@@ -415,6 +411,8 @@ export function ArtworkPreview({
   showTitle?: boolean;
 }) {
   const posters = items.filter((i) => i.poster);
+  const singlePoster =
+    spec.artwork.mode === "auto" && items.length === 1 ? items[0]?.poster : undefined;
   const mode =
     spec.artwork.mode === "auto" || (spec.artwork.mode === "collage" && posters.length < 4)
       ? posters.length >= 4
@@ -432,7 +430,9 @@ export function ArtworkPreview({
       aria-label={t("Artwork preview")}
       role="img"
     >
-      {mode === "collage" ? (
+      {singlePoster ? (
+        <Artwork src={singlePoster} alt="" title="" className="size-full" eager />
+      ) : mode === "collage" ? (
         <div
           className={cn(
             "grid size-full grid-rows-2 gap-px bg-border",
@@ -469,7 +469,7 @@ export function ArtworkPreview({
           eager
         />
       )}
-      {(showTitle || !items.length) && mode !== "tmdb" && mode !== "custom" ? (
+      {!singlePoster && (showTitle || !items.length) && mode !== "tmdb" && mode !== "custom" ? (
         <div
           className={cn(
             "scrim-bottom absolute inset-x-0 bottom-0",
@@ -514,10 +514,12 @@ export function UsedOnPanel({
   update,
   usage,
   action,
+  originUse,
 }: {
   spec: CollectionSpec;
+  originUse?: OriginUse;
   update: SpecUpdate;
-  usage: AsyncState<CollectionUse[]>;
+  usage: ReturnType<typeof useCollectionUsage>;
   action?: React.ReactNode;
 }) {
   const { viewers } = useViewers();
@@ -581,8 +583,21 @@ export function UsedOnPanel({
             onChange={(rssHome) => update({ rssHome })}
           />
         )}
-        {action ?? (
-          <UsedOn collectionId={spec.id} collectionName={spec.name} spec={spec} usage={usage} />
+        {action ? (
+          <>
+            {originUse ? (
+              <p className="text-sm text-fg-muted">{originUseLabel(originUse)}</p>
+            ) : null}
+            {action}
+          </>
+        ) : (
+          <UsedOn
+            collectionId={spec.id}
+            collectionName={spec.name}
+            spec={spec}
+            usage={usage}
+            originUse={originUse}
+          />
         )}
       </section>
       <section className="space-y-2" aria-labelledby="who-h">

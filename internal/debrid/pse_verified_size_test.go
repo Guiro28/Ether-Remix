@@ -36,7 +36,7 @@ func openVerified(t *testing.T, size func(real int64) int64) (*harness, Payload,
 	}
 	h.svc.mu.Unlock()
 	r := core.Release{ID: "sfr-alko:size", Name: "Movie.2024.1080p.mkv", Size: size(real), Protocol: core.ProtocolHTTP, StreamDebrid: "alldebrid", StreamURL: "https://alldebrid.com/f/verified"}
-	ctx := context.Background()
+	ctx := core.WithExplicitPlay(context.Background())
 	data, err := NewIndexer(nil, h.svc).FetchNZB(ctx, r)
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +45,7 @@ func openVerified(t *testing.T, size func(real int64) int64) (*harness, Payload,
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine := NewEngine(h.svc, EngineOptions{Cache: newMemCache(), Inner: &fakeInner{}, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	engine := newFixtureEngine(h.svc, EngineOptions{Cache: newMemCache(), Inner: &fakeInner{}, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	t.Cleanup(func() { engine.Close() })
 	src, err := engine.Open(ctx, r.ID, data)
 	return h, p, src, err

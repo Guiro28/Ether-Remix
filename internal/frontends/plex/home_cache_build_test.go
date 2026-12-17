@@ -125,6 +125,25 @@ func TestHomeBuildOutlivesClient(t *testing.T) {
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if body = send(context.Background()).Body.String(); strings.Contains(body, "Trending build 2") {
+			// A screen built under other access is never served stale.
+			c := f.srv.homeCache()
+			c.mu.Lock()
+			var key string
+			var stamp homeStamp
+			for k, e := range c.entries {
+				key, stamp = k, e.hard
+			}
+			c.mu.Unlock()
+			u := ownerUser
+			pr := &Request{User: &u}
+			if f.srv.staleHome(key, pr, stamp) == nil {
+				t.Fatal("no previous screen under the same access")
+			}
+			other := stamp
+			other.access += "|library removed"
+			if f.srv.staleHome(key, pr, other) != nil {
+				t.Fatal("a previous screen was served after an access change")
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

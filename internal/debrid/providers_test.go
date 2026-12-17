@@ -556,7 +556,7 @@ func TestAllDebridFlow(t *testing.T) {
 	srv := httptest.NewServer(f.handler(t))
 	defer srv.Close()
 	p := newAllDebrid(testKey, fastOpts(srv.URL))
-	ctx := context.Background()
+	ctx := core.WithExplicitPlay(context.Background())
 	acq, err := p.Acquire(ctx, acquireReq(true))
 	if err != nil || acq.TorrentID != "555" || acq.File.Path != "Movie.2024/Movie.2024.mkv" || acq.File.Link != "https://alldebrid.com/f/abc" {
 		t.Fatalf("acquire %+v %v", acq, err)
@@ -1565,5 +1565,32 @@ func TestOffcloudBlockedReleasesDoNotPauseAdds(t *testing.T) {
 	}
 	if _, err := svc.Acquire(t.Context(), rel); err != nil {
 		t.Fatalf("next release was prevented from playing: %v", err)
+	}
+}
+
+func TestTorBoxCacheResponseClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{"proxy failure", http.StatusBadGateway, "<html>Bad Gateway</html>", true},
+		{"malformed data", http.StatusOK, `{"success":true,"data":"unavailable"}`, true},
+		{"unknown verdict", http.StatusOK, fmt.Sprintf(`{"success":true,"data":{"%s":null}}`, testHash), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			p := newTorBox(testKey, ProviderOptions{BaseURL: server.URL})
+			got, err := p.CheckCached(t.Context(), []string{testHash})
+			_, present := got[testHash]
+			if present || (tc.wantErr && !errors.Is(err, ErrTransport)) || (!tc.wantErr && err != nil) {
+				t.Fatalf("CheckCached = %v, %v", got, err)
+			}
+		})
 	}
 }

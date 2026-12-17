@@ -49,6 +49,7 @@ func (r *decoderFrameReader) ReadFrame(video []byte) ([]byte, error) {
 		return nil, err
 	}
 	copy(video, f.Video)
+	f.ReleaseVideo()
 	return f.PCM, nil
 }
 
@@ -57,14 +58,15 @@ func (r *decoderFrameReader) Close() error {
 }
 
 type momentStreamDecoder struct {
-	s          *Service
-	channelID  string
-	moment     string
-	mode       string
-	coldPlate  bool
-	stream     *onair.MomentStream
-	baseReader *decoderFrameReader
-	format     transcode.RawFormat
+	s             *Service
+	channelID     string
+	moment        string
+	mode          string
+	coldPlate     bool
+	stream        *onair.MomentStream
+	baseReader    *decoderFrameReader
+	format        transcode.RawFormat
+	chromaScratch []byte
 }
 
 func (d *momentStreamDecoder) startupBurstReady() bool {
@@ -85,6 +87,9 @@ func (d *momentStreamDecoder) Next(ctx context.Context) (transcode.RawFrame, err
 			d.s.noteMomentPlayout(d.channelID, d.moment, "fallback", d.stream.SpeedX(), err.Error())
 		}
 		return transcode.RawFrame{}, err
+	}
+	if d.format.PixelFormat == "nv12" {
+		i420ToNV12InPlace(video, d.format.Width, d.format.Height, &d.chromaScratch)
 	}
 	transition := false
 	if mode := d.stream.Mode(); mode != d.mode {
@@ -169,6 +174,17 @@ func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 		return true
 	}
 	for _, src := range s.orderedSourceCandidates(c) {
+		if history, ok := s.sourceHistory(c.ID, src); ok {
+			if facts := history.TuneFacts; facts != nil && s.o.Now().Sub(facts.At) < tuneFactsLifetime {
+				code, _ := steadyRefusal(&facts.Info)
+				if code == steadyRefusedUHD || code == steadyRefusedHDR {
+					// The Direct tune verifies the current stream. Avoid a
+					// separate Steady admission probe for a feed that Steady
+					// could not serve when last measured.
+					return false
+				}
+			}
+		}
 		return s.steadyClass(c, src) == steadyClassFlaky
 	}
 	return false
@@ -236,11 +252,13 @@ func (s *Service) openGraphicsDecoder(ctx context.Context, runner transcode.Cont
 		}
 	}
 	if lm, ok := s.o.Graphics.(liveMomentSource); ok {
+		clipFormat := format
+		clipFormat.PixelFormat = "yuv420p"
 		stream, mode, err := lm.OpenMoment(ctx, request, format.Width, format.Height, format.FPSNum, format.FPSDen, loop, func(cctx context.Context, path string, clipLoop bool) (onair.FrameReader, error) {
 			dec, dErr := runner.StartDecoder(cctx, transcode.DecoderRequest{
 				SessionID: "graphics-" + filepath.Base(path),
 				InputURL:  path,
-				Format:    format,
+				Format:    clipFormat,
 				Loop:      clipLoop,
 			})
 			if dErr != nil {
@@ -347,6 +365,12 @@ func (p *scheduleBroadcastPlanner) momentRequestAt(now time.Time) (core.ClipRequ
 			continue
 		}
 		selected = programme
+		if len(p.shortAirings) > 0 {
+			if tail, ok := p.shortAirings[broadcastProgrammeID(programme)]; ok && !now.Before(tail.start) {
+				selected = tail.programme()
+				break
+			}
+		}
 		if programme.Item.Key != 0 {
 			// Joining mid-programme needs a title for that programme, rather than
 			// a station ident or the title of an unrelated future airing.
@@ -392,18 +416,22 @@ func (s *Service) screenPlan(c Channel, runner transcode.ContinuousRunner, forma
 	return s.signalPlan(c, "reconnecting", "", format)
 }
 func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
+	return s.startBroadcastWithRelaySeed(ctx, ss, nil)
+}
+
+func (s *Service) startBroadcastWithRelaySeed(ctx context.Context, ss *session, relaySeed **steadyLink) error {
 	if err := ss.live(ctx); err != nil {
 		return err
 	}
-	failed, err := s.startBroadcastAttempt(ctx, ss, nil)
+	failed, err := s.startBroadcastAttempt(ctx, ss, nil, relaySeed)
 	if failed != nil && ss.live(ctx) == nil {
 		s.sessionLog(ss).Info("live broadcast retrying cold", "reason", err)
-		_, err = s.startBroadcastAttempt(ctx, ss, failed)
+		_, err = s.startBroadcastAttempt(ctx, ss, failed, relaySeed)
 	}
 	return err
 }
 
-func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast) (*broadcast, error) {
+func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast, relaySeed **steadyLink) (*broadcast, error) {
 	ss.mu.Lock()
 	c, user, caps, refused := ss.info.Channel, ss.user, ss.caps, ss.steadyRefused
 	ss.mu.Unlock()
@@ -456,7 +484,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 			direct := ss.direct
 			inputURL := ss.inputURL
 			ss.mu.Unlock()
-			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL))
+			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL), relaySeed)
 			if admissionErr != nil {
 				return nil, admissionErr
 			}
@@ -475,7 +503,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 		if s.steadyHardware() {
 			height = 1080
 		}
-		format = transcode.RawFormat{Width: height * 16 / 9, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+		format = transcode.RawFormat{Width: height * 16 / 9, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: s.broadcastPixelFormat()}
 		outputHeight = height
 		if caps.MaxHeight > 0 && caps.MaxHeight < height {
 			outputHeight = 480
@@ -674,9 +702,12 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 				cm = admitted.link.ss.cachedMasterFor(adURL)
 			}
 			provider := &providerBroadcastPlanner{s: s, channel: c, format: format, runner: runner, ladder: newSteadyLadder(), direct: direct, manifest: cm}
-			if admitted != nil && admitted.link != nil {
-				provider.primed = admitted.link
-				provider.ladder.next = admitted.link.src.ID
+			if admitted != nil {
+				provider.startupOutage = admitted.outage
+				if admitted.link != nil {
+					provider.primed = admitted.link
+					provider.ladder.next = admitted.link.src.ID
+				}
 			}
 			planner = provider
 		}
@@ -725,6 +756,10 @@ func steadyRendition(f transcode.RawFormat, full int, caps core.ClientCaps) (int
 			bitrate = full * h * h / (height * height)
 			height = h
 		}
+	}
+	if caps.MaxHeight > 0 && caps.MaxHeight < height {
+		height = max(2, caps.MaxHeight&^1)
+		bitrate = full * height * height / (f.Height * f.Height)
 	}
 	if caps.MaxBitrateKbps > 0 && caps.MaxBitrateKbps < bitrate {
 		bitrate = caps.MaxBitrateKbps

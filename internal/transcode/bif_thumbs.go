@@ -43,19 +43,21 @@ type Thumbnails struct {
 	cancel context.CancelFunc
 	sem    chan struct{}
 	wg     sync.WaitGroup
+	diskMu sync.Mutex // serializes cache replacement and trimming
 
-	mu              sync.Mutex
-	entries         map[string]*thumbEntry
-	running         map[string]*thumbJob
-	seq             uint64
-	rev             uint64
-	closed          bool
-	disabled        bool
-	demand          bool
-	cacheDir        string
-	waitForPlayback func(context.Context) (context.Context, func(), error)
-	previewInput    func(context.Context, string) (string, func(), error)
-	hardware        func() string
+	mu                  sync.Mutex
+	entries             map[string]*thumbEntry
+	running             map[string]*thumbJob
+	seq                 uint64
+	rev                 uint64
+	closed              bool
+	disabled            bool
+	demand              bool
+	cacheDir            string
+	waitForPlayback     func(context.Context) (context.Context, func(), error)
+	previewInput        func(context.Context, string) (string, func(), error)
+	indexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
+	hardware            func(*core.StreamInfo) previewDecoder
 }
 
 var (
@@ -68,12 +70,13 @@ const thumbReadBehind = 30 * time.Second
 // ThumbOptions tunes a Thumbnails store. Runner and FFmpeg are required;
 // zero limits take the defaults documented on each field.
 type ThumbOptions struct {
-	CacheDir        string
-	OnDemand        bool
-	Disabled        bool
-	WaitForPlayback func(context.Context) (context.Context, func(), error)
-	PreviewInput    func(context.Context, string) (string, func(), error)
-	Hardware        func() string
+	CacheDir            string
+	OnDemand            bool
+	Disabled            bool
+	WaitForPlayback     func(context.Context) (context.Context, func(), error)
+	PreviewInput        func(context.Context, string) (string, func(), error)
+	IndexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
+	Hardware            func(*core.StreamInfo) previewDecoder
 
 	Runner Runner
 	FFmpeg string
@@ -81,7 +84,7 @@ type ThumbOptions struct {
 
 	Interval      time.Duration // frame spacing (default 10s)
 	Width         int           // thumbnail width px (default 320, Plex "sd")
-	Quality       int           // ffmpeg -q:v (default 7)
+	Quality       int           // ffmpeg -q:v (default 8 on demand, 7 otherwise)
 	FrameTimeout  time.Duration // per-frame extraction cap (default 25s)
 	BatchFrames   int           // frames per batch before a pause (default 12)
 	BatchPause    time.Duration // pause between batches (default 4s)
@@ -94,7 +97,7 @@ type ThumbOptions struct {
 type thumbJob struct {
 	cancel       context.CancelFunc
 	canceled     bool
-	pending      *core.TrickplaySource
+	pending      []core.TrickplaySource
 	source       core.TrickplaySource
 	tap          *previewTap
 	tapPublished bool
@@ -108,7 +111,9 @@ type thumbEntry struct {
 	availableUntil time.Duration // latest playback position reported (it moves back on a seek)
 	interval       time.Duration
 	complete       bool
-	dead           bool // generation failed with nothing to show; don't advertise
+	dead           bool // generation failed with nothing to show
+	warned         bool // log give-up once while this release is cached
+	failedSlots    map[time.Duration]bool
 	retryAt        time.Time
 	bytes          int64
 	seq            uint64
@@ -131,6 +136,9 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 	}
 	if o.Quality <= 0 {
 		o.Quality = 7
+		if o.OnDemand {
+			o.Quality = 8
+		}
 	}
 	if o.FrameTimeout <= 0 {
 		o.FrameTimeout = 25 * time.Second
@@ -159,7 +167,7 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Thumbnails{
-		disabled: o.Disabled, demand: o.OnDemand, cacheDir: o.CacheDir, waitForPlayback: o.WaitForPlayback, previewInput: o.PreviewInput, hardware: o.Hardware,
+		disabled: o.Disabled, demand: o.OnDemand, cacheDir: o.CacheDir, waitForPlayback: o.WaitForPlayback, previewInput: o.PreviewInput, indexedPreviewInput: o.IndexedPreviewInput, hardware: o.Hardware,
 		runner: o.Runner, ffmpeg: o.FFmpeg, log: o.Logger.With("component", "trickplay"),
 		interval: o.Interval, width: o.Width, quality: o.Quality,
 		frameTimeout: o.FrameTimeout, batchFrames: o.BatchFrames, batchPause: o.BatchPause,
@@ -200,9 +208,29 @@ func (t *Thumbnails) PreviewWidth() int {
 	return t.width
 }
 
+// SetFFmpeg updates the FFmpeg executable used for future thumbnail and seek
+// preview extraction runs.
+func (t *Thumbnails) SetFFmpeg(path string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.ffmpeg = path
+	t.mu.Unlock()
+}
+
+func (t *Thumbnails) ffmpegPath() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ffmpeg
+}
+
 // EnsureTrickplay implements core.TrickplayProvider.
 func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource) {
-	if src.ReleaseID == "" || src.InputURL == "" || t.ffmpeg == "" || (len(src.Info.Streams) > 0 && src.Info.Video() == nil) {
+	if src.ReleaseID == "" || src.InputURL == "" || t.ffmpegPath() == "" || (len(src.Info.Streams) > 0 && src.Info.Video() == nil) {
 		return
 	}
 	t.mu.Lock()
@@ -219,19 +247,28 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 	if src.AvailableUntil > 0 {
 		e.availableUntil = src.AvailableUntil
 	}
+	fastSeek := t.demand && src.Request.EarlyFrame
+	if t.demand && !fastSeek && t.trickplayFailedLocked(e, src.Request) {
+		t.mu.Unlock()
+		return
+	}
 	if job := t.running[src.ReleaseID]; job != nil {
-		if job.canceled || t.demand {
-			next := src
-			job.pending = &next
+		if t.demand {
+			job.enqueuePreview(src, t.interval)
+		} else if job.canceled {
+			job.pending = []core.TrickplaySource{src}
 		}
 		t.mu.Unlock()
 		return
 	}
-	if (!t.demand && e.complete) || time.Now().Before(e.retryAt) {
+	if !fastSeek && ((!t.demand && e.complete) || time.Now().Before(e.retryAt)) {
 		t.mu.Unlock()
 		return
 	}
 	e.dead = false
+	if fastSeek {
+		e.retryAt = time.Time{}
+	}
 	jobCtx, cancel := context.WithCancel(t.ctx)
 	t.running[src.ReleaseID] = &thumbJob{cancel: cancel, source: src}
 	t.evictLocked(src.ReleaseID)
@@ -244,12 +281,51 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 // this after the last viewer session for that release ends.
 func (t *Thumbnails) CancelTrickplay(releaseID string) {
 	t.mu.Lock()
+	if e := t.entries[releaseID]; t.demand && e != nil {
+		e.failedSlots = nil
+		// A new playback may have a readable source. An HTTP retry during
+		// the same playback cannot restart a failed job.
+		e.dead = false
+		e.retryAt = time.Time{}
+	}
 	if job := t.running[releaseID]; job != nil {
 		job.canceled = true
 		job.pending = nil
 		job.cancel()
 	}
 	t.mu.Unlock()
+}
+
+func (t *Thumbnails) TrickplayFailed(releaseID string, request *core.TrickplayRequest) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.trickplayFailedLocked(t.entries[releaseID], request)
+}
+
+func (t *Thumbnails) trickplayFailedLocked(e *thumbEntry, request *core.TrickplayRequest) bool {
+	if e == nil || e.dead || request == nil || len(e.failedSlots) == 0 {
+		return e != nil && e.dead
+	}
+	if request.Coarse {
+		// A full index needs every coarse frame.
+		for at := range e.failedSlots {
+			if at%core.TrickplayCoarseInterval == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	// The caller has already checked for usable images. Retry only if
+	// this window has failed slots and still has some work left.
+	failed := false
+	for _, at := range t.previewSlots(e.duration, *request) {
+		if e.failedSlots[at] {
+			failed = true
+		} else if len(e.frames[at]) == 0 {
+			return false
+		}
+	}
+	return failed
 }
 
 // TrickplayAvailable implements core.TrickplayProvider.
@@ -264,7 +340,7 @@ func (t *Thumbnails) TrickplayAvailable(releaseID string) bool {
 func (t *Thumbnails) TrickplayBIF(releaseID string) ([]byte, bool) {
 	t.mu.Lock()
 	e, ok := t.entries[releaseID]
-	if t.disabled || !ok {
+	if t.disabled || !ok || e.dead {
 		t.mu.Unlock()
 		return nil, false
 	}
@@ -297,7 +373,7 @@ func (t *Thumbnails) TrickplayFrame(releaseID string, at time.Duration) ([]byte,
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, ok := t.entries[releaseID]
-	if t.disabled || !ok {
+	if t.disabled || !ok || e.dead {
 		return nil, false
 	}
 	t.touchLocked(e)
@@ -342,7 +418,9 @@ func (t *Thumbnails) SetTrickplayFallback(releaseID string, jpeg []byte) {
 	e.bytes -= int64(len(e.fallback))
 	e.fallback = append([]byte(nil), jpeg...)
 	e.bytes += int64(len(jpeg))
-	e.dead = false
+	if !t.demand {
+		e.dead = false
+	}
 	t.bumpRevisionLocked(e)
 	t.evictLocked(releaseID)
 }
@@ -381,7 +459,7 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 	}
 	sample := e.sampleJPEGLocked()
 	if len(sample) == 0 {
-		return core.TrickplaySheetSnapshot{}, false
+		return core.TrickplaySheetSnapshot{State: core.TrickplayState{Generating: t.running[releaseID] != nil}}, false
 	}
 	t.touchLocked(e)
 	cells := make([][]byte, slotCount)
@@ -406,6 +484,17 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 			drawn = true
 		}
 	}
+	var nearest []byte
+	if t.demand && !drawn {
+		middle := time.Duration(startSlot+slotCount/2) * t.interval
+		var closest time.Duration
+		for at, frame := range e.frames {
+			if len(frame) > 0 && (len(nearest) == 0 || (at-middle).Abs() < (closest-middle).Abs() ||
+				(at-middle).Abs() == (closest-middle).Abs() && at < closest) {
+				nearest, closest = frame, at
+			}
+		}
+	}
 	return core.TrickplaySheetSnapshot{
 		State: core.TrickplayState{
 			SampleJPEG:    sample,
@@ -413,9 +502,10 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 			Revision:      e.revision,
 			Generating:    t.running[releaseID] != nil,
 		},
-		Cells:    cells,
-		Fallback: fallback,
-		Drawn:    drawn,
+		NearestJPEG: nearest,
+		Cells:       cells,
+		Fallback:    fallback,
+		Drawn:       drawn,
 	}, true
 }
 
@@ -680,7 +770,7 @@ func (t *Thumbnails) extractFrame(ctx context.Context, input string, at time.Dur
 	defer cancel()
 	var stdout, stderr bytes.Buffer
 	err := t.runner.Run(ctx, Command{
-		Path:   t.ffmpeg,
+		Path:   t.ffmpegPath(),
 		Args:   thumbArgs(input, at, t.width, t.quality),
 		Stdout: &stdout,
 		Stderr: &stderr,
@@ -713,10 +803,10 @@ func (t *Thumbnails) generate(ctx context.Context, src core.TrickplaySource) {
 		// Restart only after the canceled extraction has exited. Keep the waitgroup
 		// reservation across the handoff so Close cannot return before the restart.
 		entry := t.entries[src.ReleaseID]
-		if job.pending != nil && !t.closed && !t.disabled && (entry == nil || !time.Now().Before(entry.retryAt)) {
-			next := *job.pending
+		if len(job.pending) > 0 && !t.closed && !t.disabled && (entry == nil || (!entry.dead && !time.Now().Before(entry.retryAt))) {
+			next := job.pending[0]
 			jobCtx, cancel := context.WithCancel(t.ctx)
-			t.running[src.ReleaseID] = &thumbJob{cancel: cancel, source: next}
+			t.running[src.ReleaseID] = &thumbJob{cancel: cancel, source: next, pending: job.pending[1:]}
 			t.wg.Add(1)
 			go t.generate(jobCtx, next)
 		}
@@ -884,7 +974,16 @@ func (t *Thumbnails) finish(releaseID string, complete bool, why string) {
 	}
 	e.retryAt = time.Now().Add(t.retryBackoff)
 	if len(e.frames) == 0 && len(e.fallback) == 0 {
-		e.dead = true
+		t.markPreviewFailedLocked(releaseID, e, why)
+		return
 	}
 	t.log.Debug("thumbnail generation paused", "release", releaseID, "why", why, "frames", len(e.frames))
+}
+
+func (t *Thumbnails) markPreviewFailedLocked(releaseID string, e *thumbEntry, why string) {
+	e.dead = true
+	if !e.warned {
+		e.warned = true
+		t.log.Warn("Could not make seek previews for this release", "release", releaseID, "reason", why)
+	}
 }

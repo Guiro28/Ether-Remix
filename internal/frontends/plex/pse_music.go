@@ -68,7 +68,7 @@ func (s *Server) pseMusic(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		env := frontend.PSEMusicPlex{Write: s.write, Start: pr.Start, Size: pr.Size, HasPage: pr.HasPage}
+		env := frontend.PSEMusicPlex{JSON: pr.Format == model.JSON, Write: s.write, Start: pr.Start, Size: pr.Size, HasPage: pr.HasPage}
 		if !m.ServePlex(w, r, pr.User.ID, env) {
 			next.ServeHTTP(w, r)
 		}

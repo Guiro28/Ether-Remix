@@ -53,6 +53,9 @@ func defaultSources(lib core.Library) []string {
 	if lib.Source == core.LibraryCollection {
 		return []string{"collection:" + strconv.FormatInt(lib.CollectionID, 10)}
 	}
+	if lib.Source == core.LibraryLocalFolders {
+		return []string{core.LocalCatalogueSource(lib.ID)}
+	}
 	if len(lib.Sources) > 0 {
 		return lib.Sources
 	}
@@ -129,7 +132,7 @@ func (s *Service) SetMetadataSource(ctx context.Context, id core.LibraryID, sour
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
 	}
-	s.gen.Add(1)
+	s.changed()
 	if debuggate.Enabled(ctx, s.log) {
 		s.log.DebugContext(ctx, "libraries: updated metadata source", "library_id", id, "configured", source != "")
 	}

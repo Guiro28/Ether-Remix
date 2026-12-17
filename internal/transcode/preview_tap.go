@@ -32,7 +32,7 @@ func (m *Manager) appendPreviewTap(spec runSpec, args []string, sequence int) ([
 		return args, nil
 	}
 	video := spec.Info.Video()
-	if video == nil {
+	if video == nil || keepsHDR(video) && !spec.Features.hasFilter("lut3d") {
 		return args, nil
 	}
 	at := (spec.Start + t.interval - 1) / t.interval * t.interval
@@ -43,7 +43,12 @@ func (m *Manager) appendPreviewTap(spec runSpec, args []string, sequence int) ([
 	if tap == nil {
 		return args, nil
 	}
-	filter := "select='gte(t," + strconv.FormatFloat((at-spec.Start).Seconds(), 'f', 6, 64) + ")'," + previewScale(t.width)
+	picture, err := previewPictureFilter(t.width, video, tap.path+".cube")
+	if err != nil {
+		tap.finish(nil)
+		return args, nil
+	}
+	filter := "select='gte(t," + strconv.FormatFloat((at-spec.Start).Seconds(), 'f', 6, 64) + ")'," + picture
 	args = append(args, "-map", inputStream(spec, video), "-vf", filter,
 		"-c:v", "mjpeg", "-q:v", strconv.Itoa(t.quality), "-threads", "1", "-frames:v", "1",
 		"-fps_mode", "passthrough", "-f", "image2", "-update", "1", "-atomic_writing", "1", tap.path)
@@ -95,6 +100,7 @@ func (p *previewTap) collect(exited bool) bool {
 }
 
 func (p *previewTap) finish(raw []byte) {
+	_ = os.Remove(p.path + ".cube")
 	if raw != nil {
 		_ = os.Remove(p.path)
 	}
@@ -110,7 +116,8 @@ func (p *previewTap) finish(raw []byte) {
 	p.job.tap = nil
 	if valid && !t.disabled && !p.job.canceled && t.running[p.source] == p.job {
 		entry := t.entries[p.source]
-		if len(entry.frames[p.at]) == 0 {
+		if !entry.dead && len(entry.frames[p.at]) == 0 {
+			delete(entry.failedSlots, p.at)
 			entry.frames[p.at] = raw
 			entry.bytes += int64(len(raw))
 			t.bumpRevisionLocked(entry)

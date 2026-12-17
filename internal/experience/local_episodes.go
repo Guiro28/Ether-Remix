@@ -65,7 +65,7 @@ func (s *Service) localEpisodesMany(ctx context.Context, viewer *core.Viewer, ke
 				continue
 			}
 			section, ok := vis.SectionFor(title.Type)
-			if ok && SectionAllowed(v, section) && vis.Playable(ctx, v, &title) {
+			if (ok && SectionAllowed(v, section) || vis.CustomLibraryAllowed(ctx, v, &title)) && vis.Playable(ctx, v, &title) {
 				candidates = append(candidates, title)
 			}
 		}

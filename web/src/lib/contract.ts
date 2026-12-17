@@ -11,6 +11,11 @@ export interface TitleCard {
   manualType?: "movie" | "other" | "show" | "episode" | "season";
   key: string;
   type: MediaKind;
+  contentKind?: PluginCollectionKind;
+  mediaClass?: string;
+  kindLabel?: string;
+  itemRef?: string;
+  tmdbId?: number;
   title: string;
   year?: number;
   summary?: string;
@@ -35,7 +40,6 @@ export interface ShowOrderCard extends TitleCard {
 
 export interface TitleDetail extends TitleCard {
   episodeOrder?: EpisodeOrderDetails;
-  tmdbId?: number;
   imdbId?: string;
   cast?: { id: number; name: string; role?: string; image?: string }[];
   directors?: { id: number; name: string; image?: string }[];
@@ -102,7 +106,8 @@ const RULE_FIELDS = [
   "inProgress",
   "addedAt",
 ] as const;
-export type RuleField = (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer";
+export type RuleField =
+  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library" | "tag";
 
 const RULE_OPS = [
   "is",
@@ -189,6 +194,11 @@ export type Refresh = "live" | "hourly" | "daily" | "weekly" | `${number}h`; // 
 export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
 export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
 
+export type PluginCollectionKind = `plugin:${string}:${string}`;
+
+export type CollectionOrder =
+  "existing" | "alphabetical" | "newest" | "updated" | "size" | "custom";
+
 export interface CollectionSpec {
   enabled?: boolean;
   rssHome?: boolean;
@@ -196,6 +206,9 @@ export interface CollectionSpec {
   users?: number[] | "all";
   navigationGroup?: "studios" | "services" | "genres" | `services-${string}`;
   navigationOrder?: number;
+  watchOrder?: boolean;
+  sortTitle?: string;
+  favorite?: boolean;
   updates?: "viewer" | "live";
   rowPluginId?: string;
   rowPluginName?: string;
@@ -207,7 +220,8 @@ export interface CollectionSpec {
   id?: string;
   name: string;
   description?: string;
-  mediaType: "movie" | "show" | "mixed";
+  mediaType: "movie" | "show" | "mixed" | PluginCollectionKind;
+  contentScope?: string[];
   sources: Source[];
   match: "all" | "any";
   rules: Rule[];
@@ -396,6 +410,7 @@ export interface CollectionUse {
 
 export interface CollectionUsage {
   uses: CollectionUse[];
+  pickedOn?: string[];
 }
 
 export interface CollectionPreview {
@@ -404,6 +419,7 @@ export interface CollectionPreview {
   items: TitleCard[];
   warnings: string[];
   tookMs: number;
+  buildItems?: TitleCard[];
   popularityRange?: { low: number; high: number };
 }
 
@@ -546,7 +562,6 @@ export interface TasteProfile {
   overrides: TasteOverride[];
 }
 
-export type Device = "tv" | "mobile" | "web" | "desktop";
 export type Daypart = "morning" | "afternoon" | "evening" | "late";
 
 interface RankerFeature {

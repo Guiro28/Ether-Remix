@@ -26,9 +26,9 @@ func (a *App) mountPSEMusic(mux *http.ServeMux) {
 	// Account and priority changes must invalidate music links as well.
 	a.cfg.Subscribe(func(config.Config) { rt.reloadMusic(a) })
 	a.startPSEPlaylists(rt)
-	a.background.start(rt.scrobbler(a).Run)
-	a.background.start(rt.statistics.Run)
-	a.background.start(func(ctx context.Context) { rt.addons.Run(ctx, func() bool { return rt.music.Load() != nil }) })
+	a.background.Start(rt.scrobbler(a).Run)
+	a.background.Start(rt.statistics.Run)
+	a.background.Start(func(ctx context.Context) { rt.addons.Run(ctx, func() bool { return rt.music.Load() != nil }) })
 	mux.Handle("/rest/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		srv := rt.music.Load()
 		if srv == nil {
@@ -62,6 +62,10 @@ func (a *App) newPSEMusic(cfg music.Settings) *music.Server {
 	}
 	a.ownedMedia()
 	rt := pseRuntimeOf(a)
+	var artistARL string
+	if cfg.OpenDeezer {
+		artistARL = cfg.OpenDeezerARL
+	}
 	return music.NewServer(music.Options{
 		Source:    &music.OwnedSource{Remote: cfg.NewSource(a.newPSEMusicDebrid()), DB: a.db, Local: rt.local, IB: rt.ib, Account: a.ibAccount},
 		Library:   music.NewLibrary(a.db),
@@ -72,7 +76,15 @@ func (a *App) newPSEMusic(cfg music.Settings) *music.Server {
 		},
 		TokenAuth: a.pseMusicTokenAuth,
 		Quality:   cfg.Quality,
+		LossyOnly: cfg.LossyOnly(),
 		Logger:    a.log.With("component", "pse-music"),
+		ArtistARL: artistARL,
+		ArtistLanguage: func() string {
+			if a.cfg == nil {
+				return ""
+			}
+			return a.cfg.Read().Catalog.Language
+		},
 	})
 }
 
@@ -82,7 +94,7 @@ func (a *App) newPSEMusic(cfg music.Settings) *music.Server {
 func (a *App) startPSEPlaylists(rt *pseRuntime) {
 	sync := rt.playlistSync(a)
 	flows := &music.PlaylistAPI{Sync: sync, Viewers: a.pseViewers, Spotify: &music.SpotifyPlaylists{Store: sync.Store, Sealer: a.cfg}}
-	a.background.start(func(ctx context.Context) {
+	a.background.Start(func(ctx context.Context) {
 		wait := time.Minute // laisse le démarrage se terminer
 		for {
 			select {

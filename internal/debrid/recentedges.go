@@ -399,7 +399,7 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			pctx, cancel := context.WithTimeout(ctx, edgeProbeBudget)
 			pctx = egress.WithStreamSource(pctx, p.Provider, "")
 			wireOff, _, wireSize := p.wireRange(off, off)
-			verdict := f.e.probeLink(pctx, u, wireOff, wireSize)
+			verdict := f.e.probeLink(f.e.providerMediaContext(pctx, p.Provider, u), u, wireOff, wireSize)
 			timedOut := pctx.Err() != nil && ctx.Err() == nil
 			cancel()
 			f.mu.Lock()

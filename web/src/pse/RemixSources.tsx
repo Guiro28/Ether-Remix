@@ -1,3 +1,4 @@
+import { ReleaseHealthSection } from "../pages/sources/ReleaseHealthSettings";
 import { AudiobookTTS } from "./AudiobookTTS";
 import { AudiobookSourceGuide } from "./audiobook/SourceGuide";
 import { BookAcquisition } from "./BookAcquisition";
@@ -11,7 +12,9 @@ import { Badge, Button } from "@braedonsaunders/appkit-ui";
 import { useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { getLocale } from "../i18n";
-import { IndexerList } from "../pages/sources/Indexers";
+import { ProviderImportDrawer } from "../pages/sources/ProviderImport";
+import { useAppOptional } from "../app-context";
+import { AddonStreamsSection, IndexerList } from "../pages/sources/Indexers";
 import { DebridSources } from "../pages/sources/Debrid";
 import { UsenetProviders } from "../pages/sources/Usenet";
 import { IPTVProviders } from "../pages/sources/IPTV";
@@ -84,6 +87,9 @@ export function RemixSources({
   ftp?: ReactNode;
   alko?: ReactNode;
 }) {
+  const app = useAppOptional();
+  const [providerImport, setProviderImport] = useState(false);
+  const [providerVersion, setProviderVersion] = useState(0);
   const [params, setParams] = useSearchParams();
   const raw = params.get("source");
   const category = CATEGORIES.find(([id]) => id === raw)?.[0] ?? "stremio";
@@ -154,6 +160,21 @@ export function RemixSources({
         </div>
       )}
       <Button onClick={() => setGallery(true)}>{L("Ajouter une source", "Add a source")}</Button>
+      {(category === "debrid" || category === "usenet") && (
+        <Button variant="outline" onClick={() => setProviderImport(true)}>
+          {L("Importer des fournisseurs", "Import providers")}
+        </Button>
+      )}
+      {providerImport && (
+        <ProviderImportDrawer
+          open
+          onClose={() => setProviderImport(false)}
+          onImported={() => {
+            setProviderVersion((v) => v + 1);
+            void app?.refreshDashboard();
+          }}
+        />
+      )}
       <nav
         role="tablist"
         className="flex flex-wrap gap-x-6 gap-y-3"
@@ -253,6 +274,7 @@ export function RemixSources({
                 }}
               />
             </div>
+            {!simple && <AddonStreamsSection />}
             {simple ? null : (
               <CollapsibleBlock title="Seedstrem" id="seedstrem-integration">
                 <div className="space-y-4 p-4 text-sm">
@@ -264,8 +286,8 @@ export function RemixSources({
                   </p>
                   <p className="text-fg-muted">
                     {L(
-                      "Ajoutez le manifeste de votre instance, accessible depuis Remix. Une fois enregistrée, elle apparaît dans « Modules Stremio » ci-dessus, où vous pouvez la modifier. La recherche ne lance pas de téléchargement ; l’ouverture du flux peut en lancer un. Les liens Seedstrem ne sont ouverts qu’à la lecture, jamais pour les diagnostics ou contrôles de disponibilité. L’option « Source de dernier recours à la lecture » garde les recherches et l’indexation actives.",
-                      "Add your instance’s manifest, reachable from Remix. Once saved, it appears in “Stremio addons” above, where you can edit it. Searching does not start downloads; opening a stream can. Seedstrem links open only for playback, never for diagnostics or availability checks. The “Last-resort playback source” option keeps search and indexing enabled.",
+                      "Ajoutez le manifeste de votre instance, accessible depuis Remix. Une fois enregistrée, elle apparaît dans « Modules Stremio » ci-dessus, où vous pouvez la modifier. La recherche ne lance pas de téléchargement ; l’ouverture du flux peut en lancer un. Les liens Seedstrem ne sont ouverts qu’à la lecture, sauf si vous autorisez explicitement leur ouverture pour vérifier la disponibilité. L’option « Source de dernier recours à la lecture » garde les recherches et l’indexation actives.",
+                      "Add your instance’s manifest, reachable from Remix. Once saved, it appears in “Stremio addons” above, where you can edit it. Searching does not start downloads; opening a stream can. Seedstrem links open for playback, or for availability checks if explicitly enabled. The “Last-resort playback source” option keeps search and indexing enabled.",
                     )}
                   </p>
                   <div className="flex flex-wrap items-center gap-4">
@@ -352,13 +374,21 @@ export function RemixSources({
         ) : null}
         {category === "debrid" ? (
           <CollapsibleBlock title="Debrid">
-            <DebridSources addKind={debridAdd} />
+            <DebridSources addKind={debridAdd} importVersion={providerVersion} />
           </CollapsibleBlock>
         ) : null}
         {category === "usenet" ? (
-          <CollapsibleBlock title="Usenet">
-            <UsenetProviders addNonce={usenetAdd} />
-          </CollapsibleBlock>
+          <>
+            <CollapsibleBlock title="Usenet" open={params.get("section") !== "release-health"}>
+              <UsenetProviders addNonce={usenetAdd} importVersion={providerVersion} />
+            </CollapsibleBlock>
+            <CollapsibleBlock
+              title={L("État des publications", "Release health")}
+              open={params.get("section") === "release-health"}
+            >
+              <ReleaseHealthSection part="hub" />
+            </CollapsibleBlock>
+          </>
         ) : null}
         {category === "iptv" ? (
           <CollapsibleBlock title="IPTV">

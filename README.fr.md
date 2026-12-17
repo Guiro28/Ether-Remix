@@ -1,16 +1,26 @@
 # Ether-Remix — Documentation française
 
-**Radio Internet et Sonic** : stations par spectateur et extension OpenSubsonic via AudioMuse pour les morceaux locaux analysés. [Configuration et limites](docs/pse/SUBSONIC-RADIO-SONIC.fr.md).
+Le [README principal](README.md) présente Ether-Remix, ses fonctionnalités et ses différences avec [Ether](https://github.com/braedonsaunders/ether).
 
-**Libnup** : [configuration et visuels](docs/pse/LIBNUP.fr.md). Prowlarr, Jackett et NZBHydra2 restent les sources des `.torrent` et `.nzb`, récupérés par Remix puis envoyés à Libnup. Le panneau du compte est réservé au propriétaire.
+## Démarrer
 
-**SubSense** : dans Lecture > Sous-titres, ajoutez le manifeste personnel de [l’instance publique](https://subsense.nepiraw.com/) ou de votre [serveur auto-hébergé](https://github.com/NepiRaw/Stremio-SubSense). Recherche de sous-titres existants pour films et séries, sans création ni traduction ; SubMaker reste indépendant. [Configuration](docs/pse/SUBSENSE.fr.md).
+- [Installer Ether-Remix](README.md#demarrer)
+- [Sauvegarder ses données, mettre à jour Remix ou migrer depuis Ether](README.md#mise-a-jour)
+- [Consulter le journal des modifications](CHANGELOG.md)
 
+## Utiliser le serveur
 
-Le [README principal en français](README.md) présente les fonctionnalités, l’installation et tous les guides.
+- [Bibliothèques locales, collections, profils et reprise de lecture](README.md#fonctionnalites)
+- [Applications compatibles, dont Plex, Vela et Nuvio](README.md#applications)
+- [Captures de la console et des lecteurs](README.md#captures)
 
-[Voir les captures réelles](README.md#en-images) · [Découvrir les fonctionnalités](README.md#ce-que-vous-pouvez-faire).
+## Configurer les services
 
-[English documentation](README.en.md).
+- [Comprendre les numéros d’épisode et les années dans les noms de fichiers Alkodiques](docs/pse/ALKODIQUES.fr.md#rapprochement-et-réévaluation)
+- [Importer les fiches Alkodiques et vérifier les homonymes](docs/pse/ALKODIQUES.fr.md#import)
+- [Plexamp et ses limites](docs/pse/MUSIC-FLOWS.fr.md#plexamp) · [Radio Internet et Sonic avec AudioMuse](docs/pse/SUBSONIC-RADIO-SONIC.fr.md)
+- [Libnup avec Prowlarr, Jackett ou NZBHydra2](docs/pse/LIBNUP.fr.md)
+- [SubSense pour les sous-titres existants](docs/pse/SUBSENSE.fr.md) ([instance publique](https://subsense.nepiraw.com/) ou [auto-hébergement](https://github.com/NepiRaw/Stremio-SubSense)) · [SubMaker pour la traduction](docs/pse/SUBMAKER.fr.md)
+- [Configurer Hydranos](docs/pse/TORRENT.fr.md) · [Projet officiel](https://github.com/Kheopsian/Hydranos) · [Fork Aerya](https://github.com/Aerya/Hydranos)
 
-**Hydranos** est proposé dans Sources > Clients BitTorrent, avec clé d’API ou identifiants administrateur. [Projet officiel](https://github.com/Kheopsian/Hydranos) · [Fork Aerya](https://github.com/Aerya/Hydranos) : client spoofing par moteur et passerelle vers des Gluetun existants par moteur (plusieurs VPN ou moteurs en direct). Le projet officiel possède déjà des fonctions VPN par moteur. [Configuration](docs/pse/TORRENT.fr.md).
+[Tous les guides](README.md#documentation) · [English documentation](README.en.md)

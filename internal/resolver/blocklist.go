@@ -113,6 +113,8 @@ func (s *Service) Block(ctx context.Context, req BlockRequest, reason string) (B
 	if req.ReleaseID == "" {
 		return BlockEntry{}, fmt.Errorf("resolver: empty release id")
 	}
+	s.con.pinActions.Lock()
+	defer s.con.pinActions.Unlock()
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "blocked by owner"
@@ -133,6 +135,11 @@ func (s *Service) Block(ctx context.Context, req BlockRequest, reason string) (B
 		if !ok {
 			rel = core.Release{ID: req.ReleaseID, Name: req.Name, Indexer: req.Indexer}
 		}
+		if pin, ok := s.PinFor(req.TitleKey); ok && (pin.Release.ID == rel.ID || (pin.Release.EffectiveContentID() != "" && pin.Release.EffectiveContentID() == rel.EffectiveContentID())) {
+			if _, err := s.Unpin(ctx, req.TitleKey); err != nil {
+				return BlockEntry{}, err
+			}
+		}
 		if err := s.RejectRelease(ctx, req.TitleKey, rel); err != nil {
 			return BlockEntry{}, err
 		}
@@ -145,7 +152,6 @@ func (s *Service) Block(ctx context.Context, req BlockRequest, reason string) (B
 	s.markBadContentLocked(contentKeys, mark)
 	s.mu.Unlock()
 	s.forgetVerifiedWithContent(ctx, req.ReleaseID, contentKeys...)
-	s.notePinsBlocked(ctx, req.ReleaseID, reason)
 	e := s.blockEntryFor(req.ReleaseID, reason, true)
 	if e.ContentID == "" {
 		e.ContentID = preferredContentKey(contentKeys)
@@ -193,14 +199,28 @@ func (s *Service) blockEntry(ctx context.Context, id string) (BlockEntry, error)
 // the title's availability cool-off is cleared too. It returns the
 // removed entry, or core.ErrNotFound.
 func (s *Service) Unblock(ctx context.Context, releaseID string) (BlockEntry, error) {
-	if err := s.forgetRejection(ctx, releaseID); err != nil {
-		return BlockEntry{}, err
+	return s.unblock(ctx, releaseID, nil, 0)
+}
+
+func (s *Service) unblock(ctx context.Context, releaseID string, contentKeys []string, titleKey core.RatingKey) (BlockEntry, error) {
+	if titleKey == 0 {
+		if err := s.forgetRejection(ctx, releaseID); err != nil {
+			return BlockEntry{}, err
+		}
 	}
-	contentKeys := s.idContentKeysDB(ctx, releaseID)
+	for _, k := range s.idContentKeysDB(ctx, releaseID) {
+		contentKeys = appendUniqueKey(contentKeys, k)
+	}
+	s.con.mu.Lock()
+	memEntry := s.con.blocks[releaseID]
+	s.con.mu.Unlock()
+	keepOtherTitle := titleKey != 0 && memEntry.Manual && memEntry.TitleKey != 0 && memEntry.TitleKey != titleKey
 	s.mu.Lock()
 	mark, had := s.bad[releaseID]
 	reason := mark.reason
-	delete(s.bad, releaseID)
+	if !keepOtherTitle {
+		delete(s.bad, releaseID)
+	}
 	for _, k := range contentKeys {
 		delete(s.badContent, k)
 	}
@@ -208,14 +228,24 @@ func (s *Service) Unblock(ctx context.Context, releaseID string) (BlockEntry, er
 	s.con.mu.Lock()
 	delete(s.con.checks, releaseID)
 	e, inMem := s.con.blocks[releaseID]
-	delete(s.con.blocks, releaseID)
+	if keepOtherTitle {
+		e, inMem, had = BlockEntry{}, false, false
+	} else {
+		delete(s.con.blocks, releaseID)
+	}
 	if e.ContentID != "" {
 		contentKeys = appendUniqueKey(contentKeys, e.ContentID)
 	}
 	s.con.mu.Unlock()
 	if s.db != nil {
-		// One statement: delete and report the row.
-		row := s.db.QueryRowContext(ctx, `DELETE FROM resolver_bad WHERE release_id=? RETURNING `+blockColumns, releaseID)
+		// Explicit blocks for another title stay in force for that title.
+		where := ""
+		var scoped []any
+		if titleKey != 0 {
+			where = " AND (manual=0 OR rating_key=0 OR rating_key=?)"
+			scoped = []any{int64(titleKey)}
+		}
+		row := s.db.QueryRowContext(ctx, `DELETE FROM resolver_bad WHERE release_id=?`+where+` RETURNING `+blockColumns, append([]any{releaseID}, scoped...)...)
 		got, err := scanBlock(row)
 		switch {
 		case err == nil:
@@ -226,21 +256,38 @@ func (s *Service) Unblock(ctx context.Context, releaseID string) (BlockEntry, er
 			s.notify("bad:" + releaseID)
 		case !errors.Is(err, sql.ErrNoRows):
 			return BlockEntry{}, err
+		case titleKey != 0:
+			if mark.manual {
+				e, inMem, had = BlockEntry{}, false, false
+				defer s.reloadBad(ctx, releaseID)
+			}
 		}
 		for _, k := range contentKeys {
 			if k == "" {
 				continue
 			}
-			rows, derr := s.db.QueryContext(ctx, `DELETE FROM resolver_bad WHERE content_id=? RETURNING release_id`, k)
-			if derr == nil {
+			rows, derr := s.db.QueryContext(ctx, `DELETE FROM resolver_bad WHERE content_id=?`+where+` RETURNING release_id, manual`, append([]any{k}, scoped...)...)
+			if derr != nil {
+				return BlockEntry{}, derr
+			}
+			{
 				var otherIDs []string
 				for rows.Next() {
 					var oid string
-					if rows.Scan(&oid) == nil && oid != "" {
-						otherIDs = append(otherIDs, oid)
+					var manual int
+					if err := rows.Scan(&oid, &manual); err != nil {
+						rows.Close()
+						return BlockEntry{}, err
+					}
+					otherIDs = append(otherIDs, oid)
+					if manual != 0 {
+						e.Source, inMem = BlockOwner, true
 					}
 				}
 				rows.Close()
+				if err := rows.Err(); err != nil {
+					return BlockEntry{}, err
+				}
 				if len(otherIDs) > 0 {
 					s.mu.Lock()
 					for _, oid := range otherIDs {
@@ -269,6 +316,9 @@ func (s *Service) Unblock(ctx context.Context, releaseID string) (BlockEntry, er
 			return BlockEntry{}, core.ErrNotFound
 		}
 		e = BlockEntry{ReleaseID: releaseID, Reason: reason, Source: BlockAuto}
+		if mark.manual {
+			e.Source = BlockOwner
+		}
 	}
 	if e.TitleKey != 0 {
 		if err := s.forgetAvailability(ctx, e.TitleKey); err != nil {
@@ -325,8 +375,9 @@ func (s *Service) Blocklist(ctx context.Context, f BlockFilter) ([]BlockEntry, i
 		args = append(args, f.Source)
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
+		d := store.DialectOf(s.db)
 		pat := likePattern(q)
-		where = append(where, `(LOWER(name) LIKE ? ESCAPE '\' OR LOWER(title_name) LIKE ? ESCAPE '\' OR LOWER(release_id) LIKE ? ESCAPE '\')`)
+		where = append(where, `(`+store.FoldLikeSQL(d, "name", pat)+` OR `+store.FoldLikeSQL(d, "title_name", pat)+` OR `+store.FoldLikeSQL(d, "release_id", pat)+`)`)
 		args = append(args, pat, pat, pat)
 	}
 	cond := ""
@@ -463,37 +514,54 @@ func (s *Service) ReleasesBlocked(ctx context.Context, ids []string) (map[string
 	var pending []any
 	contentToIDs := map[string][]string{}
 	var pendingContent []any
-	seenContent := map[string]bool{}
-	seen := make(map[string]bool, len(ids))
+	addContent := func(id, key string) {
+		if key == "" {
+			return
+		}
+		if len(contentToIDs[key]) == 0 {
+			pendingContent = append(pendingContent, key)
+		}
+		contentToIDs[key] = append(contentToIDs[key], id)
+	}
 	for _, id := range ids {
-		if id == "" || seen[id] {
+		if _, seen := out[id]; id == "" || seen {
 			continue
 		}
-		seen[id] = true
-		if s.isBad(id) {
-			out[id] = true
-			continue
-		}
-		out[id] = false
-		if s.db != nil {
+		out[id] = s.isBad(id)
+		if !out[id] && s.db != nil {
 			pending = append(pending, id)
-			for _, k := range s.idContentKeys(id) {
-				if k == "" {
-					continue
-				}
-				contentToIDs[k] = append(contentToIDs[k], id)
-				if !seenContent[k] {
-					seenContent[k] = true
-					pendingContent = append(pendingContent, k)
-				}
+			for _, key := range s.idContentKeys(id) {
+				addContent(id, key)
 			}
 		}
 	}
-	if len(pending) == 0 || s.db == nil {
+	if len(pending) == 0 {
 		return out, nil
 	}
 	now := s.now()
 	const batch = 500
+	// A link can exist only in storage, for example after restart or when
+	// another node learned it. Keep the same coverage as ReleaseBlocked.
+	for chunk := range store.Chunks(pending, batch) {
+		rows, err := s.db.QueryContext(ctx, `SELECT release_id, content_id, prefetch_id FROM resolver_content_links WHERE release_id IN (`+store.Placeholders(len(chunk))+`)`, chunk...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, content, prefetch string
+			if err := rows.Scan(&id, &content, &prefetch); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			addContent(id, content)
+			addContent(id, prefetch)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
 	for chunk := range store.Chunks(pending, batch) {
 		rows, err := s.db.QueryContext(ctx, `SELECT release_id, manual, created_at, updated_at FROM resolver_bad WHERE release_id IN (`+store.Placeholders(len(chunk))+`)`, chunk...)
 		if err != nil {
@@ -523,7 +591,14 @@ func (s *Service) ReleasesBlocked(ctx context.Context, ids []string) (map[string
 		}
 	}
 	for chunk := range store.Chunks(pendingContent, batch) {
-		rows, err := s.db.QueryContext(ctx, `SELECT content_id, manual, created_at, updated_at FROM resolver_bad WHERE content_id IN (`+store.Placeholders(len(chunk))+`)`, chunk...)
+		// Use the same top block per content key as the point lookup.
+		values := strings.TrimSuffix(strings.Repeat("(?),", len(chunk)), ",")
+		rows, err := s.db.QueryContext(ctx, `WITH requested(content_id) AS (VALUES `+values+`)
+			SELECT b.content_id, b.manual, b.created_at, b.updated_at
+			FROM requested r JOIN resolver_bad b ON b.release_id = (
+				SELECT release_id FROM resolver_bad WHERE content_id=r.content_id
+				ORDER BY manual DESC, updated_at DESC LIMIT 1
+			)`, chunk...)
 		if err != nil {
 			return nil, err
 		}

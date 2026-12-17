@@ -112,6 +112,9 @@ type Title struct {
 	// (empty for catalogue titles); LibraryID is the owning library, set so
 	// protocols can type and section a plugin item without a re-lookup.
 	KindLevel        string                 `json:"kindLevel,omitempty"`
+	KindLabel        string                 `json:"kindLabel,omitempty"`
+	ContentKind      MediaType              `json:"contentKind,omitempty"`
+	ItemRef          ItemRef                `json:"itemRef,omitempty"`
 	LibraryID        LibraryID              `json:"-"`
 	ItemIndex        int                    `json:"-"`
 	OrderedList      bool                   `json:"-"` // plugin level with explicit ordered membership
@@ -166,6 +169,8 @@ type Title struct {
 	// AbsoluteEpisode counts an episode from the series start across its
 	// regular seasons; 0 when an earlier season's size is unknown (additive).
 	AbsoluteEpisode int `json:"absoluteEpisode,omitempty"`
+	// ShowEpisodeCount is the catalogue total used for absolute search padding.
+	ShowEpisodeCount int `json:"-"`
 
 	Title         string `json:"title"`
 	OriginalTitle string `json:"originalTitle,omitempty"`
@@ -267,6 +272,16 @@ type ShowTrajectory struct {
 // WatchedThreshold is the fraction of a video or audio item that counts as finished.
 const WatchedThreshold = 0.90
 
+// ReachedWatchedThreshold reports whether a playhead completed the item.
+func ReachedWatchedThreshold(offset, duration time.Duration) bool {
+	return duration > 0 && float64(offset) >= WatchedThreshold*float64(duration)
+}
+
+// ContinueFinished also covers imported resume positions beyond the watched threshold.
+func (ws WatchStatus) ContinueFinished() bool {
+	return ws.ViewCount > 0 || ReachedWatchedThreshold(ws.ViewOffset, ws.Duration)
+}
+
 // EpisodeShowKey identifies the series of an episode, including episodes
 // with allocated keys whose ancestry is stored on the title.
 func (t Title) EpisodeShowKey() RatingKey {
@@ -291,17 +306,39 @@ func (t *Title) IsFutureRelease(now time.Time) bool {
 	return !t.Released.IsZero() && t.Released.After(now) && !t.IsReleased(now)
 }
 
+// PinnedReleaseError describes a failure of the owner's chosen source.
+type PinnedReleaseError struct {
+	Release string
+	Reason  string
+	Cause   error
+}
+
+func (e *PinnedReleaseError) Error() string {
+	return fmt.Sprintf("The pinned release %q couldn't be opened: %s", e.Release, e.Reason)
+}
+
+// Unwrap preserves specific failures while keeping ordinary availability
+// classification out of pin errors.
+func (e *PinnedReleaseError) Unwrap() error {
+	if errors.Is(e.Cause, ErrNotAvailable) {
+		return nil
+	}
+	return e.Cause
+}
+
 var (
-	ErrNotFound           = errors.New("not found")
-	ErrNotAvailable       = errors.New("not available yet")      // no acceptable release exists
-	ErrMoreCandidates     = errors.New("more candidates remain") // per-call validation budget hit with untried candidates left
-	ErrVersionUnavailable = errors.New("version unavailable")
-	ErrPreparing          = errors.New("item is still being prepared")
-	ErrJobsBusy           = errors.New("playback preparation jobs are all busy")
-	ErrUnreleased         = errors.New("title has not been released")
-	ErrArticleMissing     = errors.New("article missing on all providers")
-	ErrArticleCorrupt     = errors.New("corrupt article or media data")
-	ErrReleaseRejected    = errors.New("release cannot be streamed")
+	ErrNotFound              = errors.New("not found")
+	ErrNotAvailable          = errors.New("not available yet")      // no acceptable release exists
+	ErrMoreCandidates        = errors.New("more candidates remain") // per-call validation budget hit with untried candidates left
+	ErrVersionUnavailable    = errors.New("version unavailable")
+	ErrPreparing             = errors.New("item is still being prepared")
+	ErrJobsBusy              = errors.New("playback preparation jobs are all busy")
+	ErrContentRating         = fmt.Errorf("blocked by content rating: %w", ErrNotFound)
+	ErrPlaybackContentPolicy = fmt.Errorf("blocked by content policy: %w", ErrNotFound)
+	ErrUnreleased            = errors.New("title has not been released")
+	ErrArticleMissing        = errors.New("article missing on all providers")
+	ErrArticleCorrupt        = errors.New("corrupt article or media data")
+	ErrReleaseRejected       = errors.New("release cannot be streamed")
 	// ErrNoUsableFile reports a structural verdict that a release contains no
 	// file usable for the request (for example, no matching audio/book file or
 	// no playable video), distinct from transient transport/article failures.
@@ -331,6 +368,9 @@ func (videoTranscodingDisabledError) Error() string {
 
 func (videoTranscodingDisabledError) Unwrap() error { return ErrNotAvailable }
 
+// ErrSourceLayoutUnknown means structural validation ended before the media files could be identified.
+var ErrSourceLayoutUnknown = errors.New("media files could not be identified")
+
 // ErrKindCandidatesRejected means the plugin received releases but returned
 // no playable candidate.
 var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", ErrReleaseRejected)
@@ -339,6 +379,17 @@ var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", Er
 type PlaybackRejectionReason uint8
 
 const PlaybackRejectionSceneDateMismatch PlaybackRejectionReason = 1
+
+// NoProfileReleaseError carries the quality profile used for a search with no match.
+type NoProfileReleaseError struct {
+	Profile string
+}
+
+func (e *NoProfileReleaseError) Error() string {
+	return fmt.Sprintf("No release matched this viewer's quality profile (%s)", e.Profile)
+}
+
+func (e *NoProfileReleaseError) Unwrap() error { return ErrNotAvailable }
 
 // RequiredAudioLanguageError reports that no release matched the quality
 // profile's required Audio language. It unwraps to ErrNotAvailable so existing
@@ -532,6 +583,8 @@ type User struct {
 	UpdatedAt time.Time `json:"-"`
 	// Delegated marks short-lived server credentials; these never grant owner access.
 	Delegated bool `json:"-"`
+	// PlexRestricted marks a managed Plex Home profile.
+	PlexRestricted bool `json:"-"`
 	// Hidden hides the viewer from public sign-in user pickers (Jellyfin/Emby IsHidden).
 	Hidden     bool   `json:"-"`
 	ID         int64  `json:"id"` // local id
@@ -634,6 +687,8 @@ type ClientCaps struct {
 	Containers     []string `json:"containers"`              // mp4, mkv, mpegts
 	HLSContainers  []string `json:"hlsContainers,omitempty"` // explicit segmented output targets; distinct from direct-play containers
 	MaxBitrateKbps int      `json:"maxBitrateKbps"`          // 0 = unlimited
+	// ExplicitMaxBitrate distinguishes a per-play limit from a standing device profile.
+	ExplicitMaxBitrate bool `json:"explicitMaxBitrate,omitempty"`
 	// NoVideoTranscode is the owner's per-viewer switch: this viewer's video is
 	// played or remuxed as it is, never re-encoded. Audio may still convert.
 	NoVideoTranscode     bool                `json:"noVideoTranscode,omitempty"`
@@ -716,8 +771,11 @@ type AudioLimit struct {
 // IsSurroundAudioCodec reports the Dolby and DTS formats (AC-3, E-AC-3,
 // TrueHD, DTS) that the surround conversion rule replaces with AAC.
 func IsSurroundAudioCodec(c string) bool {
+	if IsEAC3(c) {
+		return true
+	}
 	switch strings.ToLower(strings.TrimSpace(c)) {
-	case "eac3", "ec3", "e-ac3", "ac3", "dts", "dtshd", "dts-hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
+	case "ac3", "dts", "dtshd", "dts-hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
 		return true
 	}
 	return false
@@ -797,6 +855,10 @@ func canonicalContainer(ct string) string {
 	return s
 }
 
+func IsEAC3(codec string) bool {
+	return canonicalAudioCodec(codec) == "eac3"
+}
+
 func canonicalAudioCodec(codec string) string {
 	s := strings.ToLower(strings.TrimSpace(codec))
 	if strings.HasPrefix(s, "pcm_") {
@@ -805,7 +867,7 @@ func canonicalAudioCodec(codec string) string {
 	switch s {
 	case "mp4a":
 		return "aac"
-	case "ec3", "e-ac3":
+	case "eac3", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac3-joc":
 		return "eac3"
 	case "ac-3":
 		return "ac3"
@@ -847,14 +909,43 @@ type ManualFilePage struct {
 	Next  string       `json:"next,omitempty"`
 }
 
+// ViewerStreamLimitError carries the counts at the time playback was refused.
+type ViewerStreamLimitError struct {
+	Viewer       string
+	InUse, Limit int
+	Cluster      bool
+}
+
+func (e *ViewerStreamLimitError) Error() string {
+	message := fmt.Sprintf("%s: %s is using %d of %d streams", ErrStreamLimit, e.Viewer, e.InUse, e.Limit)
+	if e.Cluster {
+		message += " across the cluster"
+	}
+	return message
+}
+
+func (e *ViewerStreamLimitError) Unwrap() error { return ErrStreamLimit }
+
 // ServerStreamLimitError identifies a refusal by the server's concurrent
 // stream cap. It also matches ErrStreamLimit for generic admission handling.
 type ServerStreamLimitError struct {
-	Limit int
+	Limit                      int
+	UsenetConnectionsPerStream int
 }
 
 func (e *ServerStreamLimitError) Error() string {
+	if e.UsenetConnectionsPerStream > 0 {
+		return e.UsenetMessage()
+	}
 	return fmt.Sprintf("%s: server is at its limit of %d streams", ErrStreamLimit, e.Limit)
 }
 
 func (e *ServerStreamLimitError) Unwrap() error { return ErrStreamLimit }
+
+// UsenetMessage describes the automatic cap without changing the per-user error.
+func (e *ServerStreamLimitError) UsenetMessage() string {
+	if e.Limit == 1 {
+		return fmt.Sprintf("The Usenet stream is in use. Ether allows one stream per %d Usenet connections. Stop another stream, or set a server-wide limit in Playback settings.", e.UsenetConnectionsPerStream)
+	}
+	return fmt.Sprintf("All %d Usenet streams are in use. Ether allows one stream per %d Usenet connections. Stop another stream, or set a server-wide limit in Playback settings.", e.Limit, e.UsenetConnectionsPerStream)
+}

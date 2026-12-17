@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/telemetry"
 	"github.com/braedonsaunders/ether/internal/yenc"
 )
 
@@ -226,6 +228,11 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 	// fetch delivered. ctx.Done can close before its cause reaches pctx.
 	pctx, pcancelCause := context.WithCancelCause(ctx)
 	defer func() { pcancelCause(context.Cause(ctx)) }()
+	var hedgedFlag *atomic.Bool
+	if telemetry.Enabled() {
+		hedgedFlag = new(atomic.Bool)
+		pctx = context.WithValue(pctx, hedgedKey{}, hedgedFlag)
+	}
 	primary := make(chan hedgeResult, 1)
 	go func() {
 		part, err := f.bodyChain(pctx, id, groups, core.PriorityLive, &serving, progress)
@@ -258,6 +265,10 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			return
 		}
 		if ch, cancel := f.startHedge(ctx, id, groups, serving.Load(), race); ch != nil {
+			if hedgedFlag != nil {
+				hedgedFlag.Store(true)
+				noteHedgeStarted(ctx, race)
+			}
 			hedged, hcancel, timerC = ch, cancel, nil
 			return
 		}
@@ -324,13 +335,18 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 		defer target.bodyWG.Done()
 		defer stop()
 		defer h.release(id)
+		start := debuggate.Start(hctx, f.log)
 		part, wire, err := target.hedgeBody(hctx, id, groups)
+		if err == nil {
+			err = validateArticleSlot(hctx, part)
+		}
+		if !start.IsZero() {
+			// reserveHedge takes a slot immediately or skips the attempt.
+			f.logBodyFetch(target, core.PriorityLive, part, wire, time.Since(start), 0, true, err)
+		}
 		if superseded(hctx, ctx) {
 			out <- hedgeResult{err: context.Canceled}
 			return
-		}
-		if err == nil {
-			err = validateArticleSlot(hctx, part)
 		}
 		if err == nil && race.claim() {
 			if hint != nil {

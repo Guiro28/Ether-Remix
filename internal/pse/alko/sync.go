@@ -242,6 +242,7 @@ func ErrorCode(err error) string {
 func (s *Service) Sync(ctx context.Context) (err error) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
+	ctx = releasedb.WithAlkoLabels(ctx, s.DB)
 	s.setRunning(true, "")
 	defer func() {
 		s.setRunning(false, "")
@@ -758,9 +759,9 @@ func (s *Service) publish(ctx context.Context, files []releasedb.AlkoFile, prior
 				upd = append(upd, published{ID: f.ID, Pub: pubPending})
 			}
 		case state.State == releasedb.AlkoPublished:
-			upd = append(upd, published{ID: f.ID, Pub: pubPublished, RelID: state.ReleaseID, TitleKey: int64(state.TitleKey)})
+			upd = append(upd, published{LabelState: state.LabelState, ID: f.ID, Pub: pubPublished, RelID: state.ReleaseID, TitleKey: int64(state.TitleKey)})
 		default:
-			upd = append(upd, published{ID: f.ID, Pub: pubSkipped, Reason: state.Reason})
+			upd = append(upd, published{LabelState: state.LabelState, ID: f.ID, Pub: pubSkipped, Reason: state.Reason})
 		}
 	}
 	if err := s.Publisher.Forget(ctx, gone); err != nil {
@@ -859,6 +860,12 @@ func (s *Service) catchUp(ctx context.Context) error {
 		return nil
 	}
 	s.setPhase("publish", 0)
+	if err := releasedb.RetryAlkoLabels(ctx, s.DB); err != nil {
+		return err
+	}
+	if err := s.st().retryMovieConflicts(ctx); err != nil {
+		return err
+	}
 	sig := s.publishSignature()
 	var spent time.Duration
 	checked, saved := 0, 0

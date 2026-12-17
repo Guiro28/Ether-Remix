@@ -54,6 +54,8 @@ type ReleaseVariant struct {
 	Edition string `json:"edition,omitempty"`
 	// Auto marks the resolver's own pick for this client ("Best for Device").
 	Auto bool `json:"auto,omitempty"`
+	// AboveProfileLimit marks a higher version offered for manual selection.
+	AboveProfileLimit bool `json:"aboveProfileLimit,omitempty"`
 	// Remembered marks a variant backed by the viewer's remembered choice.
 	Remembered bool `json:"remembered,omitempty"`
 	// Pinned marks a variant backed by the owner's pin for this title.
@@ -67,6 +69,8 @@ type ReleaseVariant struct {
 	// Info is the expected media info, estimated from the release name until
 	// the release has been probed.
 	Info MediaInfo `json:"info"`
+	// PreferredAudioStream is the viewer's selected stream index for these facts.
+	PreferredAudioStream *int `json:"-"`
 }
 
 // MaxVariants caps both version-menu modes, including Auto. The resolver
@@ -93,6 +97,12 @@ type VariantPlayback interface {
 // during later failover. The requested release may instead become unavailable.
 type ExactVariantPlayback interface {
 	PrepareExactVariant(ctx context.Context, user *User, key RatingKey, caps ClientCaps, releaseID string) (*PlaySession, error)
+}
+
+// CachedVariantPlayback fills offered versions with facts from an earlier
+// probe of the same source, without probing.
+type CachedVariantPlayback interface {
+	WithCachedVariantInfo(ctx context.Context, user *User, title *Title, variants []ReleaseVariant) []ReleaseVariant
 }
 
 // DecisionTrace is the privacy-safe shape of the latest resolution for a

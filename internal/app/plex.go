@@ -61,6 +61,7 @@ func (a *App) ensurePlexAccountServices() error {
 		},
 	})
 	metadataService := plexmeta.New(a.db, plexmeta.Options{
+		Language:         func() string { return a.cfg.Read().Catalog.Language },
 		HTTP:             a.opts.plextvHTTP,
 		Token:            plexToken,
 		ClientIdentifier: clientID,

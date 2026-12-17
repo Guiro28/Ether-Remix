@@ -217,6 +217,7 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 				signal()
 			}()
 			<-ready
+			c.markExpansionRunning(jobCtx, rec, lib.ID, target.facet, target.valueKey)
 			return c.runFacetExpansion(jobCtx, run, rec, lib.ID, routePath, target, signal)
 		})
 		if startErr == nil && !started {
@@ -232,9 +233,6 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 			c.log.Debug("facet expansion deferred", "plugin", rec.PluginID, "kind", rec.KindKey, "facet", t.facet, "err", startErr)
 			continue
 		}
-		markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = c.items.MarkFacetExpansionRunning(markCtx, rec.PluginID, rec.KindKey, lib.ID, t.facet, t.valueKey)
-		cancel()
 		ws := &expandWaitState{firstPage: firstPage, startedAt: time.Now()}
 		expandReady.Store(dedupKey, ws)
 		waits = append(waits, ws)
@@ -531,8 +529,9 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 			signal()
 		}()
 		<-ready
+		c.markExpansionRunning(jobCtx, rec, lib.ID, containerExpandFacet, container.ID)
 		return c.runContainerExpansion(jobCtx, run, rec, lib.ID, routePath, container, signal)
-	}, c.kickDeferredExpansions)
+	}, func() { c.background.Start(c.kickDeferredExpansions) })
 	if startErr == nil && !started {
 		var ws *expandWaitState
 		if v, ok := expandReady.Load(dedupKey); ok {
@@ -552,15 +551,20 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 		c.deferExpansion(dedupKey, rec, lib, container)
 		return false, false
 	}
-	markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = c.items.MarkFacetExpansionRunning(markCtx, rec.PluginID, rec.KindKey, lib.ID, containerExpandFacet, container.ID)
-	cancel()
 	ws := &expandWaitState{firstPage: firstPage, startedAt: time.Now()}
 	expandReady.Store(dedupKey, ws)
 	close(ready)
 	expandLaunchMu.Unlock()
 
 	return true, interactive && c.waitFirstOpen(ctx, ws)
+}
+
+// Expansion state is persisted by the admitted job. The viewer's request
+// can join the first page without waiting on SQLite while holding the launch lock.
+func (c *KindCatalog) markExpansionRunning(ctx context.Context, rec pluginitems.KindRecord, libID core.LibraryID, facet, value string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = c.items.MarkFacetExpansionRunning(ctx, rec.PluginID, rec.KindKey, libID, facet, value)
 }
 
 func (c *KindCatalog) waitFirstOpen(ctx context.Context, ws *expandWaitState) bool {
@@ -928,6 +932,15 @@ func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems
 		return
 	}
 
+	parent := c.syncCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	parent, done, admitted := c.background.Enter(parent)
+	if !admitted {
+		c.hydrateMu.Unlock()
+		return
+	}
 	call := &containerHydrateCall{firstPage: make(chan struct{}), startedAt: time.Now()}
 	if c.hydrateInflight == nil {
 		c.hydrateInflight = make(map[string]*containerHydrateCall)
@@ -943,7 +956,10 @@ func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems
 	}
 	c.hydrateMu.Unlock()
 
-	go c.runContainerHydration(sfKey, sem, rec, lib.ID, parentItem, levelIdx, call)
+	go func() {
+		defer done()
+		c.runContainerHydration(parent, sfKey, sem, rec, lib.ID, parentItem, levelIdx, call)
+	}()
 	waitContainerHydrate(ctx, call.firstPage, call.startedAt)
 }
 
@@ -975,6 +991,7 @@ func waitContainerHydrate(ctx context.Context, firstPage <-chan struct{}, starte
 }
 
 func (c *KindCatalog) runContainerHydration(
+	parentCtx context.Context,
 	sfKey string,
 	sem chan struct{},
 	rec pluginitems.KindRecord,
@@ -992,10 +1009,6 @@ func (c *KindCatalog) runContainerHydration(
 		c.hydrateMu.Unlock()
 	}()
 
-	parentCtx := c.syncCtx
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
 	bgCtx, cancel := context.WithTimeout(parentCtx, containerHydrateBGTimeout)
 	defer cancel()
 

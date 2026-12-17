@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 )
 
@@ -27,6 +28,7 @@ type Authenticator func(ctx context.Context, username, password string) (viewerI
 
 // Options configure le serveur Subsonic.
 type Options struct {
+	LossyOnly bool
 	// AudioMuse overrides the optional administrator-configured service (tests).
 	AudioMuse func() AudioMuseConfig
 	Source    Source // catalogue et flux (Deezer + Eclipse, ou HiFi API)
@@ -38,6 +40,10 @@ type Options struct {
 	// Playlists : playlists importées de Deezer et Last.fm (facultatif).
 	Playlists *Playlists
 	Logger    *slog.Logger
+	// ArtistLanguage fournit la langue du catalogue pour les fiches Plex.
+	// Une fonction nil désactive l'enrichissement. ArtistARL est facultatif.
+	ArtistLanguage func() string
+	ArtistARL      string
 }
 
 // Server sert l'API Subsonic sous /rest/.
@@ -56,7 +62,8 @@ type Server struct {
 	searches *memo
 	lyrics   *lyricsClient
 	// fresh : « Nouveautés de vos artistes », par spectateur.
-	fresh freshCache
+	fresh      freshCache
+	artistMeta *artistInfoClient
 }
 
 // NewServer prépare le serveur Subsonic.
@@ -78,8 +85,12 @@ func NewServer(o Options) *Server {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Server{lyrics: newLyricsClient(), o: o, auth: newAuthCache(), clock: time.Now,
+	s := &Server{lyrics: newLyricsClient(), o: o, auth: newAuthCache(), clock: time.Now,
 		cache: newMemo(10*time.Minute, 2000), charts: newMemo(time.Hour, 16), discover: newMemo(discoverTTL, 1000), searches: newMemo(2*time.Minute, 500)}
+	if o.ArtistLanguage != nil {
+		s.artistMeta = newArtistInfoClient(o.ArtistARL, o.ArtistLanguage)
+	}
+	return s
 }
 
 type call struct {
@@ -347,6 +358,9 @@ func pictureID(ref string) string {
 // --- conversion vers les éléments Subsonic ---
 
 func (s *Server) contentType() (mime, suffix string) {
+	if s.o.LossyOnly {
+		return "audio/mpeg", "mp3"
+	}
 	switch s.o.Quality {
 	case "HIGH", "LOW":
 		return "audio/mp4", "m4a"
@@ -994,6 +1008,9 @@ const relayAttempts = 3
 // renvoyée signifie que rien n'a encore été écrit dans w.
 func (s *Server) relayAudio(w http.ResponseWriter, r *http.Request, id int64) error {
 	ctx := r.Context()
+	if r.Method == http.MethodGet || r.Method == http.MethodPost {
+		ctx = core.WithPlaybackDelivery(ctx)
+	}
 	var last error = ErrNotFound
 	for attempt := 0; attempt < relayAttempts; attempt++ {
 		st, err := s.o.Source.Stream(ctx, id, s.o.Quality)
@@ -1055,6 +1072,9 @@ func (s *Server) relayAudio(w http.ResponseWriter, r *http.Request, id int64) er
 			last = err
 			ctx = WithSkippedStreams(ctx, st.URL)
 			continue
+		}
+		if st.TrackBody != nil {
+			res.Body = st.TrackBody(res.Body)
 		}
 		defer res.Body.Close()
 		s.rememberDelivery(ctx, id, st)

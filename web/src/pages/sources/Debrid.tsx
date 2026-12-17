@@ -159,6 +159,13 @@ function apiActivity(api: DebridProviderStatus["api"]) {
           })}
         </span>
       ) : null}
+      {api.linksGenerated ? (
+        <span className="block">
+          {getLocale().startsWith("fr")
+            ? `Liens AllDebrid depuis le démarrage · ${formatNumber(api.linksGenerated)} générés · ${formatNumber(api.linksUsed ?? 0)} utilisés · ${formatNumber(api.linksAbandoned ?? 0)} abandonnés`
+            : `AllDebrid links since startup · ${formatNumber(api.linksGenerated)} generated · ${formatNumber(api.linksUsed ?? 0)} used · ${formatNumber(api.linksAbandoned ?? 0)} abandoned`}
+        </span>
+      ) : null}
       {api.firstPlays > 0 ? (
         <span className="block">
           {t("{average} API calls per first play", {
@@ -470,9 +477,7 @@ export function DebridSources({
       <Section
         id="sources-debrid"
         title={t("Debrid providers")}
-        description={t(
-          "Ether asks these accounts in order when a torrent needs a debrid service. The first one that can stream it is used.",
-        )}
+
         actions={
           newKind && (
             <Button
@@ -491,13 +496,7 @@ export function DebridSources({
         bodyClassName="space-y-3 p-4"
       >
         {providers.length === 0 ? (
-          <EmptyState
-            icon={<Cloud />}
-            title={t("No debrid services yet")}
-            description={t(
-              "Add Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link or Offcloud to stream torrent releases.",
-            )}
-          />
+          <EmptyState icon={<Cloud />} title={t("No debrid services yet")} />
         ) : (
           <SortableList
             items={providers}
@@ -590,13 +589,7 @@ export function DebridSources({
         ) : null}
       </Section>
 
-      <PluginSourceCards
-        classes={["debrid"]}
-        sectionTitle={t("Debrid plugins")}
-        sectionDescription={t(
-          "Debrid stream sources contributed by enabled plugins. Results rank alongside built-in debrid accounts.",
-        )}
-      />
+      <PluginSourceCards classes={["debrid"]} sectionTitle={t("Debrid plugins")} />
 
       <DebridSettings debrid={debrid} onSaved={reloadAll} />
 
@@ -873,6 +866,7 @@ function DebridSettings({
       ...rest,
       // "refresh" is the default, spelled out: show it as the empty choice.
       playbackRelink: rest.playbackRelink?.trim().toLowerCase() === "replay" ? "replay" : "",
+      realDebridSkipAddNames: rest.realDebridSkipAddNames ?? [],
     };
   }, [debrid]);
   const { draft, setDraft, dirty, reset } = useDraft<Obj>(saved);
@@ -911,6 +905,7 @@ function DebridSettings({
     "readAheadChunks",
     "maxConnections",
     "realDebridAddSpacingSeconds",
+    "realDebridSkipAddNames",
   ]);
   const collapsed = new Map<string, FieldDef>();
   for (const group of DEBRID) {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -33,7 +34,7 @@ func etherSource(sp core.CollectionSpec) (core.CollectionSource, bool) {
 
 type etherRowKind struct {
 	info core.RowSourceInfo
-	load func(context.Context, *core.User, core.RowSource, string) ([][]core.Title, error)
+	load func(context.Context, *core.User, core.RowSource, string, core.CollectionSpec) ([][]core.Title, error)
 }
 
 func (k etherRowKind) ID() string { return EtherRowSource(k.info.Kind) }
@@ -71,11 +72,16 @@ func (k etherRowKind) Gather(g *Gather) {
 	g.Fail(errors.New("Ether rows are filled for each viewer"))
 }
 
-func (s *Service) RegisterEtherRow(info core.RowSourceInfo, load func(context.Context, *core.User, core.RowSource, string) ([][]core.Title, error)) error {
+func (s *Service) RegisterEtherRow(info core.RowSourceInfo, load func(context.Context, *core.User, core.RowSource, string, core.CollectionSpec) ([][]core.Title, error)) error {
 	if _, exists := s.kindRegistry().Lookup(EtherRowSource(info.Kind)); exists {
 		return nil
 	}
 	return s.RegisterSourceKind(etherRowKind{info: info, load: load})
+}
+
+func etherRowStableID(id string) int64 {
+	hash := sha256.Sum256([]byte(id))
+	return int64(binary.BigEndian.Uint64(hash[:8])&((1<<48)-1)) + etherRowIDBase
 }
 
 // EnsureEtherRow saves the original template alongside the editable record.
@@ -91,8 +97,7 @@ func (s *Service) EnsureEtherRow(ctx context.Context, id, title string, src core
 	if err != nil {
 		return err
 	}
-	hash := sha256.Sum256([]byte(id))
-	key := int64(binary.BigEndian.Uint64(hash[:8])&((1<<48)-1)) + etherRowIDBase
+	key := etherRowStableID(id)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -216,7 +221,29 @@ func (s *Service) ResetEtherRow(ctx context.Context, id string) (*core.Collectio
 
 // EtherRowSpec shares the existing request-memoized collection descriptors.
 func (s *Service) EtherRowSpec(ctx context.Context, id string) *core.CollectionSpec {
-	rows, _ := reqmemo.Do(ctx, fmt.Sprintf("ether-row-specs:%p", s), func() (map[string]*core.CollectionSpec, error) {
+	rows, _ := s.etherRowSpecs(ctx)
+	return rows[id]
+}
+
+// EtherRowRevision invalidates new visits when saved built-in row settings
+// change, including two edits within the same timestamp tick.
+func (s *Service) EtherRowRevision(ctx context.Context) (string, error) {
+	specs, err := s.etherRowSpecs(ctx)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.New()
+	enc := json.NewEncoder(hash)
+	for _, id := range slices.Sorted(maps.Keys(specs)) {
+		if err := enc.Encode(specs[id]); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+func (s *Service) etherRowSpecs(ctx context.Context) (map[string]*core.CollectionSpec, error) {
+	return reqmemo.Do(ctx, fmt.Sprintf("ether-row-specs:%p", s), func() (map[string]*core.CollectionSpec, error) {
 		rows, err := s.readSpecRows(ctx, " WHERE id>=? AND builtin=1", etherRowIDBase)
 		out := map[string]*core.CollectionSpec{}
 		for _, row := range rows {
@@ -226,14 +253,13 @@ func (s *Service) EtherRowSpec(ctx context.Context, id string) *core.CollectionS
 		}
 		return out, err
 	})
-	return rows[id]
 }
 
 // FilterEtherRow applies the collection's rules to one already eligible row.
 // It reads only these candidates, preserving episodes, source metadata and
 // source order. Each generated shelf is filtered and limited independently.
 func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, viewer *core.User, now time.Time, titles []core.Title) ([]core.Title, error) {
-	if len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
+	if !sp.HasLibraryScope() && len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
 		sp.Rotate == nil && sp.MediaType == MediaMixed {
 		return titles, nil
 	}
@@ -269,7 +295,21 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 	if s.idx != nil {
 		snap = s.idx.current()
 	}
+	var members map[core.RatingKey]bool
+	if sp.HasLibraryScope() {
+		keys := make([]core.RatingKey, len(titles))
+		for i, t := range titles {
+			keys[i] = t.Key
+		}
+		members, err = s.scopedMembers(ctx, sp, keys)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for i, t := range titles {
+		if members != nil && !members[t.Key] {
+			continue
+		}
 		show := t.Type == core.TypeShow || t.Type == core.TypeSeason || t.Type == core.TypeEpisode
 		if sp.MediaType == MediaMovie && t.Type != core.TypeMovie || sp.MediaType == MediaShow && !show {
 			continue
@@ -368,18 +408,14 @@ func (s *Service) etherRowTitles(ctx context.Context, sp core.CollectionSpec, vi
 	if !ok {
 		return nil, core.ErrNotFound
 	}
-	rows, err := row.load(ctx, viewer, core.RowSource{Kind: row.info.Kind, Params: src.Params}, src.List)
+	rows, err := row.load(ctx, viewer, core.RowSource{Kind: row.info.Kind, Params: src.Params}, src.List, sp)
 	if err != nil {
 		return nil, err
 	}
 	var out []core.Title
 	seen := map[core.RatingKey]bool{}
 	for _, titles := range rows {
-		items, err := s.FilterEtherRow(ctx, sp, viewer, s.now(), titles)
-		if err != nil {
-			return nil, err
-		}
-		for _, title := range items {
+		for _, title := range titles {
 			if !seen[title.Key] {
 				seen[title.Key] = true
 				out = append(out, title)

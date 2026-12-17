@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 const (
@@ -82,7 +83,7 @@ func (h *HostJobHandle) SetProgress(progress string) {
 		return
 	}
 	if len(progress) > 1024 {
-		progress = progress[:1024]
+		progress = textclip.Bytes(progress, 1024)
 	}
 	h.job.mu.Lock()
 	h.job.status.Progress = progress
@@ -100,10 +101,10 @@ func (h *HostJobHandle) Finish(state, code, outcome, errMsg string, failure *Rou
 		now = h.m.now()
 	}
 	if len(outcome) > 1024 {
-		outcome = outcome[:1024]
+		outcome = textclip.Bytes(outcome, 1024)
 	}
 	if len(errMsg) > 1024 {
-		errMsg = errMsg[:1024]
+		errMsg = textclip.Bytes(errMsg, 1024)
 	}
 	h.job.mu.Lock()
 	h.job.status.State = state
@@ -288,7 +289,7 @@ func (r *ExpandJobRunner) Call(ctx context.Context, req Request) (Response, erro
 // SetProgress updates the job's human-readable progress string.
 func (r *ExpandJobRunner) SetProgress(progress string) {
 	if len(progress) > 1024 {
-		progress = progress[:1024]
+		progress = textclip.Bytes(progress, 1024)
 	}
 	r.job.mu.Lock()
 	r.job.status.Progress = progress
@@ -393,7 +394,11 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 		started = m.now()
 	}
 	ceilings := m.runtimeCeilings(pluginID)
-	ctx, cancel := context.WithTimeout(context.Background(), ceilings.deadline)
+	parent, done, admitted := m.deps.Background.Enter(context.Background())
+	if !admitted {
+		return false, context.Canceled
+	}
+	ctx, cancel := context.WithTimeout(parent, ceilings.deadline)
 	j := &actionJob{
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -407,6 +412,7 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 	}
 	m.jobs.Store(key, j)
 	go func() {
+		defer done()
 		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
 		lowerJobPriority()
 		defer cancel()
@@ -584,12 +590,17 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 		return nil, &core.JobsBusyError{Message: msg}
 	}
 	m.pruneJobHistory(pluginID, key, path)
-	ctx, cancel := context.WithTimeout(context.Background(), m.runtimeCeilings(pluginID).deadline)
+	parent, done, admitted := m.deps.Background.Enter(context.Background())
+	if !admitted {
+		return nil, context.Canceled
+	}
+	ctx, cancel := context.WithTimeout(parent, m.runtimeCeilings(pluginID).deadline)
 	j := &actionJob{cancel: cancel, done: make(chan struct{}), status: ActionJobStatus{Path: path, Label: label, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
 	j.interactive.Store(interactive || isResolver)
 	j.viewDemand.Store(viewDemand)
 	m.jobs.Store(key, j)
 	go func() {
+		defer done()
 		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
 		if !isResolver {
 			// A resolver job prepares playback a viewer is waiting on:
@@ -756,7 +767,7 @@ func summarizeJobErrorBody(body json.RawMessage, redact func(string) string) str
 	}
 	const maxInspectBytes = 64 << 10
 	if len(raw) > maxInspectBytes {
-		raw = raw[:maxInspectBytes]
+		raw = textclip.Bytes(raw, maxInspectBytes)
 	}
 	var text string
 	var env struct {

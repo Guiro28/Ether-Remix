@@ -18,11 +18,18 @@ import (
 // Read re-enumerates under current policy and descriptors before touching bytes.
 func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img frontend.Image, transform frontend.ArtworkTransform) ([]byte, string, error) {
 	ctx = kitimages.TrackCachePolicy(ctx)
+	ctx = artwork.WithArtworkRole(ctx, img.Kind)
+	if a.Keep != nil && req.Viewer != nil && req.Item != 0 && a.Keep(ctx, req.Item) {
+		ctx = artwork.WithKeptArtwork(ctx)
+	}
 	if a.LandscapeThumb {
 		req.Device.Language = ""
 	}
 	if transform.Width < 0 || transform.Width > 4000 || transform.Height < 0 || transform.Height > 4000 || (transform.Format != "" && transform.Format != "jpeg" && transform.Format != "png") {
 		return nil, "", core.ErrNotAvailable
+	}
+	if transform.Fit {
+		ctx = kitimages.WithRasterFit(ctx)
 	}
 	base, rank, wide, rankErr := frontend.UnrankArtwork(img)
 	if rankErr != nil {
@@ -32,13 +39,14 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 		if a.Discovery == nil || a.Discovery.Overlays == nil {
 			return nil, "", core.ErrNotAvailable
 		}
-		sourceWidth := transform.Width
+		sourceWidth := artworkSourceWidth(transform)
 		if !wide && transform.Height > 0 {
 			sourceWidth = max(sourceWidth, (transform.Height*2+2)/3)
 		}
 		source := frontend.ArtworkTransform{}
 		if sourceWidth > 500 {
 			source.Width = kitimages.PosterWidthBucket(sourceWidth)
+			source.Fit = true
 		}
 		data, _, err := a.Read(ctx, req, base, source)
 		if err != nil {
@@ -123,25 +131,18 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 		if entry.ultra != nil {
 			return RenderUltraBlur(*entry.ultra, transform)
 		}
-		opts := artwork.RasterOptions{Width: transform.Width, Height: transform.Height, Format: transform.Format, Blur: transform.Blur}
-		if entry.channel && entry.channelLogo == "" && (transform.Format != "" || transform.Blur) {
-			return a.Raster.ChannelLogo(ctx, img.Path, entry.channelNumber, entry.channelName, opts)
-		}
-		if entry.channel && entry.channelLogo != "" {
-			if a.URLImages == nil {
-				return nil, "", core.ErrNotAvailable
-			}
-			fetchCtx := ctx
-			if trust, ok := a.LiveTV.(interface {
-				ChannelLogoContext(context.Context, livetv.Channel, string, bool) context.Context
-			}); ok {
-				fetchCtx = trust.ChannelLogoContext(ctx, livetv.Channel{SourceID: entry.channelSourceID}, entry.channelLogo, false)
-			}
-			data, ct, err := a.URLImages.GetUntrustedURL(fetchCtx, entry.channelLogo)
+		if channel := entry.channel; channel != nil {
+			data, ct, err := a.readChannelLogo(ctx, *channel)
 			if err != nil {
 				return nil, "", err
 			}
-			return a.transform(ctx, img.Path, data, ct, transform)
+			if len(data) > 0 {
+				return a.transform(ctx, img.Path, data, ct, transform)
+			}
+			if transform.Format != "" || transform.Blur {
+				opts := artwork.RasterOptions{Width: transform.Width, Height: transform.Height, Format: transform.Format, Blur: transform.Blur}
+				return a.Raster.ChannelLogo(ctx, img.Path, channel.Number, channel.Name, opts)
+			}
 		}
 		if entry.virtualSeason != nil {
 			ctx = context.WithValue(ctx, artworkVirtualSeasonKey{}, entry.virtualSeason)
@@ -151,7 +152,7 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 			if decErr != nil || len(thumb) == 0 {
 				return nil, "", core.ErrNotFound
 			}
-			width := transform.Width
+			width := artworkSourceWidth(transform)
 			if width <= 0 {
 				width = 185
 			}
@@ -161,7 +162,7 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 			}
 			return a.transform(ctx, img.Path, data, ct, transform)
 		}
-		data, ct, err := a.readEntry(ctx, req, entry, transform.Width)
+		data, ct, err := a.readEntry(ctx, req, entry, artworkSourceWidth(transform))
 		if err != nil || len(data) > MaxImageBytes {
 			return nil, "", core.ErrNotAvailable
 		}
@@ -176,6 +177,43 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 		}
 	}
 	return nil, "", core.ErrUnauthorized
+}
+
+// Resolve the guide icon on image reads so listing channel cards stays cheap.
+func (a Source) readChannelLogo(ctx context.Context, channel livetv.Channel) ([]byte, string, error) {
+	if a.URLImages == nil {
+		if channel.Logo != "" {
+			return nil, "", core.ErrNotAvailable
+		}
+		return nil, "", nil
+	}
+	trust, _ := a.LiveTV.(interface {
+		ChannelLogoContext(context.Context, livetv.Channel, string, bool) context.Context
+	})
+	fetch := func(raw string, guide bool) ([]byte, string, error) {
+		fetchCtx := ctx
+		if trust != nil {
+			fetchCtx = trust.ChannelLogoContext(ctx, channel, raw, guide)
+		}
+		return a.URLImages.GetUntrustedURL(fetchCtx, raw)
+	}
+	var err error
+	if channel.Logo != "" {
+		var data []byte
+		var ct string
+		data, ct, err = fetch(channel.Logo, false)
+		if err == nil && len(data) > 0 {
+			return data, ct, nil
+		}
+	}
+	if guide, ok := a.LiveTV.(interface {
+		GuideChannelLogo(context.Context, livetv.Channel) string
+	}); ok && channel.GuideID != "" {
+		if logo := guide.GuideChannelLogo(ctx, channel); logo != "" && logo != channel.Logo {
+			return fetch(logo, true)
+		}
+	}
+	return nil, "", err
 }
 
 // readFreshPortrait loads the stored title again when the minute cache does
@@ -213,6 +251,14 @@ func (a Source) readFreshPortrait(ctx context.Context, req frontend.ArtworkReque
 	return nil, "", core.ErrNotFound
 }
 
+// Width alone cannot select the source for height-only and cover requests.
+func artworkSourceWidth(transform frontend.ArtworkTransform) int {
+	if transform.Height > 0 && (transform.Width == 0 || transform.Cover) {
+		return 4000 // request native pixels and let the final transform fit the box
+	}
+	return transform.Width
+}
+
 func (a Source) remote(ctx context.Context, path string, width int) ([]byte, string, error) {
 	// Plugin items (and any other source) can carry absolute artwork URLs;
 	// fetch those through the untrusted-URL client, like programme and
@@ -234,6 +280,11 @@ func (a Source) remote(ctx context.Context, path string, width int) ([]byte, str
 }
 func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entry frontendArtworkEntry, width int) ([]byte, string, error) {
 	switch {
+	case entry.personalFileID > 0:
+		if a.PersonalPoster == nil {
+			return nil, "", core.ErrNotAvailable
+		}
+		return a.PersonalPoster(ctx, req.Viewer, entry.personalFileID)
 	case entry.programmeTitle != "":
 		if a.Raster == nil {
 			return nil, "", core.ErrNotAvailable
@@ -258,12 +309,17 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 			if a.URLImages == nil {
 				return nil, "", core.ErrNotAvailable
 			}
+			if trust, ok := a.LiveTV.(interface {
+				ProgrammeArtworkContext(context.Context, livetv.Programme, string) context.Context
+			}); ok && entry.programme != nil {
+				ctx = trust.ProgrammeArtworkContext(ctx, *entry.programme, entry.programmePath)
+			}
 			return a.URLImages.GetUntrustedURL(ctx, entry.programmePath)
 		}
 		return a.remote(ctx, entry.programmePath, width)
 	case entry.ownerKind != "":
 		return a.OwnerArtwork(ctx, req, entry.ownerKind)
-	case entry.channel:
+	case entry.channel != nil:
 		// Recheck this channel only. Listing every channel here made a home
 		// row reread the whole guide once per logo.
 		c, err := a.oneChannel(ctx, req.Viewer, req.Channel)
@@ -353,16 +409,27 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 	}
 }
 func (a Source) transform(ctx context.Context, reference string, data []byte, contentType string, transform frontend.ArtworkTransform) ([]byte, string, error) {
+	if cache, ok := a.Images.(interface {
+		BucketForRole(context.Context, int) int
+	}); ok && !strings.HasPrefix(reference, frontend.ViewerAvatarPrefix) && !transform.Cover && !transform.Upscale {
+		transform.Width = cache.BucketForRole(ctx, transform.Width)
+		transform.Height = cache.BucketForRole(ctx, transform.Height)
+	}
+	cache, _ := a.Images.(kitimages.VariantCache)
 	if strings.HasPrefix(contentType, "image/svg+xml") {
 		if transform.Format == "" && !transform.Blur {
 			return data, contentType, nil
 		}
-		key := fmt.Sprintf("svg-raster-v1/%d/%d/%s/%t", transform.Width, transform.Height, transform.Format, transform.Blur)
-		return a.Images.Variant(ctx, data, contentType, key, func(ctx context.Context) ([]byte, string, error) {
+		render := func(ctx context.Context) ([]byte, string, error) {
 			return a.Raster.Rasterize(ctx, reference, data, artwork.RasterOptions{Width: transform.Width, Height: transform.Height, Format: transform.Format, Blur: transform.Blur})
-		})
+		}
+		if cache == nil {
+			return render(ctx)
+		}
+		key := fmt.Sprintf("svg-raster-v1/%d/%d/%s/%t", transform.Width, transform.Height, transform.Format, transform.Blur)
+		return cache.Variant(ctx, data, contentType, key, render)
 	}
-	return kitimages.RasterVariant(ctx, a.Images, data, contentType, transform)
+	return kitimages.RasterVariant(ctx, cache, data, contentType, transform)
 }
 
 // readPluginItemArt serves a plugin library item's own artwork URL. Plugin

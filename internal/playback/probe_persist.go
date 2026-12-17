@@ -61,14 +61,20 @@ const (
 // credential-bearing URL that must never reach disk. Keyframes travel in
 // playback_index, not here (MediaInfo.Keyframes is `json:"-"` regardless).
 func persistedProbeFacts(info core.MediaInfo) (core.MediaInfo, bool) {
-	if info.Estimated || info.Size <= 0 || info.Duration <= 0 || len(info.Streams) == 0 {
+	if info.Estimated || info.StreamListIncomplete || info.Size <= 0 || info.Duration <= 0 || len(info.Streams) == 0 {
 		return core.MediaInfo{}, false
 	}
 	if len(info.Streams) > maxPersistedProbeStreams || len(info.Chapters) > maxPersistedProbeChapters {
 		return core.MediaInfo{}, false
 	}
 	out := info
+	out.PreferredAudioLanguage = ""
 	out.Keyframes = nil
+	out.KeyframesSource = ""
+	if info.FormatStartTime != nil {
+		v := *info.FormatStartTime
+		out.FormatStartTime = &v
+	}
 	out.Streams = make([]core.StreamInfo, 0, len(info.Streams))
 	for _, s := range info.Streams {
 		if s.External {
@@ -117,6 +123,7 @@ func cloneProbeCache(src *probeCache) *probeCache {
 		releaseID:    src.releaseID,
 		info:         core.CloneMediaInfo(src.info),
 		points:       append([]IndexPoint(nil), src.points...),
+		pointsSource: src.pointsSource,
 		needsAugment: src.needsAugment,
 		nzbHash:      src.nzbHash,
 	}
@@ -183,12 +190,54 @@ func (s *resumeStore) loadProbeHash(ctx context.Context, userID int64, key core.
 	if err != nil || facts == nil {
 		return nil, err
 	}
-	points, err := s.loadIndex(ctx, userID, key, releaseID)
+	points, source, err := s.loadIndexWithSource(ctx, userID, key, releaseID)
 	if err != nil {
 		return nil, err
 	}
 	facts.points = indexPointsOf(points)
+	if len(facts.points) > 0 {
+		facts.pointsSource = source
+	}
 	return facts, nil
+}
+
+func (m *Manager) externalProbeCache(title *core.Title, rel core.Release, expectedSize int64, hash string) *probeCache {
+	if m == nil || m.deps.ExternalMediaInfo == nil {
+		return nil
+	}
+	ext, ok := m.deps.ExternalMediaInfo(title, rel, "")
+	if !ok {
+		return nil
+	}
+	if expectedSize > 0 && ext.Size <= 0 {
+		ext.Size = expectedSize
+	}
+	clean, valid := persistedProbeFacts(ext)
+	if !valid {
+		return nil
+	}
+	return &probeCache{
+		releaseID:    rel.ID,
+		info:         clean,
+		points:       indexPointsOf(ext.Keyframes),
+		pointsSource: ext.KeyframesSource,
+		needsAugment: true,
+		nzbHash:      hash,
+	}
+}
+
+func localPayloadProbeRef(payload []byte) string {
+	const prefix = "ETHER-LOCAL/1\n"
+	if !bytes.HasPrefix(payload, []byte(prefix)) {
+		return ""
+	}
+	var p struct {
+		LocalRef string `json:"localRef"`
+	}
+	if json.Unmarshal(payload[len(prefix):], &p) != nil {
+		return ""
+	}
+	return strings.TrimSpace(p.LocalRef)
 }
 
 // persistedProbe is loadProbe as a cache lookup: any failure is a miss.
@@ -202,6 +251,15 @@ func (m *Manager) persistedProbe(ctx context.Context, userID int64, key core.Rat
 	hash := nzbHash(nzb)
 	if facts := m.persistedProbeHash(ctx, userID, key, releaseID, hash); facts != nil {
 		return facts
+	}
+	if localRef := localPayloadProbeRef(nzb); localRef != "" {
+		if facts := m.externalProbeCache(nil, core.Release{
+			ID:       releaseID,
+			GUID:     localRef,
+			Protocol: "direct",
+		}, 0, hash); facts != nil {
+			return facts
+		}
 	}
 	// A renewed signed link changes the descriptor hash, not the torrent's
 	// immutable file. Keep payload/revision hashes byte-exact everywhere else.

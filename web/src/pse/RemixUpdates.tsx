@@ -26,8 +26,291 @@ export function compareUpdateVersions(a: string, b: string): number | null {
 // Ajouter les nouveautés ici à chaque livraison, de la plus récente à la plus ancienne.
 export const REMIX_UPDATES = [
   {
-    id: "2026-12-13-plex-watched-library-import",
+    id: "2026-12-17-nuvio-connecter-apps",
     version: "current",
+    date: "2026-12-17",
+    title: ["Nuvio dans Connecter des applications", "Nuvio in Connect apps"],
+    items: [
+      [
+        "Profil d’un spectateur › Connexion et appareils › Accès et appareils : Nuvio rejoint Plex, Jellyfin et Stremio dans « Connecter des applications », avec son logo, son statut, le profil lié et un bouton Connecter ou Configurer. Il quitte « Comptes connectés ».",
+        "Viewer profile › Sign-in & devices › Access & devices: Nuvio joins Plex, Jellyfin and Stremio in “Connect apps”, with its logo, status, linked profile and a Connect or Configure button. It leaves “Connected accounts”.",
+      ],
+      [
+        "Le bouton ouvre un panneau latéral en trois sections : Connexion (liaison en deux étapes, profil, « Délier » confirmé), Synchronisation (état, dernier cycle, compteurs avec infobulle, interrupteurs Nuvio → Ether et Ether → Nuvio, récupération manuelle dans les paramètres avancés) et Installation de l’addon (type de lien et affichage Direct, Compact ou Détaillé en sélecteurs segmentés avec un seul aperçu, QR code à la demande).",
+        "The button opens a side panel in three sections: Connection (two-step linking, profile, confirmed “Unlink”), Sync (state, last cycle, counters with a tooltip, Nuvio → Ether and Ether → Nuvio switches, manual fetch under advanced settings) and Add-on install (link type and Direct, Compact or Detailed display as segmented controls with a single preview, QR code on demand).",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-17-musique-plex-packs-sfr",
+    version: "0.2.37-remix.231.1",
+    date: "2026-12-17",
+    title: [
+      "Musique Plex, packs StreamFusion et stabilité",
+      "Plex music, StreamFusion packs and stability",
+    ],
+    items: [
+      [
+        "Musique Plex : les titres d’un single ou d’un EP sont numérotés dans l’ordre au lieu d’afficher 0.",
+        "Plex music: tracks of a single or EP are numbered in order instead of showing 0.",
+      ],
+      [
+        "Page artiste dans Plex Web : « Artistes similaires » et « Dans le même esprit » s’affichent, et les titres populaires apparaissent au-dessus des albums.",
+        "Artist page in Plex Web: “Similar artists” and “In the same spirit” are shown, and popular tracks appear above the albums.",
+      ],
+      [
+        "Pour les artistes Deezer, la fiche affiche, selon les données disponibles, une biographie, des genres, un pays et une image de fond (Deezer, Wikipédia, Wikidata, MusicBrainz), gardés 24 heures. Chaque source est facultative.",
+        "For Deezer artists, the page shows, depending on available data, a biography, genres, a country and a background image (Deezer, Wikipedia, Wikidata, MusicBrainz), cached for 24 hours. Each source is optional.",
+      ],
+      [
+        "Plexamp sur Mac : la photo ronde de l’artiste s’affiche de nouveau.",
+        "Plexamp on Mac: the round artist photo shows up again.",
+      ],
+      [
+        "Avec Deezer Premium et une ARL active, activez PSE_MUSIC_OPENDEEZER_FLAC (désactivé par défaut) pour demander le FLAC. Plexamp annonce alors le format défini par PSE_MUSIC_QUALITY, même si OpenDeezer revient au MP3 quand le FLAC est indisponible.",
+        "With Deezer Premium and an active ARL, enable PSE_MUSIC_OPENDEEZER_FLAC (off by default) to request FLAC. Plexamp then reports the format set by PSE_MUSIC_QUALITY, even when OpenDeezer falls back to MP3 because FLAC is unavailable.",
+      ],
+      [
+        "Base StreamFusion Reborn : une série qui n’existe qu’en pack de la seule saison 1 est désormais indexée, comme l’annonce la documentation. Les packs multi-saisons ou partiels restent écartés, et chaque épisode lit le bon fichier du pack.",
+        "StreamFusion Reborn database: a series that only exists as a season 1 pack is now indexed, as the documentation says. Multi-season or partial packs stay excluded, and each episode plays the right file of the pack.",
+      ],
+      [
+        "Correction d’un plantage qui redémarrait Ether quand la lecture d’une liste de plugin échouait.",
+        "Fixed a crash that restarted Ether when reading a plugin list failed.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-16-jeton-plex-spectateur",
+    version: "0.2.37-remix.230.1",
+    date: "2026-12-16",
+    title: ["Synchronisation des visionnages Plex", "Plex watch history sync"],
+    items: [
+      [
+        "Modèles : « Famille » s’installe en quelques clics, avec ses bibliothèques, ses rangées, un accueil pour les adultes et un autre pour le profil enfant de votre choix. Aucun droit n’est modifié. Vos propres configurations s’exportent de la même façon.",
+        "Templates: “Famille” installs in a few clicks, with its libraries, its rows, one home screen for adults and another for the kids profile you pick. No permission is changed. Your own setups export the same way.",
+      ],
+      [
+        "Les rangées de l’Accueil dans les applications Plex se chargent plus vite : l’Accueil n’est plus recalculé pour chaque rangée.",
+        "Home rows load faster in Plex apps: Home is no longer recomputed for every row.",
+      ],
+      [
+        "Il n’y a plus de jeton Plex à coller pour chaque personne : Ether récupère son accès auprès de plex.tv. Si le serveur ne lui est pas partagé, un lien « Se connecter avec Plex » suffit.",
+        "There is no Plex token to paste for each person any more: Ether gets their access from plex.tv. If the server is not shared with them, a “Sign in with Plex” link is enough.",
+      ],
+      [
+        "Un serveur Plex lié s’ajoute avec « Se connecter avec Plex » : on choisit le serveur dans la liste, l’adresse se remplit. La saisie du jeton reste dans les options avancées.",
+        "A linked Plex server is added with “Sign in with Plex”: pick the server from the list and the address is filled in. Entering a token remains under the advanced options.",
+      ],
+      [
+        "Quand le serveur Plex refuse l’adresse d’Ether (pare-feu, reverse proxy, CrowdSec), la console le dit et les essais s’espacent.",
+        "When the Plex server refuses Ether’s address (firewall, reverse proxy, CrowdSec), the console says so and retries slow down.",
+      ],
+      [
+        "Si une association existante utilise le jeton d’un autre compte, l’envoi vers Plex et l’import complet sont coupés pour cette personne. Les historiques déjà importés ne sont pas modifiés.",
+        "If an existing mapping uses another account’s token, sending to Plex and full imports are turned off for that person. History already imported is left unchanged.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-16-lecture-plex-alldebrid",
+    version: "0.2.37-remix.229.1",
+    date: "2026-12-16",
+    title: ["Lecture Plex avec AllDebrid", "Plex playback with AllDebrid"],
+    items: [
+      [
+        "Corrige le message « Not available yet. » qui pouvait s’afficher au lancement d’un titre disponible uniquement via AllDebrid.",
+        "Fixes the “Not available yet.” message that could appear when starting a title available only through AllDebrid.",
+      ],
+      [
+        "Un déblocage AllDebrid réservé à la lecture n’est plus signalé comme une panne du compte.",
+        "An AllDebrid unlock reserved for playback is no longer reported as an account failure.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-16-modeles-disposition",
+    version: "0.2.37-remix.228.1",
+    date: "2026-12-16",
+    title: ["Modèles de disposition", "Layout templates"],
+    items: [
+      [
+        "Un bouton « Modèles » ouvre le même panneau depuis les écrans d’accueil, les bibliothèques, les collections et la fiche d’un profil : choisissez les éléments à enregistrer, puis appliquez à tout le monde ou à certains profils.",
+        "A “Templates” button opens the same panel from home screens, libraries, collections and a profile page: choose what to save, then apply to everyone or to selected profiles.",
+      ],
+      [
+        "Chaque application montre d’abord un aperçu et peut être annulée depuis l’historique. Les profils, les droits, les sources et les bibliothèques masquées ne sont pas modifiés.",
+        "Every application shows a preview first and can be undone from the history. Profiles, permissions, sources and hidden libraries are left unchanged.",
+      ],
+      [
+        "Un modèle s’exporte en fichier et s’importe sur un autre serveur, avec correspondance des noms et recréation en un clic des collections à règles manquantes.",
+        "A template exports to a file and imports on another server, with name matching and one-click recreation of missing rule-based collections.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-16-rangees-profils-restreints",
+    version: "0.2.37-remix.227.1",
+    date: "2026-12-16",
+    title: ["Rangées des profils restreints", "Rows for restricted profiles"],
+    items: [
+      [
+        "Un profil limité à des bibliothèques à règles voit de nouveau les rangées de collection, réduites aux titres de ses bibliothèques, dans les applications et dans l’aperçu des écrans d’accueil.",
+        "A profile limited to rule-based libraries sees collection rows again, reduced to the titles of its libraries, in the apps and in the home screen preview.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-15-themes-coherence",
+    version: "0.2.37-remix.225.1",
+    date: "2026-12-15",
+    title: ["Cohérence des bibliothèques à thème", "Themed library consistency"],
+    items: [
+      [
+        "Une bibliothèque à thème n’ouvre que les titres de son type, son onglet Collections reste réduit à ses rangées (même paginé), et un échec de lecture des collections ne vide plus les thèmes.",
+        "A themed library only opens titles of its own type, its Collections tab stays limited to its rows (even when paged), and a collection read failure no longer empties the themes.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-15-droits-cartes",
+    version: "0.2.37-remix.224.1",
+    date: "2026-12-15",
+    title: ["Droits des cartes de collection", "Collection card permissions"],
+    items: [
+      [
+        "Une carte de collection (et sa page) n’apparaît plus à un spectateur qui n’a pas accès à l’un des dossiers locaux de la collection, et le droit d’accès à une bibliothèque personnalisée se relit à jour après une révocation.",
+        "A collection card (and its page) no longer appears to a viewer without access to one of the collection’s local folders, and custom library access is read fresh after a revocation.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-15-collections-limite",
+    version: "0.2.37-remix.223.1",
+    date: "2026-12-15",
+    title: ["Limite des collections", "Collection limits"],
+    items: [
+      [
+        "Remix filtre les titres avant d’appliquer la rotation et la limite de la collection. Une rangée limitée à quatre titres en affiche deux si seuls deux titres remplissent les critères.",
+        "Remix filters titles before applying collection rotation and limits. A row capped at four titles shows two if only two qualify.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-15-migrations-collections",
+    version: "0.2.37-remix.222.1",
+    date: "2026-12-15",
+    title: ["Migrations des collections", "Collection migrations"],
+    items: [
+      [
+        "Une installation neuve dispose de la file de reconstruction des collections, qui lui manquait.",
+        "A new installation now has the collection rebuild queue it used to lack.",
+      ],
+      [
+        "Une base issue d’Ether officiel ou d’un ancien Remix se met à niveau sans erreur, et les collections masquées le restent.",
+        "A database coming from official Ether or an older Remix upgrades without error, and hidden collections stay hidden.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-alkodiques-fichiers",
+    version: "0.2.37-remix.221.1",
+    date: "2026-12-14",
+    title: ["Noms de fichiers Alkodiques", "Alkodiques filenames"],
+    items: [
+      [
+        "Remix reconnaît les séries comme 1923, les années d’édition et les numéros d’épisode comme 05E08 ou S02E05MULTi. Les fichiers concernés sont réexaminés automatiquement.",
+        "Remix recognises shows like 1923, edition years and episode labels such as 05E08 or S02E05MULTi. Affected files are checked again automatically.",
+      ],
+      [
+        "Pour les films, Remix distingue les canaux audio collés au codec, comme 5.1x265, d’un numéro d’épisode.",
+        "For movies, Remix distinguishes audio channels joined to the codec, such as 5.1x265, from episode numbers.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-alkodiques-homonymes",
+    version: "0.2.37-remix.220.1",
+    date: "2026-12-14",
+    title: ["Films homonymes dans Alkodiques", "Alkodiques movies with the same title"],
+    items: [
+      [
+        "Après un import, Remix vérifie à nouveau les films qui portent le même titre à un an d’intervalle et écarte les fichiers ambigus.",
+        "After an import, Remix rechecks movies that share a title one year apart and excludes ambiguous files.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-alkodiques",
+    version: "0.2.37-remix.219.1",
+    date: "2026-12-14",
+    title: ["Fiches et épisodes Alkodiques", "Alkodiques titles and episodes"],
+    items: [
+      [
+        "Dans Sources → Alkodiques, activez l’import des fiches manquantes pour compléter le catalogue sans masquer vos autres sources.",
+        "Under Sources → Alkodiques, enable missing title imports to complete your catalogue while keeping other sources visible.",
+      ],
+      [
+        "Remix reconnaît les numéros de saison et d’épisode écrits en français et vérifie l’année de la saison. Pour les films, un an d’écart est admis sous conditions.",
+        "Remix recognises French season and episode labels and checks season years. Movies can match across a one-year gap under specific conditions.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-plexamp",
+    version: "0.2.37-remix.218.1",
+    date: "2026-12-14",
+    title: ["Files de lecture Plexamp", "Plexamp play queues"],
+    items: [
+      [
+        "Les files utilisent des identifiants compatibles avec Plexamp. La forme d’onde reste plate faute de mesures audio.",
+        "Queue items now use Plexamp-compatible IDs. The waveform stays flat because audio measurements are unavailable.",
+      ],
+      [
+        "Avec OpenDeezer ou Audius seuls, les pistes distantes sont annoncées en MP3. OpenDeezer conserve aussi le dernier bloc du flux.",
+        "Remote tracks are marked as MP3 when only OpenDeezer or Audius is enabled. OpenDeezer also keeps the final stream block.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-ether-040-local",
+    version: "0.2.37-remix.217.1",
+    date: "2026-12-14",
+    title: ["Dossiers locaux et collections favorites", "Local folders and favourite collections"],
+    items: [
+      [
+        "Dans Bibliothèques, ajoutez vos dossiers de films, séries ou vidéos personnelles. Ether 0.4.0 conserve les titres au catalogue si un disque est déconnecté.",
+        "Add movie, TV or personal video folders under Libraries. Ether 0.4.0 keeps titles in the catalogue when a drive goes offline.",
+      ],
+      [
+        "Marquez vos collections favorites pour les retrouver dans la console. Chaque compte a sa propre sélection.",
+        "Mark favourite collections to find them in the console. Each account has its own selection.",
+      ],
+      [
+        "Les profils limités à des bibliothèques personnalisées peuvent reprendre les titres autorisés sans ouvrir les sections générales.",
+        "Profiles limited to custom libraries can resume allowed titles without access to the main sections.",
+      ],
+      [
+        "Plex demande les résumés et accroches dans la langue du catalogue. Les anciennes fiches se renouvellent à la consultation.",
+        "Plex requests summaries and taglines in the catalogue language. Existing entries refresh when opened.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-14-alldebrid-playback",
+    version: "0.2.37-remix.216.1",
+    date: "2026-12-14",
+    title: ["AllDebrid attend la lecture", "AllDebrid waits for playback"],
+    items: [
+      [
+        "Parcourez les fiches sans débloquer de lien AllDebrid. Remix attend la lecture, regroupe les demandes simultanées pour un même lien et espace les appels par compte. La page des débrideurs indique combien de liens ont été générés, utilisés ou abandonnés.",
+        "Browse details without unlocking AllDebrid links. Remix waits for playback, combines concurrent requests for the same link and spaces API calls per account. The debrid page shows generated, used and abandoned links.",
+      ],
+    ],
+  },
+  {
+    id: "2026-12-13-plex-watched-library-import",
+    version: "0.2.37-remix.215.1",
     date: "2026-12-13",
     title: ["Import Plex des marques vues", "Plex watched library import"],
     items: [
@@ -848,8 +1131,8 @@ export const REMIX_UPDATES = [
     title: ["Recommandations et synchronisation Ether", "Recommendations and Ether sync"],
     items: [
       [
-        "Nuvio : chaque spectateur peut relier son profil Nuvio (Profil › Connexion et appareils › Nuvio). La reprise et l'historique se synchronisent dans les deux sens (toutes les 5 minutes, réglable), et le lien Stremio du spectateur s'installe dans Nuvio en un clic. L'addon Ether déclare aussi les ressources Stremio « player » et « library » : Nuvio TV (1.2.0-beta.2 ou plus) y signale la lecture, la liste de suivi et les titres vus.",
-        "Nuvio: each viewer can link their Nuvio profile (Profile › Sign-in & devices › Nuvio). Resume points and history sync both ways (every 5 minutes, adjustable), and the viewer's Stremio link installs into Nuvio in one click. The Ether addon also declares the Stremio “player” and “library” resources: Nuvio TV (1.2.0-beta.2 or later) reports playback, watchlist and watched titles through them.",
+        "Nuvio : chaque spectateur peut relier son profil Nuvio (Profil › Connexion et appareils › Accès et appareils › Connecter des applications). La reprise et l'historique se synchronisent dans les deux sens (toutes les 5 minutes, réglable), et le lien Stremio du spectateur s'installe dans Nuvio en un clic. L'addon Ether déclare aussi les ressources Stremio « player » et « library » : Nuvio TV (1.2.0-beta.2 ou plus) y signale la lecture, la liste de suivi et les titres vus.",
+        "Nuvio: each viewer can link their Nuvio profile (Profile › Sign-in & devices › Access & devices › Connect apps). Resume points and history sync both ways (every 5 minutes, adjustable), and the viewer's Stremio link installs into Nuvio in one click. The Ether addon also declares the Stremio “player” and “library” resources: Nuvio TV (1.2.0-beta.2 or later) reports playback, watchlist and watched titles through them.",
       ],
       [
         "Stremio : deux liens au choix par profil. « Avec les catalogues du profil » publie aussi une rangée par collection des bibliothèques Remix accordées (contrôle parental et langue respectés) ; « Uniquement les fichiers » ne publie aucun catalogue et ne sert qu’à lire. Les liens déjà installés gagnent les catalogues Remix.",

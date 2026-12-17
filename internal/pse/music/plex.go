@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -125,6 +126,25 @@ func (q *psemReq) artistMD(a Artist) model.Metadata {
 	q.section(&md)
 	q.userState(&md, KindArtist, a.ID)
 	return md
+}
+
+const psemArtistArtTag = "wiki"
+
+func (q *psemReq) enrichArtist(md *model.Metadata, id int64) {
+	ctx, cancel := context.WithTimeout(q.ctx(), 6*time.Second)
+	defer cancel()
+	info := q.m.plexArtistInfo(ctx, id)
+	md.Summary = info.Bio
+	for _, genre := range info.Genres {
+		md.Genre = append(md.Genre, model.Tag{Tag: genre})
+	}
+	if info.Country != "" {
+		md.Country = append(md.Country, model.Tag{Tag: info.Country})
+	}
+	md.Art = md.Thumb
+	if info.Art != "" {
+		md.Art = "/library/metadata/" + md.RatingKey + "/art/" + psemArtistArtTag
+	}
 }
 
 func (q *psemReq) albumMD(a Album) model.Metadata {
@@ -259,6 +279,8 @@ func psemCandidate(r *http.Request) bool {
 	case strings.HasPrefix(p, "/music/"), strings.HasPrefix(p, "/music."), strings.HasPrefix(p, "/library/sections/"+strconv.Itoa(pseMusicSection)),
 		strings.HasPrefix(p, "/hubs/sections/"+strconv.Itoa(pseMusicSection)), p == "/hubs/search":
 		return true
+	case strings.HasPrefix(p, "/library/streams/"):
+		return (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasSuffix(p, "/levels")
 	case strings.HasPrefix(p, "/playQueues/"):
 		return psemQueueRe.MatchString(p)
 	case p == "/playlists" || p == "/playlists/all":
@@ -279,6 +301,34 @@ func (q *psemReq) serve() bool {
 	v := q.r.URL.Query()
 	sec := "/library/sections/" + strconv.Itoa(pseMusicSection)
 	switch {
+	case strings.HasPrefix(p, "/library/streams/"):
+		key := strings.TrimSuffix(strings.TrimPrefix(p, "/library/streams/"), "/levels")
+		kind, _, ok := psemParse(key)
+		if !ok || kind != psemTrack {
+			return false
+		}
+		// Plexamp attend une enveloppe même en l’absence de mesures du fournisseur.
+		n, err := strconv.Atoi(v.Get("subsample"))
+		if err != nil || n <= 0 {
+			n = 128
+		}
+		n = min(n, 4096)
+		type level struct {
+			V any `plex:"v"`
+		}
+		levels := make([]level, n)
+		var value any = "-20.0"
+		if q.p.JSON {
+			value = -20.0
+		}
+		for i := range levels {
+			levels[i].V = value
+		}
+		q.p.Write(q.w, q.r, &struct {
+			Size   int     `plex:"size"`
+			Levels []level `plex:"Level"`
+		}{n, levels})
+		return true
 	case p == sec || p == sec+"/":
 		q.sectionRoot()
 		return true
@@ -646,6 +696,36 @@ func (q *psemReq) metadata(segs []string) bool {
 			http.Error(q.w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 			return true
 		}
+		// Fiche détaillée d'un artiste : artistes proches (étiquettes
+		// Similar, et rangées Related si le client les demande).
+		if len(refs) == 1 && first.kind == psemArtist {
+			q.enrichArtist(&out[0], first.id)
+			for _, a := range q.m.Similar(q.ctx(), first.id, 20) {
+				out[0].Similar = append(out[0].Similar, model.Tag{Tag: a.Name})
+			}
+			if v := q.r.URL.Query().Get("includePopularLeaves"); v == "1" || strings.EqualFold(v, "true") {
+				if top := q.popularTracks(first.id, 10); len(top) > 0 {
+					out[0].PopularLeaves = &model.PopularLeaves{
+						Key: "/library/metadata/" + out[0].RatingKey + "/popular", Size: len(top), Metadata: top,
+					}
+				}
+			}
+			if v := q.r.URL.Query().Get("includeRelated"); v == "1" || strings.EqualFold(v, "true") {
+				if hubs := q.relatedHubList(first.kind, first.id); len(hubs) > 0 {
+					out[0].Related = &model.Related{Hub: hubs}
+				}
+			}
+		}
+		q.p.Write(q.w, q.r, q.container(out, ""))
+	case "related":
+		return q.relatedHubs(segs[0])
+	case "similar":
+		q.similarArtists(first.kind, first.id)
+	case "popular":
+		var out []model.Metadata
+		if first.kind == psemArtist {
+			out = q.popularTracks(first.id, 50)
+		}
 		q.p.Write(q.w, q.r, q.container(out, ""))
 	case "children":
 		var out []model.Metadata
@@ -710,9 +790,14 @@ func (q *psemReq) image(kind int, id int64, tag string, size int) {
 			return
 		}
 	case psemArtist:
-		if a, _, err := q.m.ArtistAlbums(q.ctx(), id); err == nil && a.Picture != "" {
-			q.m.RelayImage(q.w, q.r, 'p', a.Picture, size)
-			return
+		if a, _, err := q.m.ArtistAlbums(q.ctx(), id); err == nil {
+			if tag == psemArtistArtTag && q.m.relayArtistArt(q.w, q.r, id) {
+				return
+			}
+			if a.Picture != "" {
+				q.m.RelayImage(q.w, q.r, 'p', a.Picture, size)
+				return
+			}
 		}
 	case psemAlbum:
 		if a, _, err := q.m.AlbumTracks(q.ctx(), id); err == nil && a.Cover != "" {
@@ -728,12 +813,28 @@ func (q *psemReq) image(kind int, id int64, tag string, size int) {
 	http.Error(q.w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 }
 
+// psemPhotoPath déroule jusqu'à trois URL de transcodage imbriquées
+// par Plexamp sur Mac avant de renvoyer le chemin de l'image.
+func psemPhotoPath(raw string) string {
+	for depth := 0; ; depth++ {
+		u, err := url.Parse(raw)
+		if err != nil || u.Path == "" {
+			return raw
+		}
+		if depth == 3 || u.Path != "/photo/:/transcode" {
+			return u.Path
+		}
+		nested := u.Query().Get("url")
+		if nested == "" {
+			return u.Path
+		}
+		raw = nested
+	}
+}
+
 // photo traite /photo/:/transcode?url=/library/metadata/{rk}/thumb/{tag}.
 func (q *psemReq) photo(v url.Values) bool {
-	raw := v.Get("url")
-	if u, err := url.Parse(raw); err == nil && u.Path != "" {
-		raw = u.Path
-	}
+	raw := psemPhotoPath(v.Get("url"))
 	if m := psemPlaylistRe.FindStringSubmatch(raw); m != nil && strings.HasPrefix(raw, "/playlists/") {
 		kind, id, ok := psemParse(m[1])
 		if !ok || kind != psemPlaylist {
@@ -865,6 +966,14 @@ var psemQueues = struct {
 	order []int64
 }{next: 7_000_000_000, byID: map[int64]*psemQueue{}}
 
+// Plexamp lit les éléments en int32. Les 200 files conservées disposent
+// chacune d’une plage distincte, y compris au retour à la première plage.
+const psemQueueCapacity = 1_000_000
+
+func psemItemBase(id int64) int64 {
+	return 1_900_000_000 + (id-7_000_000_000)%240*psemQueueCapacity
+}
+
 func psemStore(pq *psemQueue) {
 	psemQueues.Lock()
 	defer psemQueues.Unlock()
@@ -932,6 +1041,10 @@ func (q *psemReq) playQueue(rest string, v url.Values) bool {
 		if !ok {
 			return false
 		}
+		if len(tracks) > psemQueueCapacity {
+			q.w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return true
+		}
 		pq := &psemQueue{owner: q.viewer, tracks: tracks, uri: v.Get("uri"), version: 1}
 		if m := psemMetaRe.FindStringSubmatch(v.Get("key")); m != nil {
 			if _, id, ok := psemParse(m[1]); ok {
@@ -963,6 +1076,11 @@ func (q *psemReq) playQueue(rest string, v url.Values) bool {
 	switch {
 	case q.r.Method == http.MethodPut && len(parts) == 1:
 		if more, ok := q.tracksForURI(v.Get("uri")); ok {
+			if len(more) > psemQueueCapacity-len(pq.tracks) {
+				psemQueues.Unlock()
+				q.w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return true
+			}
 			if v.Get("next") == "1" {
 				at := min(pq.selected+1, len(pq.tracks))
 				pq.tracks = append(pq.tracks[:at], append(more, pq.tracks[at:]...)...)
@@ -978,10 +1096,13 @@ func (q *psemReq) playQueue(rest string, v url.Values) bool {
 		pq.shuffled = false
 		pq.version++
 	case q.r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "items":
-		if item, err := strconv.ParseInt(parts[2], 10, 64); err == nil {
-			i := int(item - pq.id*1000 - 1)
+		if item, err := strconv.ParseInt(parts[2], 10, 32); err == nil {
+			i := int(item - psemItemBase(pq.id) - 1)
 			if i >= 0 && i < len(pq.tracks) {
 				pq.tracks = append(pq.tracks[:i], pq.tracks[i+1:]...)
+				if i < pq.selected {
+					pq.selected--
+				}
 				if pq.selected >= len(pq.tracks) {
 					pq.selected = max(0, len(pq.tracks)-1)
 				}
@@ -989,8 +1110,8 @@ func (q *psemReq) playQueue(rest string, v url.Values) bool {
 			}
 		}
 	}
-	if sel, err := strconv.ParseInt(v.Get("playQueueItemID"), 10, 64); err == nil {
-		if i := int(sel - pq.id*1000 - 1); i >= 0 && i < len(pq.tracks) {
+	if sel, err := strconv.ParseInt(v.Get("playQueueItemID"), 10, 32); err == nil {
+		if i := int(sel - psemItemBase(pq.id) - 1); i >= 0 && i < len(pq.tracks) {
 			pq.selected = i
 		}
 	}
@@ -1020,7 +1141,7 @@ func (q *psemReq) writeQueue(pq *psemQueue) {
 	mc := psemContainer()
 	selItem, selKey := int64(0), ""
 	if sel < len(tracks) {
-		selItem, selKey = id*1000+int64(sel)+1, psemKey(psemTrack, tracks[sel].ID)
+		selItem, selKey = psemItemBase(id)+int64(sel)+1, psemKey(psemTrack, tracks[sel].ID)
 	}
 	mc.Extra = []model.Attr{
 		model.A("playQueueID", id),
@@ -1034,7 +1155,7 @@ func (q *psemReq) writeQueue(pq *psemQueue) {
 	}
 	for i, t := range tracks {
 		md := q.trackMD(t)
-		md.PlayQueueItemID = id*1000 + int64(i) + 1
+		md.PlayQueueItemID = psemItemBase(id) + int64(i) + 1
 		mc.Metadata = append(mc.Metadata, md)
 	}
 	mc.Size = len(mc.Metadata)

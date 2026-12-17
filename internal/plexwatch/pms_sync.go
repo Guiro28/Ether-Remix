@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"net/http"
 	"sort"
 	"strconv"
@@ -38,12 +39,7 @@ const (
 	pmsNoMatchRetry = 24 * time.Hour
 )
 
-var (
-	pmsMovieMin   = int64(core.MovieKey(0))
-	pmsMovieMax   = int64(core.ShowKey(0))
-	pmsEpisodeMin = int64(core.EpisodeKey(0, 0, 0))
-	pmsEpisodeMax = int64(core.CollectionKey(0))
-)
+var pmsWatchKind = store.RatingKeyKindSQL("rating_key") + " IN (1,4)"
 
 // viewerWatchCounts counts one viewer's own watched and in-progress movie and
 // episode rows on the primary key of state_watch, never touching the catalogue.
@@ -53,8 +49,7 @@ func (s *Servers) viewerWatchCounts(ctx context.Context, userID int64) (watched,
 		COALESCE(SUM(CASE WHEN view_count=0 AND view_offset_ns>0 THEN 1 ELSE 0 END), 0)
 		FROM state_watch
 		WHERE user_id=? AND (view_count>0 OR view_offset_ns>0)
-		  AND ((rating_key>? AND rating_key<?) OR (rating_key>? AND rating_key<?))`,
-		userID, pmsMovieMin, pmsMovieMax, pmsEpisodeMin, pmsEpisodeMax).Scan(&watched, &inProgress)
+		  AND `+pmsWatchKind, userID).Scan(&watched, &inProgress)
 	return watched, inProgress, err
 }
 
@@ -86,7 +81,7 @@ func (s *Servers) RunOnce(ctx context.Context) {
 	}
 	now := s.now().UnixNano()
 	rows, err := s.db.QueryContext(ctx, `SELECT server_id,account_id FROM plexwatch_pms_viewer
-		WHERE direction<>0 AND next_run<=? AND next_allowed<=? AND lease<=? ORDER BY next_run LIMIT ?`, now, now, now, pmsDuePerTick)
+		WHERE direction<>0 AND next_run<=? AND next_allowed<=? AND lease<=?`+s.pseSkipBlocked()+` ORDER BY next_run LIMIT ?`, now, now, now, pmsDuePerTick)
 	if err != nil {
 		return
 	}
@@ -118,6 +113,7 @@ func (s *Servers) SyncNow(ctx context.Context, id int64) (PMSServer, error) {
 	if err != nil {
 		return PMSServer{}, err
 	}
+	s.pseUnblockServer(id) // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 	rows, err := s.db.QueryContext(ctx, `SELECT account_id FROM plexwatch_pms_viewer WHERE server_id=? AND direction<>0 ORDER BY account_id`, id)
 	if err != nil {
 		return PMSServer{}, err
@@ -150,12 +146,16 @@ type pmsCachedItem struct {
 
 type pmsPair struct {
 	serverID, accountID, userID int64
-	owner                       bool
-	direction, interval         int
-	failures                    int
-	lease                       int64
-	client                      *pmsClient
-	serverToken, writeToken     string
+	// PSE-HOOK: jeton scellé tel que chargé par la passe — voir docs/pse/FORK.fr.md
+	sealedToken             string
+	machineID               string
+	verified                bool
+	owner                   bool
+	direction, interval     int
+	failures                int
+	lease                   int64
+	client                  *pmsClient
+	serverToken, writeToken string
 
 	// Step-aside scan state. A non-nil items map enables the lookup budget.
 	heldLookupsRemaining int
@@ -183,7 +183,7 @@ type pmsPair struct {
 }
 
 func (s *Servers) syncPair(ctx context.Context, serverID, accountID int64) error {
-	if !s.syncEnabled() {
+	if !s.syncEnabled() || s.pseIsBlocked(serverID) { // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 		return nil
 	}
 	now := s.now()
@@ -223,7 +223,7 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 	if err != nil {
 		return nil, err
 	}
-	p := &pmsPair{serverID: serverID, accountID: accountID, lease: lease}
+	p := &pmsPair{serverID: serverID, accountID: accountID, lease: lease, machineID: srv.machineID}
 	var owner int
 	var token string
 	err = s.db.QueryRowContext(ctx, `SELECT user_id,owner,token,direction,interval_min,failures,in_cursor,in_skip,
@@ -239,6 +239,7 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 		return nil, err
 	}
 	p.owner = owner != 0
+	p.sealedToken = token // PSE-HOOK: le contrôle du jeton porte sur celui-ci — voir docs/pse/FORK.fr.md
 	if p.client, err = s.clientFor(srv.baseURL); err != nil {
 		return p, err
 	}
@@ -251,7 +252,7 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 		p.writeToken = p.serverToken
 	}
 	if token != "" {
-		if p.writeToken, err = s.open(token, srv.machineID, "account", strconv.FormatInt(accountID, 10)); err != nil {
+		if p.writeToken, p.verified, err = s.pseOpenAccountToken(token, srv.machineID, accountID); err != nil { // PSE-HOOK: jetons des personnes via plex.tv — voir docs/pse/FORK.fr.md
 			return p, err
 		}
 	}
@@ -259,6 +260,21 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 }
 
 func (s *Servers) runPair(ctx context.Context, p *pmsPair) error {
+	// PSE-HOOK: ne jamais importer ni envoyer avec le jeton d'un autre compte — voir docs/pse/FORK.fr.md
+	if stop, err := s.pseGuardAccountToken(ctx, p); err != nil {
+		return err
+	} else if stop {
+		if p.direction&pmsReceive != 0 && p.inBackfill == pmsBackfillIdle {
+			if err := s.pull(ctx, p); err != nil {
+				return err
+			}
+			p.pulled = true
+		}
+		return errPMSAccountToken
+	}
+	if stop, err := s.pseResolveShareToken(ctx, p); stop || err != nil { // PSE-HOOK: jetons des personnes via plex.tv — voir docs/pse/FORK.fr.md
+		return err
+	}
 	if p.direction&pmsReceive != 0 {
 		if err := s.pull(ctx, p); err != nil {
 			return err
@@ -316,10 +332,14 @@ func (s *Servers) finishPair(ctx context.Context, p *pmsPair, err error) error {
 		default:
 			problem = "error"
 		}
+		problem, delay = pseClassify(ctx, p, err, problem, delay) // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 		if isStatus && st.RetryAfter > delay {
 			delay = min(st.RetryAfter, 24*time.Hour)
 		}
 		nextAllowed = now.Add(delay).UnixNano()
+		if problem == "blocked" { // PSE-HOOK: la pause de blocage est tenue par serveur — voir docs/pse/FORK.fr.md
+			nextAllowed = 0
+		}
 	} else {
 		var curIn, curOut int
 		_ = s.db.QueryRowContext(ctx, `SELECT in_backfill,out_backfill FROM plexwatch_pms_viewer WHERE server_id=? AND account_id=? AND lease=?`,
@@ -344,10 +364,14 @@ func (s *Servers) finishPair(ctx context.Context, p *pmsPair, err error) error {
 	if p.pushed {
 		pushed = now.Unix()
 	}
-	if _, e := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET lease=0,problem=?,failures=?,next_allowed=?,next_run=?,
+	// PSE-HOOK: un blocage n'efface pas une attente 429 — voir docs/pse/FORK.fr.md
+	if _, e := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET lease=0,problem=?,failures=?,next_allowed=CASE WHEN ?='blocked' THEN next_allowed ELSE ? END,next_run=?,
 		last_import=CASE WHEN ?>0 THEN ? ELSE last_import END, last_send=CASE WHEN ?>0 THEN ? ELSE last_send END
 		WHERE server_id=? AND account_id=? AND lease=?`,
-		problem, failures, nextAllowed, next, pulled, pulled, pushed, pushed, p.serverID, p.accountID, p.lease); e != nil {
+		problem, failures, problem, nextAllowed, next, pulled, pulled, pushed, pushed, p.serverID, p.accountID, p.lease); e != nil {
+		return e
+	}
+	if e := s.pseBlockServer(ctx, p.serverID, problem, now.Add(delay).UnixNano()); e != nil { // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 		return e
 	}
 	if isStatus && st.Status == http.StatusTooManyRequests {
@@ -567,7 +591,7 @@ func (s *Servers) saveSent(ctx context.Context, p *pmsPair, key core.RatingKey, 
 	_, err := s.db.ExecContext(ctx, `INSERT INTO plexwatch_pms_sent(server_id,user_id,rating_key,pms_key,remote_watched,local_watched,local_at,offset_ms,sent_at)
 		VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(server_id,user_id,rating_key) DO UPDATE SET pms_key=excluded.pms_key,remote_watched=excluded.remote_watched,
-		  local_watched=excluded.local_watched,local_at=excluded.local_at,offset_ms=excluded.offset_ms,sent_at=excluded.sent_at`,
+		  local_watched=excluded.local_watched,local_at=excluded.local_at,offset_ms=excluded.offset_ms,sent_at=excluded.sent_at,retry_at=0`,
 		p.serverID, p.userID, int64(key), r.pmsKey, store.BoolInt(r.remoteWatched), store.BoolInt(r.localWatched), r.localAt, r.offsetMS, r.sentAt)
 	return err
 }
@@ -647,11 +671,15 @@ type pmsLocalRow struct {
 // push sends Ether changes after the cursor. Only rows whose updated_at
 // moved are read (state_watch_updated index), never the viewer's library.
 func (s *Servers) push(ctx context.Context, p *pmsPair) (int, error) {
+	writes, err := s.retryRetiredMatches(ctx, p)
+	if err != nil || writes >= pmsOutWrites {
+		return writes, err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,view_count,view_offset_ns,watch_at,last_viewed_at,updated_at FROM state_watch
 		WHERE user_id=? AND updated_at>=? AND (updated_at>? OR rating_key>?) ORDER BY updated_at,rating_key LIMIT ?`,
 		p.userID, p.outCursor, p.outCursor, p.outKey, pmsOutRows)
 	if err != nil {
-		return 0, err
+		return writes, err
 	}
 	var batch []pmsLocalRow
 	for rows.Next() {
@@ -659,16 +687,15 @@ func (s *Servers) push(ctx context.Context, p *pmsPair) (int, error) {
 		var key, offset int64
 		if err := rows.Scan(&key, &r.count, &offset, &r.watchAt, &r.viewed, &r.updatedAt); err != nil {
 			rows.Close()
-			return 0, err
+			return writes, err
 		}
 		r.key, r.offset = core.RatingKey(key), time.Duration(offset)
 		batch = append(batch, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return writes, err
 	}
-	writes := 0
 	var cause error
 	for _, r := range batch {
 		if r.key.Kind() == core.KindMovie || r.key.Kind() == core.KindEpisode {
@@ -715,9 +742,8 @@ func (s *Servers) pushBackfill(ctx context.Context, p *pmsPair, budget int) erro
 	for page := 0; page < pmsHistoryPages && budget > 0; page++ {
 		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,view_count,view_offset_ns,watch_at,last_viewed_at,updated_at FROM state_watch
 			WHERE user_id=? AND rating_key>? AND (view_count>0 OR view_offset_ns>0)
-			  AND ((rating_key>? AND rating_key<?) OR (rating_key>? AND rating_key<?))
-			ORDER BY rating_key LIMIT ?`,
-			p.userID, p.outBackfillKey, pmsMovieMin, pmsMovieMax, pmsEpisodeMin, pmsEpisodeMax, pmsOutRows)
+			  AND `+pmsWatchKind+` ORDER BY rating_key LIMIT ?`,
+			p.userID, p.outBackfillKey, pmsOutRows)
 		if err != nil {
 			return err
 		}
@@ -802,26 +828,29 @@ func (s *Servers) pushRowMode(ctx context.Context, p *pmsPair, r pmsLocalRow, ba
 		if remote != nil {
 			return true, nil
 		}
-		if rec.pmsKey == 0 {
-			k, ok, err := s.pmsKeyFor(ctx, p, r.key)
-			if err != nil || !ok {
+		for range 2 {
+			if rec.pmsKey == 0 {
+				k, ok, err := s.pmsKeyFor(ctx, p, r.key)
+				if err != nil || !ok {
+					return false, err
+				}
+				rec.pmsKey = k
+			}
+			md, err := p.client.metadata(ctx, p.writeToken, rec.pmsKey)
+			err = p.writeErr(err)
+			if !isNotFound(err) {
+				if err != nil {
+					return false, err
+				}
+				remote = &md
+				return true, nil
+			}
+			if err := s.retireMatch(ctx, p, r.key, rec.pmsKey, true); err != nil {
 				return false, err
 			}
-			rec.pmsKey = k
-		}
-		md, err := p.client.metadata(ctx, p.writeToken, rec.pmsKey)
-		err = p.writeErr(err)
-		if isNotFound(err) {
-			// The PMS item is gone (deleted or re-added): forget the match.
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM plexwatch_pms_item WHERE server_id=? AND pms_key=?`, p.serverID, rec.pmsKey)
 			rec.pmsKey = 0
-			return false, s.noteUnmatched(ctx, p, "out", r.key.String(), s.localTitle(ctx, r.key), "not_on_server")
 		}
-		if err != nil {
-			return false, err
-		}
-		remote = &md
-		return true, nil
+		return false, s.noteUnmatched(ctx, p, "out", r.key.String(), s.localTitle(ctx, r.key), "not_on_server")
 	}
 	writes := 0
 	switch {
@@ -935,13 +964,80 @@ func (s *Servers) writeRefused(ctx context.Context, p *pmsPair, key core.RatingK
 	if !errors.As(err, &st) || (st.Status != http.StatusNotFound && st.Status != http.StatusBadRequest) {
 		return err
 	}
-	if _, e := s.db.ExecContext(ctx, `DELETE FROM plexwatch_pms_item WHERE server_id=? AND pms_key=?`, p.serverID, pmsKey); e != nil {
-		return e
-	}
-	if _, e := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_sent SET pms_key=0 WHERE server_id=? AND user_id=? AND rating_key=?`, p.serverID, p.userID, int64(key)); e != nil {
-		return e
+	retry := st.Status == http.StatusNotFound
+	if err := s.retireMatch(ctx, p, key, pmsKey, retry); err != nil || retry {
+		return err
 	}
 	return s.noteUnmatched(ctx, p, "out", key.String(), s.localTitle(ctx, key), "not_on_server")
+}
+
+// Retire the match and any stale unmatched backoff together. A bounded retry
+// can then use the latest local state even after the outbound cursor advances.
+func (s *Servers) retireMatch(ctx context.Context, p *pmsPair, key core.RatingKey, pmsKey int64, retry bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plexwatch_pms_item WHERE server_id=? AND pms_key=?`, p.serverID, pmsKey); err != nil {
+		return err
+	}
+	retryAt := int64(0)
+	if retry {
+		retryAt = s.now().Unix()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM plexwatch_pms_unmatched WHERE server_id=? AND user_id=? AND dir='out' AND ref=?`,
+			p.serverID, p.userID, key.String()); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plexwatch_pms_sent(server_id,user_id,rating_key,retry_at)
+		VALUES(?,?,?,?) ON CONFLICT(server_id,user_id,rating_key) DO UPDATE SET pms_key=0,retry_at=excluded.retry_at`,
+		p.serverID, p.userID, key, retryAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Servers) retryRetiredMatches(ctx context.Context, p *pmsPair) (int, error) {
+	now := s.now()
+	rows, err := s.db.QueryContext(ctx, `SELECT w.rating_key,w.view_count,w.view_offset_ns,w.watch_at,w.last_viewed_at
+		FROM plexwatch_pms_sent sent JOIN state_watch w ON w.user_id=sent.user_id AND w.rating_key=sent.rating_key
+		WHERE sent.server_id=? AND sent.user_id=? AND sent.retry_at>0 AND sent.retry_at<=?
+		ORDER BY sent.retry_at,sent.rating_key LIMIT ?`, p.serverID, p.userID, now.Unix(), pmsOutWrites)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var batch []pmsLocalRow
+	for rows.Next() {
+		var r pmsLocalRow
+		var offset int64
+		if err := rows.Scan(&r.key, &r.count, &offset, &r.watchAt, &r.viewed); err != nil {
+			return 0, err
+		}
+		r.offset = time.Duration(offset)
+		batch = append(batch, r)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	rows.Close()
+	writes := 0
+	for _, r := range batch {
+		n, err := s.pushRowMode(ctx, p, r, true)
+		if err != nil {
+			return writes, err
+		}
+		writes += n
+		// Successful reconciliation clears the retry in saveSent. Delay
+		// unresolved matches to give Plex time to finish rescanning.
+		if _, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_sent SET retry_at=?
+			WHERE server_id=? AND user_id=? AND rating_key=? AND retry_at>0`,
+			now.Add(pmsNoMatchRetry).Unix(), p.serverID, p.userID, r.key); err != nil {
+			return writes, err
+		}
+	}
+	return writes, nil
 }
 
 func absDuration(d time.Duration) time.Duration {
@@ -966,9 +1062,7 @@ func (s *Servers) noteUnmatched(ctx context.Context, p *pmsPair, dir, ref, title
 			s.now().Unix(), reason, p.serverID, p.userID, dir, ref)
 		return err
 	}
-	if len(title) > 300 {
-		title = title[:300]
-	}
+	title = textclip.Runes(title, 300)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO plexwatch_pms_unmatched(server_id,user_id,dir,ref,title,reason,seen_at) VALUES(?,?,?,?,?,?,?)
 		ON CONFLICT(server_id,user_id,dir,ref) DO UPDATE SET title=excluded.title,reason=excluded.reason,seen_at=excluded.seen_at`,
 		p.serverID, p.userID, dir, ref, title, reason, s.now().Unix())
@@ -1324,7 +1418,7 @@ func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey)
 
 // tmdbAgrees rejects a movie whose own TMDB identifier names another title.
 func tmdbAgrees(md pmsMetadata, key core.RatingKey) bool {
-	if key.Kind() != core.KindMovie {
+	if key.Kind() != core.KindMovie || key.Allocated() {
 		return true
 	}
 	for _, id := range pmsIDs(md) {

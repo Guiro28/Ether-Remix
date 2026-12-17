@@ -42,7 +42,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 		return nil, position, core.ErrVersionUnreadable
 	}
 
-	if !replaceable || m.deps.FetchNZB == nil {
+	if !replaceable || m.deps.FetchNZB == nil || m.alwaysUsenet() {
 		return nil, position, core.ErrVersionUnreadable
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -79,7 +79,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 		if alt.Protocol != core.ProtocolTorrent || alt.OpensOnDemand() || alt.ID == "" || alt.ID == old.releaseID() ||
 			slices.Contains(tried, alt.ID) || !strings.EqualFold(alt.Info.Edition, old.res.Release.Info.Edition) ||
 			!m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || m.titleReleaseRejected(search, s.ident.key, alt) ||
-			m.releaseNamesakeRejected(search, s, alt) || !releaseMatchesTitle(alt, s.title) {
+			m.releaseNamesakeRejected(search, s, alt) || !m.releaseMatchesTitle(search, alt, s.title) {
 			continue
 		}
 		if !m.attemptAllowed(attempts) {

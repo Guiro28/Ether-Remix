@@ -29,6 +29,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		s.ServeManifest(w, r)
 		return
 	}
+	started := time.Now()
 	s.TouchPlaylist()
 	if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
 		message := "live playlist unavailable"
@@ -54,9 +55,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = s.archivePlaylistLocked()
 	} else if growing && s.archiveInput && s.plan != nil {
 		listed := s.listedLocked(0)
-		body = s.scopePlaylistInit(planPlaylist(s.plan, s.container, s.segName, func(n int) bool {
-			return s.discontBeforeLocked(0, n)
-		}, true, listed == s.total, listed, false))
+		body = planPlaylist(s.plan, s.container, s.segName, s.playlistBoundaryLocked(0), true, listed == s.total, listed, false)
 	} else {
 		body = s.renderPlaylistLocked(0)
 	}
@@ -67,6 +66,9 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = bytes.ReplaceAll(body, []byte("#EXT-X-PLAYLIST-TYPE:VOD\n"), nil)
 		body = bytes.ReplaceAll(body, []byte("#EXT-X-INDEPENDENT-SEGMENTS\n"), nil)
 		body = bytes.Replace(body, []byte("#EXT-X-MEDIA-SEQUENCE:"), []byte("#EXT-X-ALLOW-CACHE:NO\n#EXT-X-MEDIA-SEQUENCE:"), 1)
+	}
+	if r.Method == http.MethodGet {
+		s.noteStartupManifestLocked("hls", started, len(body))
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -92,51 +94,63 @@ func (s *Session) span() time.Duration {
 // playlist without EXT-X-ENDLIST causes RFC 8216 §6.3.3 players (notably
 // AVPlayer on Apple TV) to start three segments from the end as a live edge.
 func (s *Session) renderPlaylistLocked(t int) []byte {
-	return s.scopePlaylistInit(s.renderMediaPlaylistLocked(t))
-}
-
-func (s *Session) scopePlaylistInit(body []byte) []byte {
-	if hasInitSegment(s.container) {
-		name := initSegmentName(s.container)
-		body = bytes.ReplaceAll(body, []byte(`URI="`+name+`"`), []byte(`URI="`+s.scopeMediaName(name)+`"`))
-	}
-	return body
-}
-
-func (s *Session) renderMediaPlaylistLocked(t int) []byte {
 	if s.measuredMKV {
-		return s.measuredMatroskaPlaylistLocked()
+		body := s.measuredMatroskaPlaylistLocked()
+		name := initSegmentName(s.container)
+		return bytes.ReplaceAll(body, []byte(`URI="`+name+`"`), []byte(`URI="`+s.scopeMediaName(name)+`"`))
 	}
 	independent := !s.requireIndependentProof || s.segmentsIndependent
+	boundary := s.playlistBoundaryLocked(t)
 	if s.liveInput && s.total == 0 && !s.isDASH() {
-		return s.livePlaylistLocked(t, func(n int) bool { return s.discontBeforeLocked(t, n) })
+		return s.livePlaylistLocked(t)
 	}
 	if s.total == 0 {
 		s.log.Warn("using growing HLS playlist", "reason", "source duration unavailable")
 	}
 	if s.plan == nil {
 		if s.total > 0 {
-			return mediaPlaylistWithIndependence(s.span(), s.segDur, s.container, s.segName, independent)
+			return mediaPlaylistWithIndependence(s.span(), s.segDur, s.container, s.segName, independent, boundary)
 		}
 		done := make([]int, 0, len(s.done[0]))
 		for n := range s.done[0] {
 			done = append(done, n)
 		}
 		sort.Ints(done)
-		return eventPlaylist(done, s.segDur, s.container, s.endSeg >= 0, s.segName)
+		return eventPlaylist(done, s.segDur, s.container, s.endSeg >= 0, s.segName, boundary)
 	}
-	discont := func(n int) bool { return s.discontBeforeLocked(t, n) }
 	if s.total > 0 {
 		if t == 0 {
 			if s.playlist == nil {
-				s.playlist = planPlaylist(s.plan, s.container, s.segName, discont, false, true, 0, independent)
+				s.playlist = planPlaylist(s.plan, s.container, s.segName, boundary, false, true, 0, independent)
 			}
 			return s.playlist
 		}
-		return planPlaylist(s.plan, s.container, s.segName, discont, false, true, 0, independent)
+		return planPlaylist(s.plan, s.container, s.segName, boundary, false, true, 0, independent)
 	}
 	// Unknown duration: list the contiguous completed prefix.
-	return planPlaylist(s.plan, s.container, s.segName, discont, true, s.endSeg >= 0, s.listedLocked(t), independent)
+	return planPlaylist(s.plan, s.container, s.segName, boundary, true, s.endSeg >= 0, s.listedLocked(t), independent)
+}
+
+func (s *Session) playlistBoundaryLocked(t int) playlistBoundary {
+	return func(b *bytes.Buffer, n int, first bool) {
+		discont := n > 0 && s.discontBeforeLocked(t, n)
+		if !first && !discont {
+			return
+		}
+		init := ""
+		if hasInitSegment(s.container) {
+			init = initSegmentName(s.container)
+			if s.fmp4ResetTracks[t] {
+				scope, _ := s.clockLocked(n, t)
+				saved := s.fmp4Inits[scope]
+				if saved.seq > 0 && (scope.from > 0 || saved.reset) {
+					init = fmt.Sprintf("init-%d.mp4", saved.seq)
+				}
+			}
+			init = s.scopeMediaName(init)
+		}
+		writePlaylistBoundary(b, first, discont, init)
+	}
 }
 
 // liveWindow is how many segments a live playlist lists. It slides: a live
@@ -149,12 +163,12 @@ const liveWindow = 10
 // length ffmpeg actually cut (copy cuts at source keyframes, so lengths
 // vary), and EXT-X-DISCONTINUITY-SEQUENCE counting the discontinuities that
 // slid out (RFC 8216 section 4.3.3.3; Apple authoring rule 8.17).
-func (s *Session) livePlaylistLocked(t int, discont func(int) bool) []byte {
+func (s *Session) livePlaylistLocked(t int) []byte {
 	listed := s.listedLocked(t)
 	first := max(0, listed-liveWindow)
 	discSeq := 0
 	for n := 1; n < first; n++ {
-		if discont(n) {
+		if s.discontBeforeLocked(t, n) {
 			discSeq++
 		}
 	}
@@ -173,15 +187,11 @@ func (s *Session) livePlaylistLocked(t int, discont func(int) bool) []byte {
 	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(math.Ceil(target.Seconds())))
 	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", first)
 	fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", discSeq)
-	if hasInitSegment(s.container) {
-		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initSegmentName(s.container))
-	}
+	boundary := s.playlistBoundaryLocked(t)
+	boundary(&b, first, true)
 	for n := first; n < listed; n++ {
-		if n > 0 && discont(n) {
-			b.WriteString("#EXT-X-DISCONTINUITY\n")
-			if hasInitSegment(s.container) && n > first {
-				fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initSegmentName(s.container))
-			}
+		if n > first {
+			boundary(&b, n, false)
 		}
 		fmt.Fprintf(&b, "#EXTINF:%.6f,\n%s\n", s.liveDurationLocked(t, n).Seconds(), s.segName(n))
 	}
@@ -259,7 +269,7 @@ func (s *Session) rampTranscodesLocked() bool {
 // tracks (t > 0) are steady transcodes of one shape, so only the primary
 // track can have discontinuities.
 func (s *Session) discontBeforeLocked(t, n int) bool {
-	if s.rtxDiscontinuities[n] || s.liveDiscontinuities[n] || (t == 0 && s.copyDiscontinuities[n]) {
+	if s.fmp4Inits[clockScope{t, n}].reset || s.rtxDiscontinuities[n] || s.liveDiscontinuities[n] || (t == 0 && s.copyDiscontinuities[n]) {
 		return true
 	}
 	if s.plan == nil || t != 0 || n <= 0 {
@@ -341,13 +351,33 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 	// mid-playlist (the switch would need a discontinuity the player does
 	// not have); they ramp when Plex restarts the session at the seek
 	// offset, which is the usual seek path.
-	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart {
+	//
+	// An encoder without a fast-start setting (VA-API, QSV) would encode the
+	// ramp with the steady arguments and then restart at its end: one more
+	// device init, input open and seek a few seconds after every seek.
+	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart && s.fastStartChangesLocked(rp.decision) {
 		rp.fastStart = true
 		if end := seg + s.adapt.RampSegs; rp.planEnd < 0 || end < rp.planEnd {
 			rp.planEnd = end
 		}
 	}
 	return rp
+}
+
+// fastStartChangesLocked reports whether a run of decision d would encode
+// with different arguments under FastStart, on this session's current
+// accelerator (CPU after a hardware fallback).
+func (s *Session) fastStartChangesLocked(d core.Decision) bool {
+	if s.m == nil {
+		return true
+	}
+	hw := s.hardware()
+	accel := hw.hw
+	if s.forceCPU {
+		accel = core.HWAccel{Name: AccelNone}
+	}
+	encoder, _ := (runSpec{Info: s.info, Decision: d, Accel: accel, Features: s.featuresForLocked(hw)}).videoEncoder()
+	return fastStartChangesEncoder(encoder)
 }
 
 // trackDecisionLocked is the steady decision of track t: an HLS rung's

@@ -1,5 +1,37 @@
 # Changelog
 
+## Ether-Remix — 2026-12-17
+
+- Nuvio rejoint Plex, Jellyfin et Stremio dans « Connecter des applications » (profil d’un spectateur › Connexion et appareils › Accès et appareils), avec son logo, son statut et le profil lié. Un panneau latéral réunit la liaison en deux étapes, la synchronisation (état, dernier cycle, compteurs, interrupteurs), l’installation d’Ether dans Nuvio (type de lien, affichage Direct, Compact ou Détaillé, QR code à la demande) et « Délier » avec confirmation. Aucune action requise : la liaison existante est conservée.
+- Plex affiche les artistes similaires, les titres populaires et, selon les données disponibles, une fiche enrichie pour les artistes Deezer. Les pistes des singles et EP sans position sont numérotées dans l’ordre (#344).
+- Avec Deezer Premium et une ARL active, OpenDeezer peut demander le FLAC et revenir au MP3 si nécessaire. Activez `PSE_MUSIC_OPENDEEZER_FLAC` pour utiliser cette option, désactivée par défaut (#344).
+- StreamFusion Reborn indexe aussi les séries disponibles uniquement sous forme de pack de première saison. Remix associe les épisodes aux fichiers numérotés du pack (#344).
+- L’échec du chargement d’une liste de plugin ne fait plus planter le serveur (#344).
+
+## Ether-Remix — 2026-12-16
+
+- Les modèles de disposition permettent de prévisualiser une configuration, de l’appliquer par profil, de l’annuler et de la partager en JSON. Le modèle "Famille" fournit des accueils distincts pour adultes et enfants (#334, #340).
+- "Se connecter avec Plex" simplifie l’ajout d’un serveur. Remix récupère les accès des spectateurs via les partages Plex et accélère l’affichage des rangées de l’accueil (#340).
+- AllDebrid peut débloquer un lien dès la décision de lecture Plex. Les vérifications en arrière-plan restent exclues du déblocage (#335).
+- Les bibliothèques à thème respectent le type de contenu et les rangées configurées. Les profils limités à des bibliothèques à règles retrouvent les rangées de collections autorisées (#330, #333).
+- La CI vérifie six paquets supplémentaires et répartit les tests de `internal/app` en deux lots parallèles. Les notifications en double ont été supprimées (#331, #338, #339).
+
+## Ether-Remix — 2026-12-15
+
+- Les migrations des collections acceptent les bases d’Ether officiel et des anciennes versions de Remix. Les installations neuves disposent de la file de reconstruction et les collections masquées le restent (#326).
+- Les collections appliquent la rotation et la limite après le filtrage des titres en français et lisibles (#328).
+- Les cartes de collection respectent les restrictions sur les dossiers locaux, y compris après révocation d’un accès (#329).
+
+## Ether-Remix — 2026-12-14
+
+- Alkodiques (#279) distingue les titres numériques, les titres commençant par une année et les années d’édition. Remix vérifie aussi les numéros sans S ou collés à un mot et distingue `5.1x265` et `7.1x265` des numéros d’épisode. Les anciens rejets concernés sont réexaminés localement.
+- Après un import de fiches, Alkodiques réexamine les correspondances à un an près si un film homonyme apparaît ou disparaît (#279).
+- Alkodiques (#279) permet d’importer les fiches manquantes sans filtrer les autres sources. La console indique combien de fichiers portent une méthode d’identification. Le rapprochement tient compte du titre des films à un an près, des années de saison et des numéros explicites en français.
+- Plexamp (#312) utilise des identifiants d’éléments compatibles avec les entiers signés sur 32 bits. Les niveaux audio de substitution sont constants. Le serveur annonce le MP3 quand les seules sources sont OpenDeezer ou Audius et restitue le dernier bloc OpenDeezer même si la fin du flux arrive séparément.
+- Intégration d’Ether 0.4.0, dossiers vidéo locaux, collections favorites par compte et migration des deux variantes de la base Plex (#283).
+- Les profils limités à des bibliothèques personnalisées retrouvent les titres autorisés dans la découverte et la reprise de lecture. Les restrictions de publication et d’âge restent applicables (#295).
+- Plex reçoit la langue du catalogue. Les résumés et accroches enregistrés dans une autre langue sont remplacés à la consultation sans perdre la classification parentale (#308).
+
 ## Ether-Remix — 2026-12-12
 
 - Animés : correspondances explicites Anime-Lists facultatives, désactivées par défaut, et diagnostic par épisode dans Contenus → Animes. Cache partagé et identifiants canoniques conservés ; rapprochements ambigus exclus. [Guide FR](docs/pse/ANIME.fr.md) · [English guide](docs/pse/ANIME.en.md).

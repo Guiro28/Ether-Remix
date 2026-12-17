@@ -172,25 +172,35 @@ type Release struct {
 	// only: a provider's own answer always wins.
 	DebridCached   []string `json:"debridCached,omitempty"`
 	DebridUncached []string `json:"debridUncached,omitempty"`
+	// PlaybackPluginName is set by the host for sources opened through a
+	// content plugin. It is separate from release discovery and indexer data.
+	PlaybackPluginName string `json:"-"`
+
 	// HTTP stream releases (ProtocolHTTP, additive). StreamURL is the URL
 	// the addon answered with; it and StreamHeaders (request headers the
 	// addon requires) can carry the addon's credentials, so they never
 	// leave the server. StreamOrigin is the owner-configured addon origin
 	PluginStream bool `json:"-"` // direct HTTP link supplied by an Ether plugin
 	// (scheme://host:port), the only private address the URL may reach.
+	StreamProvider   string            `json:"streamProvider,omitempty"` // stored provider connection budget
+	StreamURL        string            `json:"streamUrl,omitempty"`
+	PlainAddonStream bool              `json:"plainAddonStream,omitempty"` // declared no request headers
+	StreamHeaders    map[string]string `json:"streamHeaders,omitempty"`
+	AddonStream      *AddonStreamRef   `json:"addonStream,omitempty"`
+	StreamOrigin     string            `json:"streamOrigin,omitempty"`
 	// StreamDebrid names the provider required to unlock StreamURL, a verified
 	// file link, without adding or checking a magnet. The URL stays server-side.
-	StreamDebrid   string            `json:"streamDebrid,omitempty"`
-	StreamProvider string            `json:"streamProvider,omitempty"` // stored provider connection budget
-	StreamURL      string            `json:"streamUrl,omitempty"`
-	StreamHeaders  map[string]string `json:"streamHeaders,omitempty"`
-	StreamOrigin   string            `json:"streamOrigin,omitempty"`
+	StreamDebrid string `json:"streamDebrid,omitempty"`
 	// StreamOnDemand marks a StreamURL whose source prepares the release
 	// when the link is opened (a Stremio add-on resolving, downloading or
 	// importing it on request), so every open costs the source real work
 	// (additive). See OpensOnDemand.
 	StreamOnDemand bool `json:"streamOnDemand,omitempty"`
 	StreamUncached bool `json:"streamUncached,omitempty"`
+	// Canaux audio collés au codec, par exemple 5.1x265.
+	AlkoAudioCodec bool `json:"alkoAudioCodec,omitempty"`
+	// Année du film confirmée après contrôle du titre et des homonymes.
+	AlkoMovieYear int `json:"alkoMovieYear,omitempty"`
 	// PSE-HOOK: saison et épisode d'un fichier Alkodiques quand ils font foi
 	// contre le nom (additif ; AlkoEpisode 0 : le nom reste contrôlé).
 	AlkoSeason  int `json:"alkoSeason,omitempty"`
@@ -201,6 +211,32 @@ type Release struct {
 	// release (the Newznab "subs" attribute), as release language names.
 	// Empty means the indexer said nothing, not that there are none (additive).
 	IndexerSubtitles []string `json:"indexerSubtitles,omitempty"`
+}
+
+// GrantedLocalFile identifies direct media from a native local file
+// (internal/localmedia, GUID "local-file:<id>") or a plugin's folder
+// grant. Native .strm links have no local media size.
+func (r Release) GrantedLocalFile() bool {
+	if r.Protocol != "direct" {
+		return false
+	}
+	if strings.HasPrefix(r.GUID, "local-file:") {
+		// A .strm link carries no media size; local-file GUIDs are
+		// reserved and stripped from untrusted sources.
+		return r.Size > 0 || strings.HasSuffix(strings.ToLower(r.Name), ".strm")
+	}
+	rest, ok := strings.CutPrefix(r.GUID, "plugin:")
+	_, kind, _ := strings.Cut(rest, ":")
+	return ok && strings.HasPrefix(kind, "file:")
+}
+
+// AddonStreamRef lets playback ask the same source for the same stream
+// without saving the add-on's signed media URL as the stream identity.
+type AddonStreamRef struct {
+	IndexerID string
+	GUIDHash  [32]byte // hash of the original source GUID
+	Identity  string   // a direct stream identity independent of its media host
+	Search    SearchRequest
 }
 
 const AddonSubtitleSealContext = "addon-stream-subtitle"
@@ -238,6 +274,14 @@ func (r Release) IsAddonHTTPStream() bool {
 // parsed TorrentFiles, or 0 when unknown.
 func (r Release) KnownFileCount() int {
 	return max(r.FileCount, len(r.TorrentFiles))
+}
+
+// UsenetEpisodePack reports whether r is a Usenet release that carries more
+// than one episode: a season pack or a range such as S01E59-E70. Such an NZB
+// holds one file set per episode, so playback must narrow it to the wanted
+// episode's files; without that the stream engine plays the biggest file.
+func (r Release) UsenetEpisodePack() bool {
+	return r.Protocol == ProtocolUsenet && (r.Info.FullSeason || len(r.Info.Episodes) > 1)
 }
 
 // PreFetchContentIDPrefix namespaces Usenet pre-fetch content identities
@@ -479,6 +523,7 @@ func (r Release) ProbeContentKeys() []string {
 type Resolution struct {
 	AutoSelectionReason AutoSelectionReason `json:"autoSelectionReason,omitempty"`
 	SelectionDetail     string              `json:"-"`
+	ProfileIdentity     string              `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// HealthVerified means the complete volume sample passed, rather than an
@@ -489,8 +534,10 @@ type Resolution struct {
 	Release         Release   `json:"release"`
 	NZB             []byte    `json:"-"`
 	Alternates      []Release `json:"alternates"` // next candidates, best first
-	FailedReleases  []string  `json:"-"`          // concrete release IDs rejected during this resolve
-	ResolvedAt      time.Time `json:"resolvedAt"`
+	// VerifiedAlternates carries the payloads of checked alternates. Treat it as read-only.
+	VerifiedAlternates map[string][]byte `json:"-"`
+	FailedReleases     []string          `json:"-"` // concrete release IDs rejected during this resolve
+	ResolvedAt         time.Time         `json:"resolvedAt"`
 	// PreferenceFailed is the owner's preferred release (a pin with fallback)
 	// that this resolve tried and could not use before ranking took over.
 	PreferenceFailed string `json:"-"`
@@ -499,6 +546,14 @@ type Resolution struct {
 	PreferenceUsed string `json:"-"`
 	// ValidationFallback is the last unverified candidate after bounded validation.
 	ValidationFallback bool `json:"-"`
+	// DeferredPlaybackHealth permits an explicit Play to open and read this
+	// Usenet payload before the full health verdict when selection is settled
+	// or its ranked health check was inconclusive.
+	DeferredPlaybackHealth bool `json:"-"`
+	// CacheTier is the cache tier the decision gave the chosen copy: 2 =
+	// complete in the segment cache, 1 = the last-played copy, partly cached,
+	// 0 = neither.
+	CacheTier int `json:"-"`
 }
 
 // MatchesVersion compares concrete picks and resolver-validated logical slots.
@@ -571,6 +626,12 @@ const (
 	AudioLanguageModePreferred = "preferred"
 )
 
+const (
+	ThreeDOff     = "off"
+	ThreeDPrefer  = "prefer"
+	ThreeDRequire = "require"
+)
+
 // QualityProfile is an owner-editable rule set ranking releases for the
 // libraries that choose it. One profile serves films and episodes alike;
 // the Episode* fields only apply to episodes.
@@ -611,8 +672,9 @@ type QualityProfile struct {
 	// below ConfiguredMaxHeight. Runtime-only, never persisted.
 	CeilingSource          string   `json:"-"`
 	FallbackBelowMin       bool     `json:"fallbackBelowMin,omitempty"`
-	MinHeight              int      `json:"minHeight"` // floor, e.g. 720
-	AllowHDR               bool     `json:"allowHdr"`  // only applied when the client also supports it
+	MinHeight              int      `json:"minHeight"`            // floor, e.g. 720
+	AllowHDR               bool     `json:"allowHdr"`             // only applied when the client also supports it
+	ThreeDMode             string   `json:"threeDMode,omitempty"` // "off", "prefer", "require", or empty (automatic Prefer on Meta Quest, explicit picks elsewhere)
 	AllowDolbyVision       bool     `json:"allowDolbyVision"`
 	MinSizeMBPerMin        float64  `json:"minSizeMbPerMin"` // size sanity, per minute of runtime (movies, and fallback for TV)
 	MaxSizeMBPerMin        float64  `json:"maxSizeMbPerMin"`
@@ -674,6 +736,15 @@ func (p QualityProfile) SizeBoundsFor(t *Title) (minMBPerMin, maxMBPerMin float6
 		return p.SizeBoundsForKey(EpisodeKey(1, 1, 1))
 	}
 	return p.MinSizeMBPerMin, p.MaxSizeMBPerMin
+}
+
+// SelectionIdentity identifies the profile definition before client limits.
+func (p QualityProfile) SelectionIdentity() string {
+	key := p.SelectionKey
+	if key == "" {
+		key = p.ComputeSelectionKey()
+	}
+	return p.Name + "|" + key
 }
 
 // ComputeSelectionKey returns the canonical key of the configured
@@ -773,4 +844,19 @@ func normalizedReleaseIdentity(name string) string {
 		}
 	}
 	return b.String()
+}
+
+// ReleaseCacheState describes the indexed local segments for one release.
+type ReleaseCacheState struct {
+	Bytes, Size int64
+	LastPlayed  time.Time
+}
+
+// CacheComplete reports whether a release's cached bytes cover its played
+// file completely: at least the file's size (segment headers add ~0.02 %) and
+// no more than 1 % over it. More than that means the release's cache also
+// holds other files under the same id (a music album, a pack), so the bytes
+// cannot prove this file is all there; such a copy is treated as partial.
+func CacheComplete(bytes, size int64) bool {
+	return size > 0 && bytes >= size && bytes-size <= size/100
 }

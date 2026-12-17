@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -48,6 +49,8 @@ type Service struct {
 	searchDone                                chan struct{}
 
 	pluginStreamClient *http.Client
+	// recorder runs scheduled recordings; nil when the app supplies no settings.
+	recorder *dvrRuntime
 
 	ownerGroupsMu          sync.Mutex
 	ownerGroupWriteMu      sync.Mutex
@@ -253,6 +256,7 @@ func New(o Options) (*Service, error) {
 	s.lifetimeStop = make(chan struct{})
 	s.lifetimeDone = make(chan struct{})
 	s.lifetimeWake = make(chan struct{}, 1)
+	s.recorder = newDVRRuntime(s)
 	var exists bool
 	if err := o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_channels LIMIT 1)`).Scan(&exists); err != nil {
 		cancel()
@@ -349,6 +353,9 @@ func (s *Service) ReconcileEnabled() {
 	s.broadcasts.closed = false
 	s.broadcasts.mu.Unlock()
 	s.running = true
+	if tc, ok := s.o.Transcoder.(interface{ PrepareLiveSDR(context.Context) }); ok {
+		tc.PrepareLiveSDR(s.serviceContext())
+	}
 	if s.o.Picker != nil && s.o.Users != nil {
 		s.wg.Add(1)
 		go s.personalLoop()
@@ -372,6 +379,10 @@ func (s *Service) ReconcileEnabled() {
 	go s.maintain()
 	go s.refreshLoop()
 	go s.healthSweepLoop()
+	if s.recorder != nil {
+		s.wg.Add(1)
+		go s.dvrLoop()
+	}
 	s.history.start(s)
 }
 
@@ -416,19 +427,35 @@ func sourceOrigin(src Source) string {
 	return urlOrigin(src.GuideURL)
 }
 
-// ChannelLogoContext trusts a logo only when it targets the exact configured
-// origin that supplied it. Guide fallbacks use their guide source rather than
-// inheriting trust from the channel's playlist source.
+// ChannelLogoContext scopes a logo fetch to the source that supplied it.
 func (s *Service) ChannelLogoContext(ctx context.Context, c Channel, rawURL string, guide bool) context.Context {
 	sourceID := c.SourceID
-	if guide && c.GuideSourceID != "" {
-		sourceID = c.GuideSourceID
+	if guide {
+		sourceID = guideSource(c)
 	}
+	return s.providerArtworkContext(ctx, sourceID, rawURL)
+}
+
+// ProgrammeArtworkContext uses the source of the stored guide row, which can
+// differ from the source that supplies the channel's playlist.
+func (s *Service) ProgrammeArtworkContext(ctx context.Context, p Programme, rawURL string) context.Context {
+	return s.providerArtworkContext(ctx, p.guideArtworkSource, rawURL)
+}
+
+func (s *Service) providerArtworkContext(ctx context.Context, sourceID, rawURL string) context.Context {
 	entry, err := s.sourceEntry(ctx, sourceID)
+	if sourceID != "" {
+		name := providerForInput(entry, StreamSource{ID: sourceID}, nil).provider.SourceName
+		ctx = artwork.WithRemoteSource(ctx, orText(name, sourceID))
+	}
 	if err != nil {
 		return safefetch.WithTrustedOriginFor(ctx, "", rawURL)
 	}
-	return safefetch.WithTrustedOriginFor(ctx, entry.origin, rawURL)
+	origin := entry.origin
+	if safefetch.SameOrigin(entry.guideOrigin, rawURL) {
+		origin = entry.guideOrigin
+	}
+	return safefetch.WithTrustedOriginFor(ctx, origin, rawURL)
 }
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
@@ -1631,7 +1658,19 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 			positions = append(positions, i)
 		}
 	}
-	current, err := s.programmesAt(ctx, guided, now)
+	// Jellyfin channel listings are paged by clients such as Roku. Return
+	// available channels while cold virtual schedules prepare in the background.
+	var ready map[string]bool
+	var current map[int]Programme
+	var err error
+	if logos == nil && core.LiveApp(ctx) == "jellyfin" {
+		ctx, ready, err = s.withOnNowVirtual(ctx, guided)
+		if err == nil {
+			current, err = s.readProgrammesAt(ctx, guided, now, ready)
+		}
+	} else {
+		current, err = s.programmesAt(ctx, guided, now)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1645,7 +1684,7 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 	}
 	out := []Channel{}
 	for i, c := range cs {
-		if !audience[i] {
+		if !audience[i] || (ready != nil && c.Kind == "virtual" && !ready[c.ID]) {
 			continue
 		}
 		var programme *Programme
@@ -1883,6 +1922,7 @@ func (s *Service) programmeAt(ctx context.Context, c Channel, at time.Time) (Pro
 		return Programme{}, false, nil
 	}
 	p.ChannelID = c.ID
+	p.guideArtworkSource = guideSource(c)
 	p.ID = fmt.Sprintf("%s-%d", c.ID, p.Start.UnixMilli())
 	return p, true, nil
 }
@@ -1927,7 +1967,6 @@ func (s *Service) LiveProgrammes(ctx context.Context, c Channel, at time.Time) (
 // programmesAt reads the same latest airing as programmeAt for each channel
 // in one statement, with an indexed seek per distinct guide key.
 func (s *Service) programmesAt(ctx context.Context, cs []Channel, at time.Time) (map[int]Programme, error) {
-	out := make(map[int]Programme, len(cs))
 	if len(cs) > 0 {
 		var err error
 		ctx, err = s.withVirtualGuide(ctx, cs)
@@ -1935,11 +1974,21 @@ func (s *Service) programmesAt(ctx context.Context, cs []Channel, at time.Time) 
 			return nil, err
 		}
 	}
+	return s.readProgrammesAt(ctx, cs, at, nil)
+}
+
+// readProgrammesAt reads existing snapshots and indexed guide rows. A non-nil
+// ready set limits virtual reads to snapshots validated by the caller.
+func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Time, ready map[string]bool) (map[int]Programme, error) {
+	out := make(map[int]Programme, len(cs))
 	type pair struct{ source, channel string }
 	want := map[pair][]int{}
 	var order []pair
 	for i, c := range cs {
 		if c.Kind == "virtual" {
+			if ready != nil && !ready[c.ID] {
+				continue
+			}
 			if c.Personal != nil && c.personalViewer == nil {
 				if v, ok := ctx.Value(loadedPolicyKey{}).(loadedPolicy); ok {
 					c = s.personalChannel(ctx, c, v.user)
@@ -1992,6 +2041,7 @@ SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_programmes p WHER
 		for _, i := range want[k] {
 			q := p
 			q.ChannelID = cs[i].ID
+			q.guideArtworkSource = k.source
 			q.ID = fmt.Sprintf("%s-%d", cs[i].ID, q.Start.UnixMilli())
 			out[i] = q
 		}
@@ -2280,6 +2330,7 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 		for _, c := range byKey[k] {
 			for _, p := range ps {
 				p.ChannelID = c.ID
+				p.guideArtworkSource = k.source
 				p.ID = fmt.Sprintf("%s-%d", c.ID, p.Start.UnixMilli())
 				if export || s.allowedProgramme(ctx, u, c, &p) {
 					out = append(out, p)
@@ -2569,6 +2620,7 @@ func (s *Service) programmesLimitBatch(ctx context.Context, cs []Channel, from, 
 		for _, i := range want[k] {
 			q := p
 			q.ChannelID = cs[i].ID
+			q.guideArtworkSource = k.source
 			q.ID = fmt.Sprintf("%s-%d", cs[i].ID, q.Start.UnixMilli())
 			out[i] = append(out[i], q)
 		}
@@ -2660,7 +2712,8 @@ func (s *Service) Sources(ctx context.Context) ([]Source, error) {
 	return out, s.fillSourceStats(ctx, out)
 }
 func (s *Service) readURL(ctx context.Context, raw string, max int64) (string, error) {
-	return s.readURLWith(ctx, raw, max, nil, "source")
+	text, _, err := s.readURLWith(ctx, raw, max, nil, "source")
+	return text, err
 }
 
 // ImportSource atomically replaces source programming and logs the outcome.

@@ -84,10 +84,11 @@ const (
 
 // AlkoState est l'issue de la publication d'un fichier.
 type AlkoState struct {
-	State     int
-	ReleaseID string
-	TitleKey  core.RatingKey
-	Reason    string
+	LabelState int
+	State      int
+	ReleaseID  string
+	TitleKey   core.RatingKey
+	Reason     string
 }
 
 // AlkoResult : l'état des fichiers jugés (absents : titre pas encore au
@@ -188,6 +189,7 @@ func (p *AlkoPublisher) Publish(ctx context.Context, files []AlkoFile, langFR bo
 	if err != nil {
 		return res, err
 	}
+	var evidence AlkoEvidence
 	var batch []Release
 	references := map[core.RatingKey][]core.Release{}
 	touched := map[core.RatingKey]bool{}
@@ -216,6 +218,10 @@ func (p *AlkoPublisher) Publish(ctx context.Context, files []AlkoFile, langFR bo
 		request, known := AssociationRequest(requests, key, season, episode)
 		skip.Reason = "missing_catalogue_identity"
 		if known {
+			if err := evidence.Bind(ctx, p.DB, request, &rel); err != nil {
+				return res, err
+			}
+			skip.LabelState = evidence.labelState
 			skip.Reason = releaseparse.AssociationReason(request, rel)
 			if skip.Reason == "" {
 				skip.Reason = releaseparse.ReferenceReason(rel)
@@ -242,7 +248,7 @@ func (p *AlkoPublisher) Publish(ctx context.Context, files []AlkoFile, langFR bo
 		}
 		saved := FromCore(core.Title{Key: key, Type: typ}, season, episode, AlkoSourceID, rel, []string{"alldebrid"})
 		batch = append(batch, saved)
-		res.States[f.ID] = AlkoState{State: AlkoPublished, ReleaseID: saved.ID, TitleKey: key}
+		res.States[f.ID] = AlkoState{LabelState: skip.LabelState, State: AlkoPublished, ReleaseID: saved.ID, TitleKey: key}
 		references[referenceKey] = append(references[referenceKey], rel)
 		touched[key] = true
 	}

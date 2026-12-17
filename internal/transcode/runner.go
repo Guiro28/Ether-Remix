@@ -24,6 +24,13 @@ type Command struct {
 	// must not miss its segment deadline because the host is busy.
 	Background      bool
 	PreviewPriority bool
+	hardwareLoad    hardwareLoad
+	hardwareDevice  string
+	// Capability probes deliberately try unsupported profiles and options.
+	hardwareProbe              bool
+	hardwareBackend            string
+	hardwareRejectedParameters func() bool
+	hardwareWait               *time.Duration
 }
 
 // Process is a started long-running command (an ffmpeg HLS run).

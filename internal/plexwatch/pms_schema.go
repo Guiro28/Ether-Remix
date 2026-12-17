@@ -1,6 +1,12 @@
 package plexwatch
 
-import "github.com/braedonsaunders/ether/internal/store"
+import (
+	"context"
+	"database/sql"
+	"slices"
+
+	"github.com/braedonsaunders/ether/internal/store"
+)
 
 // Server-to-server sync with Plex Media Servers the owner runs. These tables
 // are separate from the per-viewer account path (plexwatch_account and
@@ -123,4 +129,38 @@ ALTER TABLE plexwatch_pms ADD COLUMN shares_uplink INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE plexwatch_pms_viewer ADD COLUMN in_library_section TEXT NOT NULL DEFAULT '';
 ALTER TABLE plexwatch_pms_viewer ADD COLUMN in_library_start INTEGER NOT NULL DEFAULT 0;
 `)
+
+	// Ether and Remix shipped different version 6 migrations. Keep the
+	// Remix history and fill in missing columns on either upgrade path.
+	store.Register("plexwatch_pms", 7, "SELECT 1;")
+	store.RegisterApply("plexwatch_pms", 7, reconcilePMSColumns)
+}
+
+func reconcilePMSColumns(ctx context.Context, tx *sql.Tx) error {
+	for _, c := range []struct{ table, name, definition string }{
+		{"plexwatch_pms_viewer", "in_library_section", "TEXT NOT NULL DEFAULT ''"},
+		{"plexwatch_pms_viewer", "in_library_start", "INTEGER NOT NULL DEFAULT 0"},
+		{"plexwatch_pms", "held_capped", "INTEGER NOT NULL DEFAULT 0"},
+		{"plexwatch_pms_sent", "retry_at", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		rows, err := tx.QueryContext(ctx, "SELECT * FROM "+c.table+" WHERE 1=0")
+		if err != nil {
+			return err
+		}
+		cols, err := rows.Columns()
+		closeErr := rows.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if !slices.Contains(cols, c.name) {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE "+c.table+" ADD COLUMN "+c.name+" "+c.definition); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS plexwatch_pms_sent_retry ON plexwatch_pms_sent(server_id,user_id,retry_at,rating_key) WHERE retry_at>0")
+	return err
 }

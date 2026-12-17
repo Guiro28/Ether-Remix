@@ -53,6 +53,7 @@ func startPump(parent context.Context, dec transcode.Decoder) *decoderPump {
 			select {
 			case p.ch <- pumped{frame, err}:
 			case <-ctx.Done():
+				frame.ReleaseVideo()
 				return
 			}
 			if err != nil {
@@ -66,6 +67,10 @@ func startPump(parent context.Context, dec transcode.Decoder) *decoderPump {
 func (p *decoderPump) close() {
 	if p != nil {
 		p.cancel()
+		if p.held != nil {
+			p.held.frame.ReleaseVideo()
+			p.held = nil
+		}
 		go p.dec.Close()
 	}
 }
@@ -78,10 +83,10 @@ type starving interface {
 // candidate in when the current one starves.
 func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame, error) {
 	if d.reopen == nil {
-		return d.Decoder.Next(ctx)
+		return d.currentDecoder().Next(ctx)
 	}
 	if d.cur == nil {
-		d.cur = startPump(d.life, d.Decoder)
+		d.cur = startPump(d.life, d.currentDecoder())
 	}
 	tick := time.NewTicker(splicePoll)
 	defer tick.Stop()
@@ -94,6 +99,8 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 		select {
 		case <-ctx.Done():
 			return transcode.RawFrame{}, ctx.Err()
+		case <-d.life.Done():
+			return transcode.RawFrame{}, d.life.Err()
 		case r := <-d.cur.ch:
 			if r.err == nil {
 				return r.frame, nil
@@ -123,12 +130,14 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			}
 			if !d.replayed(r.frame) {
 				d.cand.held = &r
+			} else {
+				r.frame.ReleaseVideo()
 			}
 		case <-tick.C:
 		}
 		var starved time.Duration
 		var errored bool
-		if source, ok := d.Decoder.(starving); ok {
+		if source, ok := d.currentDecoder().(starving); ok {
 			starved, errored = source.StarvingErrors()
 		}
 		open, switchAfter := quietOpenAfter, quietSwitchAfter
@@ -143,7 +152,10 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			frame := d.cand.held.frame
 			d.cand.held = nil
 			d.cur.close()
-			d.Decoder, d.cur, d.cand = d.cand.dec, d.cand, nil
+			d.decoderMu.Lock()
+			d.decoder = d.cand.dec
+			d.decoderMu.Unlock()
+			d.cur, d.cand = d.cand, nil
 			d.planner.logger().Info("live input spliced to a new decoder", "input", d.sourceID, "reason", "stream change", "starved", starved, "confirmed", failed)
 			return frame, nil
 		case d.cand != nil && time.Since(d.cand.opened) >= steadyFirstFrameRejoin:
@@ -204,9 +216,13 @@ func (d *providerBroadcastDecoder) Close() error {
 	if d.cancel != nil {
 		d.cancel()
 	}
+	if d.reopen != nil {
+		d.nextMu.Lock()
+		defer d.nextMu.Unlock()
+	}
 	d.cand.close()
 	if d.cur != nil {
 		d.cur.cancel()
 	}
-	return d.Decoder.Close()
+	return d.currentDecoder().Close()
 }

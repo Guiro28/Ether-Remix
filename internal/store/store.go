@@ -343,7 +343,7 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	cacheKiB, mmapBytes := sqliteCachePragmas(path)
 	log.Info("store: sqlite page cache sized from host memory",
 		"cache_kib_per_conn", cacheKiB, "warm_conns", sqliteIdleConns, "mmap_bytes", mmapBytes)
-	dsn := "file:" + path + "?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
+	dsn := sqliteFileURI(path) + "?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
 		fmt.Sprintf("&_pragma=cache_size(%d)&_pragma=mmap_size(%d)&_pragma=journal_size_limit(%d)", -cacheKiB, mmapBytes, journalSizeLimit)
 	if path == ":memory:" {
 		// Only migratedImage opens ":memory:" here, to build the image every
@@ -356,7 +356,11 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 		return nil, err
 	}
 	if path != ":memory:" {
-		if st, err := os.Stat(path); errors.Is(err, os.ErrNotExist) || (err == nil && st.Size() == 0) {
+		newDB, err := checkSQLiteStartupFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if newDB {
 			// A new database is written whole from the migrated image, so a
 			// crash leaves either no database or a complete one.
 			image, err := migratedImage(ctx, progress)
@@ -374,19 +378,39 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	}
 	if path == ":memory:" {
 		db.SetMaxOpenConns(1)
-	} else if ok, err := snapshotBeforeMigrate(ctx, db, path, registered(), files, progress); err != nil {
-		// Best effort: a full disk or read-only directory must not stop
-		// the server from starting.
-		log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
-	} else if ok {
-		log.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
+	} else {
+		// WAL mode persists in the database. Set it at startup only so
+		// opening another pooled connection for a SELECT does not try to
+		// change journal mode while the database is serving requests.
+		var mode string
+		if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if !strings.EqualFold(mode, "wal") {
+			db.Close()
+			return nil, fmt.Errorf("store: could not enable WAL mode (got %q)", mode)
+		}
+	}
+	if path != ":memory:" {
+		ok, err := snapshotBeforeMigrate(ctx, db, path, registered(), files, progress)
+		if err != nil {
+			// Best effort: a full disk or read-only directory must not stop
+			// the server from starting.
+			log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
+		} else if ok {
+			log.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
+		}
 	}
 	if err := migrateSQLiteWithLog(ctx, db, log, progress); err != nil {
 		db.Close()
 		return nil, err
 	}
 	if path != ":memory:" {
-		finishPreMigrate(path)
+		if err := verifyPreMigrate(ctx, db, path); err != nil {
+			db.Close()
+			return nil, err
+		}
 		warnSchemaAhead(ctx, db, log, path+PreMigrateSuffix)
 		// Finish the transition from the old numbered snapshot format.
 		// Retiring the current recovery snapshot by age is scheduled upkeep.
@@ -413,19 +437,14 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 
 // protectDBFiles keeps a database file and its SQLite sidecars owner-only,
 // since ether.db holds tokens and credentials. SQLite creates -wal, -shm
-// and -journal with the database file's mode, so creating the file 0600
-// first covers new sidecars; existing files lose group and other access.
+// and -journal with the database file's mode. The initial image is written
+// with mode 0600; existing files lose group and other access.
 // Files owned by another user are left alone. On Windows the data
 // directory's ACL protects them instead.
 func protectDBFiles(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE, 0o600)
-	if err != nil {
-		return err
-	}
-	f.Close()
 	for _, p := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
 		fi, err := os.Stat(p)
 		if errors.Is(err, fs.ErrNotExist) {

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // sanitizeDiagnostics drops URLs (relay grants, provider tokens) from decoder
@@ -11,7 +12,7 @@ import (
 func sanitizeDiagnostics(s string) string {
 	s = logredact.Source(s)
 	if len(s) > 900 {
-		s = s[:900] + "…"
+		s = textclip.Bytes(s, 900) + "…"
 	}
 	return s
 }
@@ -86,9 +87,13 @@ func (p *providerBroadcastPlanner) healthAttrs() []any {
 	if a == nil || a.link == nil {
 		return []any{"source", "none"}
 	}
+	attrs := []any{"source", a.src.ID}
+	if reason := a.link.decode.FallbackReason(); reason != "" {
+		attrs = append(attrs, "videoInput", "CPU", "videoInputFallback", reason)
+	}
 	h, ok := p.s.inputHealth(a.link.ss)
 	if !ok {
-		return []any{"source", a.src.ID, "transport", "unknown", "grant", p.s.healthGrant(a.link.ss) != nil}
+		return append(attrs, "transport", "unknown", "grant", p.s.healthGrant(a.link.ss) != nil)
 	}
 	behind := any("unknown")
 	p.mu.Lock()
@@ -105,11 +110,11 @@ func (p *providerBroadcastPlanner) healthAttrs() []any {
 		}
 		behind = d.Round(time.Millisecond)
 	}
-	return []any{"source", a.src.ID, "transport", h.Kind, "behindLive", behind,
+	return append(attrs, "transport", h.Kind, "behindLive", behind,
 		"reserve", h.ReserveDepth.Round(time.Millisecond), "reserveTarget", h.Target, "paceAhead", h.PaceAhead.Round(time.Millisecond), "readers", h.Readers, "readerSpread", h.Spread.Round(time.Millisecond),
 		"dataAge", h.DataAge.Round(time.Millisecond), "stallAfter", h.StallAfter.Round(time.Millisecond),
 		"liveSocket", h.LiveSocket, "providerStalled", h.Stalled, "failed", h.Failed,
-		"reconnects", h.Reconnects, "kbps", h.Bitrate / 1000}
+		"reconnects", h.Reconnects, "kbps", h.Bitrate/1000)
 }
 
 func (q *broadcastFrameQueue) pending() int {

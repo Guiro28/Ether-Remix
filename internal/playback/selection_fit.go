@@ -35,7 +35,8 @@ func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer 
 	}
 	if !exact && isAutoVersionSelector(prefer) {
 		req := core.ResolveRequest{Title: s.title, Client: caps, User: &s.user, Prefer: prefer}
-		if !m.ownerPinAllowsRequest(req, g.releaseID()) || !m.preferenceAllows(s, g.releaseID(), nil) {
+		if (!s.isKind() && g.res != nil && !m.sourceAllowedByAlwaysUsenet(g.res.Release)) ||
+			!m.ownerPinAllowsRequest(req, g.releaseID()) || !m.preferenceAllows(s, g.releaseID(), nil) {
 			return false
 		}
 	}
@@ -53,12 +54,13 @@ func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer 
 	if (exact || !isAutoVersionSelector(prefer)) && g.releaseID() != prefer {
 		// Reuse a session opened for the same configured slot, including a
 		// lower tier when that slot's preferred height was unavailable.
-		if exact || (!g.res.MatchesVersion(prefer) && !(core.IsExplicitVersionSlotSelector(prefer) && s.prefer == prefer)) {
+		if !g.res.MatchesVersion(prefer) && (exact || !core.IsExplicitVersionSlotSelector(prefer) || s.prefer != prefer) {
 			return false
 		}
 	}
 	if !exact && isAutoVersionSelector(prefer) && !caps.DefaultRemoteBitrate && caps.MaxBitrateKbps > 0 &&
-		(s.caps.DefaultRemoteBitrate || s.caps.MaxBitrateKbps <= 0 || caps.MaxBitrateKbps < s.caps.MaxBitrateKbps) &&
+		(s.caps.DefaultRemoteBitrate || caps.ExplicitMaxBitrate && !s.caps.ExplicitMaxBitrate ||
+			s.caps.MaxBitrateKbps <= 0 || caps.MaxBitrateKbps < s.caps.MaxBitrateKbps) &&
 		g.res != nil && !fitsRequestedBitrate(g.res.Release, g.infoSnapshot(), s.title, caps.MaxBitrateKbps) {
 		return false
 	}
@@ -134,6 +136,7 @@ func (m *Manager) promotePreparedLocked(id, variantID identity, prep *session, r
 	prep.alias, prep.hasAlias = id, true
 	prep.mu.Lock()
 	prep.preparedOnly = false
+	prep.switchFrom = ""
 	prep.mu.Unlock()
 	if !replaceOtherTitles {
 		return replaced

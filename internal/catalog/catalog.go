@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -238,6 +240,11 @@ type tmdbRef struct{ client TMDB }
 // Catalog implements core.Catalog.
 type Catalog struct {
 	localMedia            atomic.Bool // PSE: persisted local-video rows require source membership checks
+	ownerCollectionLabels bool
+	libraryMembership     libraryMembershipCache
+	playbackPins          atomic.Pointer[func(core.RatingKey) bool]
+	pinVisibility         atomic.Pointer[pinVisibility]
+	pinGen                atomic.Uint64
 	catalogueSourceLoader func(context.Context, []string) error
 	consoleEvidencePolicy atomic.Pointer[func() string]
 	consoleGatePolicies   atomic.Pointer[func() (string, string)]
@@ -270,6 +277,7 @@ type Catalog struct {
 	visibility               *libraryfilter.Filter // every rule: browsing and discovery
 	searchVis                *libraryfilter.Filter // rules scoped everywhere: explicit search
 	db                       *sql.DB
+	metadataReadDB           *sql.DB
 	remote                   atomic.Pointer[tmdbRef]
 	configUpdateMu           sync.Mutex // serializes transitions without blocking config readers
 	cfgMu                    sync.RWMutex
@@ -304,6 +312,7 @@ type Catalog struct {
 	trendFlights flight.Group[string, trendSnapshot]
 	listMu       sync.Mutex
 	listCache    map[string]listEntry
+	similarCache map[core.RatingKey]listEntry
 
 	syncing      atomic.Bool
 	backgroundMu sync.Mutex
@@ -387,11 +396,12 @@ type Catalog struct {
 	rankReady atomic.Bool
 	// titleIndexesSwapped is set once popularity left the title indexes
 	// (titleidx.go).
-	titleIndexesSwapped atomic.Bool
-	onStatusChange      func(progressOnly bool)
-	onSyncEvent         func(SyncEvent)
-	onTitlesAdded       func([]core.Title)
-	onMetadataError     func(MetadataErrorEvent)
+	titleIndexesSwapped     atomic.Bool
+	unicodeFoldIndexesReady atomic.Bool
+	onStatusChange          func(progressOnly bool)
+	onSyncEvent             func(SyncEvent)
+	onTitlesAdded           func([]core.Title)
+	onMetadataError         func(MetadataErrorEvent)
 }
 
 // SyncEvent describes a catalogue sync lifecycle transition.
@@ -432,7 +442,7 @@ func WithOnMetadataError(fn func(MetadataErrorEvent)) Option {
 
 // SaferRatingSQL is the optional Plex overlay predicate for viewer limits.
 type SaferRatingSQL interface {
-	HideExceeding(keyColumn string) string
+	HideExceeding(keyColumn string, maxRank int) (string, []any)
 }
 
 func WithSaferRatingSQL(f SaferRatingSQL) Option {
@@ -486,6 +496,18 @@ type listEntry struct {
 // Option customises a Catalog.
 type Option func(*Catalog)
 
+// WithMetadataReader gives stored metadata reads their own connection pool.
+func WithMetadataReader(db *sql.DB) Option {
+	return func(c *Catalog) { c.metadataReadDB = db }
+}
+
+func (c *Catalog) metadataReader(ctx context.Context) *sql.DB {
+	if _, bounded := ctx.Deadline(); c.metadataReadDB != nil && bounded && noReadWait(ctx) {
+		return c.metadataReadDB
+	}
+	return c.db
+}
+
 // LibraryPolicies holds the canonical Movies (id=1) and TV Shows (id=2)
 // visibility rules and defaults.
 type LibraryPolicies struct {
@@ -532,6 +554,7 @@ func (c *Catalog) SetLibraryPolicies(p LibraryPolicies) error {
 	}
 	c.listMu.Lock()
 	c.listCache = map[string]listEntry{}
+	c.similarCache = nil
 	c.listMu.Unlock()
 	return nil
 }
@@ -635,6 +658,11 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ownerCollectionLabels, err := sharefilter.OwnerCollectionsAvailable(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	c.ownerCollectionLabels = ownerCollectionLabels
 	c.loadRankReady(ctx)
 	c.loadTitleIndexState(ctx)
 	c.ftsFold = ftsFoldAvailable(ctx, db)
@@ -656,12 +684,19 @@ func (c *Catalog) UpdateConfig(cfg config.Catalog) {
 	c.configUpdateMu.Lock()
 	defer c.configUpdateMu.Unlock()
 	c.cfgMu.Lock()
+	unchanged := reflect.DeepEqual(c.cfg, cfg)
 	c.cfg = cfg
-	c.cfgVersion = &configVersion{}
-	c.writeGen.Add(1)
+	if !unchanged {
+		c.cfgVersion = &configVersion{}
+		c.writeGen.Add(1)
+	}
 	c.cfgMu.Unlock()
+	if unchanged {
+		return
+	}
 	c.listMu.Lock()
 	c.listCache = map[string]listEntry{}
+	c.similarCache = nil
 	c.listMu.Unlock()
 }
 

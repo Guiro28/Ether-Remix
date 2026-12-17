@@ -13,7 +13,7 @@ Ether-Remix réunit vos sources distantes et vos fichiers locaux dans un serveur
 
 **Français · [English](README.en.md)** · Docker **amd64 / arm64** · **GPL-3.0**
 
-[Installation](#demarrer) · [Fonctionnalités](#fonctionnalites) · [Sources](#sources) · [Applications](#applications) · [Captures](#captures) · [Documentation](#documentation)
+[Installation](#demarrer) · [Mise à jour](#mise-a-jour) · [Fonctionnalités](#fonctionnalites) · [Sources](#sources) · [Applications](#applications) · [Captures](#captures) · [Documentation](#documentation)
 
 > **Remix Média n’embarque aucune source de contenu par défaut.** Ajoutez vos services, comptes ou dossiers. Debrid et Usenet permettent une lecture à la demande ; d’autres connecteurs téléchargent les fichiers sur disque. La présence d’un titre au catalogue ne garantit pas sa lecture.
 
@@ -29,9 +29,25 @@ Ether-Remix réunit vos sources distantes et vos fichiers locaux dans un serveur
 4. Si souhaité, activez **Rechercher automatiquement des releases** dans **Indexation**, puis consultez **Releases**. Sa désactivation conserve l’index et son usage à la lecture.
 5. Activez les applications et connectez vos spectateurs. Pour Subsonic à jeton : **Applications → Subsonic / OpenSubsonic** ou **Contenus → Musique → Clients musicaux**. Le mode **Expert** affiche les réglages supplémentaires ; **Diagnostic** aide à comprendre une lecture impossible.
 
-### Migrer depuis Ether
+<a id="mise-a-jour"></a>
 
-Sauvegardez le volume `/config` complet, arrêtez Ether, puis réutilisez ses volumes avec Remix. La configuration et les chaînes IPTV manuelles sont conservées. Pour revenir à Ether, restaurez la sauvegarde prise avant migration.
+<a id="migrer-depuis-ether"></a>
+
+### Mettre à jour Remix ou migrer depuis Ether
+
+1. Arrêtez le serveur et sauvegardez tout le volume `/config`, y compris la base SQLite, la configuration et la clé des identifiants.
+2. Démarrez Remix avec les mêmes volumes. Le passage à Ether 0.4.0 migre la base et importe les anciens dossiers locaux. La configuration et les chaînes IPTV ajoutées manuellement sont conservées.
+3. Pour revenir en arrière, restaurez la sauvegarde avec l’image correspondante.
+
+[Consulter le journal des modifications](CHANGELOG.md)
+
+Les bibliothèques à thème n’ouvrent que les titres de leur type et gardent leur onglet Collections réduit à leurs rangées.
+
+Les cartes de collection respectent les dossiers locaux privés et les droits de bibliothèque se relisent à jour après une révocation.
+
+Remix filtre les titres pour ne garder que ceux en français et lisibles avant d’appliquer la rotation et la limite de la collection. Une rangée limitée à quatre titres en affiche deux si seuls deux titres remplissent ces critères.
+
+Les migrations des collections tolèrent une base issue d’Ether officiel ou d’un ancien Remix et créent la file de reconstruction manquante d’une installation neuve. Les collections masquées le restent.
 
 Les rangées de recommandations importées depuis Ether 0.3.32 sont adaptées automatiquement pour débloquer le Jukebox. Les listes de tendances disposent d’un délai par source et une source en échec n’est pas réessayée pendant la même reconstruction.
 
@@ -66,14 +82,19 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 
 ### <img src="docs/assets/icons/books.svg" width="24" height="24" alt=""> Composer vos bibliothèques et votre accueil
 
+- Dans **Bibliothèques**, ajoutez des dossiers de films, séries ou vidéos personnelles. Les titres restent au catalogue quand le disque est hors ligne.
+- Chaque compte de la console peut marquer ses **collections favorites**.
 - **Collections à thème** : genres, studios, services, animés, documentaires ou sélections personnelles ; catégories par genre dans Plex.
 - **Démarrage rapide** : listes JukeBox, import Xperience et catalogues Stremio ; actualisation des collections réglable.
 - **Catalogues RSS** : plusieurs flux sans doublons, test avant enregistrement, bibliothèques Films/Séries et rangées de recommandations.
-- **Votre présentation** : rangées ordonnées, modèles de disposition réutilisables, cartes de navigation, packs de visuels et affiches personnalisées.
+- **Votre présentation** : rangées ordonnées, modèles de disposition applicables par profil et partageables, cartes de navigation, packs de visuels et affiches personnalisées.
 
 ### <img src="docs/assets/icons/vinyl.svg" width="24" height="24" alt=""> Écouter, explorer et créer des playlists
 
 - **Votre musique au même endroit** : catalogue Deezer, fichiers locaux et comptes iBroadcast, selon les sources configurées.
+- **Plexamp** annonce les pistes distantes en MP3 par défaut si les seules sources actives sont OpenDeezer, Audius ou les deux. Avec OpenDeezer configuré (ARL) et un abonnement Deezer Premium, activez `PSE_MUSIC_OPENDEEZER_FLAC` pour demander le FLAC. Le format annoncé suit alors `PSE_MUSIC_QUALITY`, même si OpenDeezer se rabat sur le MP3 faute de FLAC disponible. La forme d’onde reste plate. [Compatibilité et limites](docs/pse/MUSIC-FLOWS.fr.md#plexamp).
+- La page d’un artiste affiche ses artistes similaires, ses titres populaires et, pour les artistes Deezer, une fiche enrichie selon les données disponibles (biographie, genres, pays, image de fond, dans la langue du catalogue).
+- Les séries qui n’existent qu’en pack de saison 1 dans la base StreamFusion Reborn sont indexées ; un plantage au chargement d’une liste de plugin est corrigé.
 - **Découvertes** : genres, tops par pays, nouveautés et artistes similaires ; recommandations AudioMuse et Digarr facultatives.
 - **Playlists personnelles** : imports Deezer, Spotify, ListenBrainz, CSV/XSPF ; synchronisations et mixes programmés par spectateur.
 - **Accès Subsonic** : identifiants nommés par spectateur, révocation individuelle et portraits compatibles avec Naviamp. [Réglages et compatibilité](docs/pse/SUBSONIC-RADIO-SONIC.fr.md).
@@ -103,7 +124,8 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 
 - **Un espace par spectateur** : bibliothèques autorisées, sources privées ou partagées, contrôle parental et limites de flux.
 - **Reprise entre applications** : historique et "Continuer à regarder", avec les nouveaux épisodes des séries suivies.
-- **Suivi externe** : import Plex de l’historique et des films/épisodes marqués "vus", même sans historique de lecture ; synchronisation Scrob et liaison Nuvio par spectateur.
+- **Profils restreints** — La reprise fonctionne dans les bibliothèques personnalisées sans ouvrir les sections générales. Publiez chaque bibliothèque dans les applications utilisées, dont Vela et Stremio pour Nuvio. Les rangées de collection y sont réduites aux titres de ces bibliothèques. Les filtres et les limites d’âge restent actifs.
+- **Suivi externe** : serveur Plex ajouté avec "Se connecter avec Plex" ; import Plex de l’historique et des films/épisodes marqués "vus", même sans historique de lecture, sans jeton à saisir : l’accès de chaque personne vient des partages plex.tv, ou d’une connexion "Se connecter avec Plex" ; synchronisation Scrob et liaison Nuvio par spectateur.
 - **Activité vidéo et musicale** : lectures en cours, historique, tendances et erreurs ; source et débrideur affichés lorsqu’ils sont connus. Les anciennes lectures sans provenance restent indiquées comme inconnues.
 
 ### <img src="docs/assets/icons/adjustments-horizontal.svg" width="24" height="24" alt=""> Administrer depuis la WebUI
@@ -120,6 +142,8 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 - **Sources par bibliothèque** : chaque bibliothèque Ether peut suivre ce réglage, se limiter aux Alkodiques ou montrer toutes les sources, dans sa grille et ses rangées recommandées. Option "toutes langues" avec confirmation, limitée à 20 000 titres, avec priorité et recherche réglables dans l’onglet Indexation. Indexation : actions groupées sur les lignes cochées.
 - **Alkodiques à la première installation** : choix dédié à l’étape Sources, avec test d’AllDebrid et de StreamFusion, sans indexeur, résumé et progression de la première synchronisation.
 - **Films et séries "uniquement Alkodiques"** : réglage facultatif par type pour les bibliothèques, l’accueil, les recommandations et la recherche, avec import des fiches manquantes.
+- **Noms de fichiers Alkodiques** — Remix reconnaît les titres comme *1923*, les années d’édition, les numéros comme `05E08` et les mentions audio collées au codec. [Voir les contrôles avant publication](docs/pse/ALKODIQUES.fr.md#rapprochement-et-réévaluation).
+- **Fiches Alkodiques** — Dans Sources → Alkodiques, activez [Importer les fiches manquantes](docs/pse/ALKODIQUES.fr.md#import) pour compléter le catalogue sans masquer les autres sources. Remix vérifie aussi l’année de la saison et reconnaît les épisodes numérotés en français. L’arrivée d’un film homonyme relance la vérification des années voisines.
 - **Catalogue Alkodiques intégral** : sépare le contenu d’une bibliothèque Remix de ses recommandations facultatives, sans plafond de 5 000 titres pour la bibliothèque. Couvre les titres reconnus localement, avec les filtres et droits habituels.
 - Alkodiques inclut les références acceptées de la synchronisation et des recherches SFR ; les titres encore sans fichier restent prioritaires pour la recherche. StreamFusion vérifie les liens. Une série peut apparaître dès qu’un épisode est disponible.
 - La recherche automatique prépare les références sans télécharger ni débrider les fichiers ; les addons externes peuvent effectuer leurs propres appels. Pour une série, la recherche initiale couvre S01E01, pas toute la saison.
@@ -132,8 +156,9 @@ L’ancienne image `ghcr.io/aerya/ether-remix:latest` reste maintenue par un mir
 <details>
 <summary><strong>Personnalisation, partage et fichiers locaux</strong></summary>
 
-- Composez l’accueil et les recommandations des bibliothèques, puis sauvegardez et réappliquez vos modèles de disposition.
+- Composez l’accueil et les recommandations des bibliothèques, puis enregistrez des modèles de disposition : aperçu avant application, application par profil, annulation, export et import. Un modèle peut emporter une configuration complète (bibliothèques à créer, collections, accueils adultes et enfants) ; le modèle "Famille" est fourni, et [chacun peut proposer le sien](internal/pse/layouts/gallery/README.md).
 - Les droits des bibliothèques Remix s’appliquent dans Plex, Stremio et Jellyfin. Jellyfin permet aussi des exclusions dans ses derniers ajouts.
+- Si vous publiez un dossier local séparément, accordez aussi l’accès à ce dossier. Sans publication distincte, ses films et épisodes reconnus peuvent alimenter les bibliothèques autorisées.
 - Dossiers locaux et comptes iBroadcast sont privés par défaut, partageables au choix. Les listes légères chargent les détails à l’ouverture d’une fiche ou à la lecture.
 - Les packs de cartes, galeries et fournisseurs d’affiches ont leurs propres prérequis. Le rendu des rangées et des cartes varie selon le client.
 
@@ -176,6 +201,7 @@ Les connecteurs torrent, XDCC, FTP/SFTP, aMule et slskd sont désactivés par d�
 <summary><strong>Routage réseau et diagnostic des sources</strong></summary>
 
 - **Réseau par source** : RSS et PRE peuvent utiliser la route globale, une connexion directe, un proxy HTTP/HTTPS/SOCKS5 ou MediaFlow, sans repli direct en cas d’échec. [RSS](docs/pse/RSS.fr.md) · [PRE](docs/pse/PRE.fr.md).
+- **Protection AllDebrid** activée par défaut. Remix attend la lecture (dont la décision de lecture Plex) pour débloquer un lien, y compris pour les Alkodiques. Les demandes simultanées sont regroupées et les appels espacés par compte. [Compteurs et limites](docs/alldebrid-mediaflow.md#protection-alldebrid).
 - **AllDebrid** : contrôlez la route du compte, puis testez le compte et une lecture. Les diagnostics distinguent la sonde générale, la mesure sur le domaine API et les refus `NO_SERVER` ; une mesure IP ne prouve pas l’adresse d’une requête précédente. [Guide réseau](docs/alldebrid-mediaflow.md).
 - **Moteur Ether** : retrouvez les règles de compatibilité et de synchronisation dans le [guide du fork](docs/pse/FORK.fr.md).
 
@@ -188,12 +214,12 @@ Les connecteurs torrent, XDCC, FTP/SFTP, aMule et slskd sont désactivés par d�
 
 | Accès | Exemples et particularités |
 | --- | --- |
-| **Plex** | Applications Plex, Plexamp et Kodi avec PM4K. |
+| **Plex** | Applications Plex, Plexamp et Kodi avec PM4K. Après un changement de langue du catalogue, les résumés et accroches Plex se renouvellent à l’ouverture des fiches. Le texte du catalogue s’affiche en attendant. |
 | **Jellyfin / Emby** | Infuse, Swiftfin, Findroid, Streamyfin et clients TV compatibles. Emby for TV 2.x sur Apple TV non pris en charge. |
 | **Silo** | Clients ordinateur, mobile et TV. |
 | **Vela** | Le serveur installe le client web signé compatible avec la version d’Ether intégrée à Remix. |
 | **Stremio** | Extension personnelle HTTPS, avec catalogues ou fichiers seuls ; choix des versions et qualités. |
-| **Nuvio** | Liaison par spectateur, installation du lien Stremio, reprise et historique synchronisés dans les deux sens. |
+| **Nuvio** | Liaison par spectateur (ligne **Connecter des applications**, panneau latéral en deux étapes : connexion puis profil), installation du lien Stremio, reprise et historique synchronisés dans les deux sens. |
 | **WebDAV** | Infuse, VLC, Kodi et rclone. |
 | **IPTV / réseau local** | M3U, XMLTV, Xtream et DLNA, selon les accès activés. |
 | **Subsonic** | Naviamp, Symfonium, Feishin, Supersonic, DSub et autres clients musicaux compatibles. |

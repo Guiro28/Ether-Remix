@@ -60,7 +60,7 @@ func TestAudiobookPlexLibraryAndPlayableParts(t *testing.T) {
 		if role != core.MediaRoleAudiobook {
 			want = "track"
 		}
-		if got := srv.plexTypeFor(&title); got != want {
+		if got := srv.plexTypeFor(t.Context(), &title); got != want {
 			t.Errorf("role %s = %s, want %s", role, got, want)
 		}
 	}

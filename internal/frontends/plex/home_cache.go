@@ -2,7 +2,6 @@ package plex
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -119,6 +118,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	r = frontend.PSEListRequest(r) // PSE-HOOK: listes légères, base seule — voir docs/pse/FORK.fr.md
 	ctx := r.Context()
 	pr := FromContext(ctx)
+	w.Header().Add("Vary", "X-Plex-Language, X-Plex-Accept-Language, Accept-Language")
 	head := r.Method == http.MethodHead
 	uncached := func() {
 		if head {
@@ -190,7 +190,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	// a client sends together for one screen share one build.
 	call := s.startHomeBuild(key, route, hard, soft, r, pr, build)
 	var stale <-chan time.Time
-	if old := s.staleHome(key, pr); old != nil {
+	if old := s.staleHome(key, pr, hard); old != nil {
 		t := time.NewTimer(homeStaleWait)
 		defer t.Stop()
 		stale = t.C
@@ -200,7 +200,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	case <-stale:
 		// The build is slow: answer with the viewer's previous screen; the
 		// build carries on and stores the new one for the next request.
-		if old := s.staleHome(key, pr); old != nil {
+		if old := s.staleHome(key, pr, hard); old != nil {
 			s.writeBody(w, r, http.StatusOK, old.body, old.gz, old.offset, old.total)
 			s.recordCompactImpressions(pr, s.hubContext(pr, old.section), old.impressions)
 			return
@@ -296,7 +296,7 @@ func (s *Server) startHomeBuild(key, route string, hard homeStamp, soft string, 
 			return
 		}
 		call.body, call.gz = body, gzipBody(body)
-		call.impressions = s.impressionHubs(pr, b.mc.Hub, b.served)
+		call.impressions = s.impressionHubs(ctx, pr, b.mc.Hub, b.served)
 		call.warm, _ = firstBrowseWarmKey(b.mc.Hub)
 		if b.skipCache || ctx.Err() != nil {
 			return
@@ -310,9 +310,11 @@ func (s *Server) startHomeBuild(key, route string, hard homeStamp, soft string, 
 }
 
 // staleHome is the viewer's previous screen for this key, which may be
-// served while a slow build runs. A restricted viewer never gets one: a
-// policy change must not show content from before it.
-func (s *Server) staleHome(key string, pr *Request) *homeEntry {
+// served while a slow build runs. Only a change of watch state, layout or
+// age allows it: a restricted viewer never gets one, and a screen built
+// under other access (libraries, profile, settings, local folder shares)
+// is never served.
+func (s *Server) staleHome(key string, pr *Request, hard homeStamp) *homeEntry {
 	if s.viewerRestricted(pr.User) {
 		return nil
 	}
@@ -320,7 +322,7 @@ func (s *Server) staleHome(key string, pr *Request) *homeEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.entries[key]
-	if e == nil || len(e.body) == 0 {
+	if e == nil || len(e.body) == 0 || e.hard.access != hard.access {
 		return nil
 	}
 	copied := *e
@@ -394,7 +396,7 @@ func (s *Server) writeHomeBuild(w http.ResponseWriter, r *http.Request, b homeBu
 	}
 	pr := FromContext(r.Context())
 	s.write(w, r, b.mc)
-	s.recordImpressions(pr, s.hubContext(pr, b.section), b.mc.Hub, b.served)
+	s.recordImpressions(r.Context(), pr, s.hubContext(pr, b.section), b.mc.Hub, b.served)
 	s.warmBrowseLink(r.Context(), pr, b.mc.Hub)
 }
 
@@ -433,9 +435,12 @@ func (s *Server) homeKey(route string, r *http.Request, pr *Request) string {
 	for _, part := range []string{route, strconv.FormatInt(pr.User.ID, 10), q.Encode(), strconv.Itoa(int(pr.Format)),
 		strconv.Itoa(pr.Start), strconv.Itoa(pr.Size), strconv.FormatBool(pr.HasPage), strconv.FormatBool(pr.Remote),
 		pr.Product, pr.Version, pr.Platform, pr.PlatformVersion, pr.Device, pr.Model,
-		pr.Language, pr.ProfileExtra, pr.ClientCapabilities, string(capsJSON)} {
+		pr.Language, pr.ProfileExtra, pr.ClientCapabilities, string(capsJSON), strconv.FormatBool(pr.hideUnwatchedEpisodeCounts)} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
+	}
+	if pr.RowLocale != "" && pr.RowLocale != "en" {
+		h.Write([]byte(pr.RowLocale))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -458,6 +463,10 @@ type homeStamp struct {
 	authorization   string
 	recommendations uint64
 	kindSync        uint64
+	// access is the part of authorization that decides what the viewer may
+	// see (libraries, profile, settings, local folder shares, a restricted
+	// viewer's policy). A previous screen is only served while it matches.
+	access string
 }
 
 func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
@@ -475,15 +484,20 @@ func (s *Server) homeStamps(pr *Request, rev frontend.HomeRevision) (homeStamp, 
 		layout, config, catalog, libs, kindSync = f.Layout, f.Config, f.Catalog, f.Libraries, f.KindSync
 	}
 	hard := rev.Viewer + "|" + strconv.FormatUint(layout, 36) + "|" + strconv.FormatUint(config, 36) + "|" + strconv.FormatUint(libs, 36) + "|" + strconv.FormatBool(restricted) + "|" + strconv.FormatBool(pr.User.Delegated) + "|" + string(userJSON)
+	// PSE-HOOK: un partage de dossier local révoqué invalide l'accueil avant tout envoi — voir docs/pse/FORK.fr.md
+	mediaAccess := strconv.FormatUint(frontend.PSEMediaAccessRevision(), 36)
+	hard += "|" + mediaAccess
+	access := strconv.FormatUint(config, 36) + "|" + strconv.FormatUint(libs, 36) + "|" + strconv.FormatBool(restricted) + "|" + strconv.FormatBool(pr.User.Delegated) + "|" + string(userJSON) + "|" + mediaAccess
 	soft := strconv.FormatUint(catalog, 36)
 	if restricted {
 		hard += "|" + strconv.FormatInt(rev.Policy, 36)
+		access += "|" + strconv.FormatInt(rev.Policy, 36)
 	} else {
 		soft += "|" + strconv.FormatInt(rev.Policy, 36)
 	}
 	hc := s.hubContext(pr, 0)
 	soft += "|" + hc.Daypart + "|" + strconv.FormatBool(hc.Weekend) + "|" + hc.Now.Format("2006-01-02T15")
-	return homeStamp{authorization: hard, kindSync: kindSync}, soft
+	return homeStamp{authorization: hard, kindSync: kindSync, access: access}, soft
 }
 
 // detachedTemplate keeps what a background rebuild needs from a request:
@@ -622,7 +636,7 @@ func (s *Server) refreshHome(key string) {
 	if err != nil {
 		return
 	}
-	impressions := s.impressionHubs(pr, b.mc.Hub, b.served)
+	impressions := s.impressionHubs(ctx, pr, b.mc.Hub, b.served)
 	warm, _ := firstBrowseWarmKey(b.mc.Hub)
 	c.mu.Lock()
 	usedAt := time.Now()
@@ -642,9 +656,7 @@ func gzipBody(body []byte) []byte {
 		return nil
 	}
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write(body)
-	_ = gz.Close()
+	_ = writeGzip(&buf, body)
 	return buf.Bytes()
 }
 
@@ -656,7 +668,7 @@ type homeImpression struct {
 }
 
 // impressionHubs is what recordImpressions reports for the written rows.
-func (s *Server) impressionHubs(pr *Request, written []model.Hub, served map[string]frontend.Hub) []homeImpression {
+func (s *Server) impressionHubs(ctx context.Context, pr *Request, written []model.Hub, served map[string]frontend.Hub) []homeImpression {
 	if _, ok := s.recommender().(frontend.ImpressionSink); !ok || pr.User == nil {
 		return nil
 	}
@@ -666,7 +678,7 @@ func (s *Server) impressionHubs(pr *Request, written []model.Hub, served map[str
 		if !ok {
 			continue
 		}
-		items := s.filterAllowed(pr.User, h.Items)
+		items := s.filterAllowed(ctx, pr.User, h.Items)
 		keys := make([]frontend.RatingKey, len(items))
 		for i := range items {
 			keys[i] = items[i].Key

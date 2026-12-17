@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -59,15 +60,17 @@ type Policy struct {
 	Timezone     string `json:"timezone"`
 	// AllowDownloads is an owner override of plex.tv allowSync. Nil means
 	// the plex.tv default (and the server AllowFriends setting) still apply.
-	AllowDownloads *bool `json:"allowDownloads,omitempty"`
+	AllowDownloads     *bool `json:"allowDownloads,omitempty"`
+	AllowReleaseChoice *bool `json:"allowReleaseChoice,omitempty"`
 }
 
 type Service struct {
-	catalogBrowseAllowed func(*core.User, *core.Title) bool
-	catalogAllowed       func(*core.User, *core.Title) bool // installed once before request serving
-	db                   *sql.DB
-	mu                   sync.RWMutex
-	policies             map[int64]Policy
+	ownerCollectionLabels bool
+	catalogBrowseAllowed  func(*core.User, *core.Title) bool
+	catalogAllowed        func(*core.User, *core.Title) bool // installed once before request serving
+	db                    *sql.DB
+	mu                    sync.RWMutex
+	policies              map[int64]Policy
 
 	invalMu sync.Mutex
 	inval   *clusterbus.Invalidator // nil on a standalone server
@@ -116,7 +119,11 @@ type playbackConfirm struct {
 }
 
 func New(ctx context.Context, db *sql.DB) (*Service, error) {
-	s := &Service{db: db, policies: map[int64]Policy{}}
+	ownerCollectionLabels, err := sharefilter.OwnerCollectionsAvailable(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	s := &Service{db: db, policies: map[int64]Policy{}, ownerCollectionLabels: ownerCollectionLabels}
 	if err := s.reload(ctx); err != nil {
 		return nil, err
 	}
@@ -180,6 +187,7 @@ func (s *Service) Get(id int64) Policy {
 	defer s.mu.RUnlock()
 	p := s.policies[id]
 	p.AllowDownloads = cloneBoolPtr(p.AllowDownloads)
+	p.AllowReleaseChoice = cloneBoolPtr(p.AllowReleaseChoice)
 	p.Bedtime = cloneBedtime(p.Bedtime)
 	p.AllowedHours = append([]int(nil), p.AllowedHours...)
 	p.BlockedGenres = append([]string(nil), p.BlockedGenres...)
@@ -194,6 +202,7 @@ func (s *Service) All() map[int64]Policy {
 	out := make(map[int64]Policy, len(s.policies))
 	for id, p := range s.policies {
 		p.AllowDownloads = cloneBoolPtr(p.AllowDownloads)
+		p.AllowReleaseChoice = cloneBoolPtr(p.AllowReleaseChoice)
 		p.Bedtime = cloneBedtime(p.Bedtime)
 		p.AllowedHours = append([]int(nil), p.AllowedHours...)
 		p.BlockedGenres = append([]string(nil), p.BlockedGenres...)
@@ -238,6 +247,7 @@ func (p Policy) Validate() error {
 func (s *Service) Put(ctx context.Context, id int64, p Policy) error {
 	// Cache an independent snapshot, just as Get returns one to callers.
 	p.AllowDownloads = cloneBoolPtr(p.AllowDownloads)
+	p.AllowReleaseChoice = cloneBoolPtr(p.AllowReleaseChoice)
 	p.Bedtime = cloneBedtime(p.Bedtime)
 	p.AllowedHours = append([]int(nil), p.AllowedHours...)
 	p.BlockedGenres = append([]string(nil), p.BlockedGenres...)
@@ -391,7 +401,7 @@ func (s *Service) PolicyAllowed(u *core.User, t *core.Title) bool {
 		compiled.maxRating = ""
 		compiled.minRating = ""
 	}
-	return sharePassesCompiled(t, compiled)
+	return s.sharePassesCompiled(t, compiled)
 }
 
 // AllowedWithPolicy evaluates caller-owned policy facts. The caller must
@@ -572,6 +582,17 @@ func (s *Service) DownloadTranscodingDisabled(u *core.User) bool {
 // VideoTranscodingDisabled reports the owner's per-viewer switch.
 func (s *Service) VideoTranscodingDisabled(u *core.User) bool {
 	return u != nil && s.ForUser(u).VideoTranscodingDisabled
+}
+
+// CanChooseRelease defaults to adults without viewing restrictions.
+func (s *Service) CanChooseRelease(u *core.User) bool {
+	if u == nil || u.ID <= 0 {
+		return false
+	}
+	if override := s.Get(u.ID).AllowReleaseChoice; override != nil {
+		return *override
+	}
+	return u.IsOwner || (!u.PlexRestricted && !s.Restricted(u))
 }
 
 func (s *Service) Restricted(u *core.User) bool {

@@ -23,6 +23,13 @@ import (
 func init() {
 	const metadataSource = `ALTER TABLE libraries ADD COLUMN metadata_source TEXT NOT NULL DEFAULT '';`
 	store.Register("libraries", 16, metadataSource)
+	store.Register("libraries", 17, `
+CREATE TABLE libraries_retired_identities (
+	id BIGINT PRIMARY KEY,
+	plugin_id TEXT NOT NULL,
+	kind_key TEXT NOT NULL
+);
+`)
 	store.RegisterDialect("libraries", 16, store.Postgres, metadataSource)
 	const mig13 = `
 ALTER TABLE libraries ADD COLUMN present_overrides TEXT NOT NULL DEFAULT '{}';
@@ -187,6 +194,8 @@ var (
 	// ErrInvalid is a rejected declaration: empty name, an unslugifiable
 	// name, or a plugin library without both ids.
 	ErrInvalid = errors.New("libraries: invalid library")
+	// ErrSelfLibraryRule identifies a rule that references the library it edits.
+	ErrSelfLibraryRule = errors.New("a library cannot use itself in a rule")
 )
 
 // PluginLibraryDecl is what a plugin kind asks for at install (§2.5):
@@ -217,8 +226,8 @@ type Service struct {
 	log                    *slog.Logger
 	now                    func() time.Time
 	gen                    atomic.Uint64
+	onChange               atomic.Pointer[func()]
 	snap                   atomic.Pointer[snapshot]
-	onChange               func()
 }
 
 // New seeds the initial catalogue libraries once per database and returns
@@ -254,7 +263,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 			return nil, err
 		}
 	}
-	s.onChange = o.OnChange
+	s.SetChangeHook(o.OnChange)
 	return s, nil
 }
 
@@ -265,6 +274,29 @@ func (s *Service) Generation() uint64 {
 		return 0
 	}
 	return s.gen.Load()
+}
+
+// Touch advances Generation without a stored change, for visibility that
+// changes with time (a plugin library's schedule opening or closing), so
+// apps drop cached library lists.
+func (s *Service) Touch() {
+	if s == nil {
+		return
+	}
+	s.gen.Add(1)
+}
+
+// SetChangeHook sets the callback for committed library configuration changes.
+// The hook runs after the local generation has advanced.
+func (s *Service) SetChangeHook(hook func()) {
+	s.onChange.Store(&hook)
+}
+
+func (s *Service) changed() {
+	s.gen.Add(1)
+	if hook := s.onChange.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
 }
 
 func (s *Service) seedBuiltins(ctx context.Context) error {
@@ -362,13 +394,6 @@ func nextID(ctx context.Context, tx *sql.Tx) (core.LibraryID, error) {
 		return 0, err
 	}
 	return core.LibraryID(next - 1), nil
-}
-
-func (s *Service) changed() {
-	s.gen.Add(1)
-	if s.onChange != nil {
-		s.onChange()
-	}
 }
 
 // compileCatalogueRules uses the exact bound serving compiler when wired by

@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/url"
@@ -68,11 +69,11 @@ func (s *Server) playlistListingMetadata(ctx context.Context, pl *frontend.Playl
 			st, hasState = loaded, true
 		}
 	}
-	return s.playlistListingMetadataWithState(ctx, pl, s.playlistType(ctx, pl), st, hasState)
+	return s.playlistListingMetadataWithState(ctx, pl, s.playlistType(ctx, pl), st, hasState, s.playlistRuntimeRows(ctx, pl.Items))
 }
 
-func (s *Server) playlistListingMetadataWithState(ctx context.Context, pl *frontend.Playlist, playlistType string, st frontend.WatchStatus, hasState bool) model.Metadata {
-	md := s.playlistMetadataOfType(ctx, pl, playlistType)
+func (s *Server) playlistListingMetadataWithState(ctx context.Context, pl *frontend.Playlist, playlistType string, st frontend.WatchStatus, hasState bool, known map[frontend.RatingKey]frontend.Title) model.Metadata {
+	md := s.playlistMetadataOfType(ctx, pl, playlistType, known)
 	md.ViewCount = 1
 	md.LastViewedAt = md.AddedAt
 	if hasState && (!st.UpdatedAt.IsZero() || st.ViewCount > 0 || !st.LastViewedAt.IsZero()) {
@@ -174,11 +175,18 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		pluginTitles := s.playlistPluginTitles(ctx, keys)
+		known := s.playlistRuntimeRows(ctx, keys)
+		if known == nil {
+			known = make(map[frontend.RatingKey]frontend.Title, len(pluginTitles))
+		}
+		for key, title := range pluginTitles {
+			known[key] = title
+		}
 		var entrySecs map[frontend.RatingKey]Section
 		if section := q.Get("sectionID"); section != "" {
 			entrySecs = s.playlistEntrySections(withPreferredSections(ctx, sectionIDList(section)...), keys, pluginTitles)
 		}
-		tracks := s.playlistTrackTypes(pluginTitles)
+		tracks := s.playlistTrackTypes(ctx, pluginTitles)
 		var states map[frontend.RatingKey]frontend.WatchStatus
 		if len(playlistKeys) > 0 && s.state() != nil {
 			states, _ = s.state().GetMany(ctx, pr.User.ID, playlistKeys)
@@ -205,7 +213,7 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			st, hasState := states[pl.Key]
-			rows = append(rows, s.playlistListingMetadataWithState(ctx, pl, typ, st, hasState))
+			rows = append(rows, s.playlistListingMetadataWithState(ctx, pl, typ, st, hasState, known))
 		}
 	}
 	if allowedKind && allowedType("audio") && q.Get("smart") != "1" {
@@ -233,43 +241,43 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 	key, dir := parseSortParam(q.Get("sort"))
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
-		cmp := 0
+		order := 0
 		switch key {
 		case "mediaCount":
-			cmp = *a.LeafCount - *b.LeafCount
+			order = *a.LeafCount - *b.LeafCount
 		case "duration":
 			if a.Duration < b.Duration {
-				cmp = -1
+				order = -1
 			} else if a.Duration > b.Duration {
-				cmp = 1
+				order = 1
 			}
 		case "addedAt":
 			if a.AddedAt < b.AddedAt {
-				cmp = -1
+				order = -1
 			} else if a.AddedAt > b.AddedAt {
-				cmp = 1
+				order = 1
 			}
 		case "lastViewedAt":
 			if a.LastViewedAt < b.LastViewedAt {
-				cmp = -1
+				order = -1
 			} else if a.LastViewedAt > b.LastViewedAt {
-				cmp = 1
+				order = 1
 			}
 		case "viewCount":
-			cmp = a.ViewCount - b.ViewCount
+			order = a.ViewCount - b.ViewCount
 		default:
 			if key == "" && *a.Smart != *b.Smart {
 				return *a.Smart
 			}
-			cmp = strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+			order = strings.Compare(strings.ToLower(cmp.Or(a.TitleSort, a.Title)), strings.ToLower(cmp.Or(b.TitleSort, b.Title)))
 		}
-		if cmp == 0 {
+		if order == 0 {
 			return a.RatingKey < b.RatingKey
 		}
 		if dir == "desc" {
-			return cmp > 0
+			return order > 0
 		}
-		return cmp < 0
+		return order < 0
 	})
 	total := len(rows)
 	lo, hi := pr.window(total)
@@ -326,7 +334,7 @@ type playlistTitleRowsCatalog interface {
 func (s *Server) storedPlaylistTitles(ctx context.Context, pr *Request, keys []frontend.RatingKey, cat playlistTitleRowsCatalog) ([]frontend.Title, error) {
 	var catalogue, plugin []frontend.RatingKey
 	for _, key := range keys {
-		if key.IsPluginKey() {
+		if s.isExpKindKey(key) {
 			plugin = append(plugin, key)
 		} else {
 			catalogue = append(catalogue, key)
@@ -341,14 +349,14 @@ func (s *Server) storedPlaylistTitles(ctx context.Context, pr *Request, keys []f
 	titles := make([]frontend.Title, 0, len(keys))
 	for _, key := range keys {
 		row, ok := rows[key]
-		if key.IsPluginKey() {
+		if s.isExpKindKey(key) {
 			row, ok = pluginRows[key]
 		}
 		if ok {
 			titles = append(titles, row)
 		}
 	}
-	return s.visibleTitlesWith(vis, pr.User, titles), nil
+	return s.visibleTitlesWithCtx(ctx, vis, pr.User, titles), nil
 }
 
 // playlistItemRows lists a playlist's items and renders only the page the
@@ -374,11 +382,11 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 			return playlistRows{}, err
 		}
 	} else {
-		titles = s.visibleTitlesWith(s.visibilityCtx(ctx), pr.User, s.getTitles(ctx, pl.Items))
+		titles = s.visibleTitlesWithCtx(ctx, s.visibilityCtx(ctx), pr.User, s.getTitles(ctx, pl.Items))
 	}
 	types := map[frontend.MediaType]bool{}
 	for _, t := range titles {
-		typ := frontend.MediaType(s.plexTypeFor(&t))
+		typ := frontend.MediaType(s.plexTypeFor(ctx, &t))
 		types[typ] = true
 		if typ == frontend.TypeEpisode {
 			types[frontend.TypeSeason] = true
@@ -395,7 +403,7 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 		if unknown {
 			continue
 		}
-		typ := frontend.MediaType(s.plexTypeFor(&t))
+		typ := frontend.MediaType(s.plexTypeFor(ctx, &t))
 		if typ == frontend.TypeEpisode && (want == frontend.TypeShow || want == frontend.TypeSeason) {
 			key := t.ShowKey
 			if want == frontend.TypeSeason {
@@ -405,7 +413,7 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 				continue
 			}
 			seen[key] = true
-			if compact && !key.IsPluginKey() {
+			if compact && !s.isExpKindKey(key) {
 				parentKeys = append(parentKeys, key)
 				selected = append(selected, frontend.Title{Key: key})
 				continue
@@ -521,13 +529,7 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 	state := s.stateFor(ctx, pr, page)
 	// Each row's Playable check (resumed tracks) reads its series from one
 	// batch of rows.
-	series := append([]frontend.Title(nil), page...)
-	for i, t := range selected {
-		if (i < lo || i >= hi) && t.Runtime <= 0 && t.ShowKey != 0 && isPlayable(t.Type) {
-			series = append(series, t)
-		}
-	}
-	ctx = s.withSeriesRows(ctx, pr.User, series)
+	ctx = s.withSeriesRows(ctx, pr.User, page)
 	ctx = s.withCachedPlexMeta(ctx, page)
 	var slotPage *slotMediaPage
 	if len(page) > 1 {
@@ -541,19 +543,14 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 		}
 	}
 	s.finishSlotPage(ctx, pr, slotPage)
-	// The container's duration covers every item. A title with a runtime
-	// renders it as its duration; only one without needs its media.
-	for i := range selected {
-		if i >= lo && i < hi {
+	// Off-page entries contribute their stored runtime without loading media.
+	for i, title := range selected {
+		if i >= lo && i < hi && out.rows[i-lo].Duration > 0 {
 			out.durationSec += out.rows[i-lo].Duration / 1000
-		} else if selected[i].Runtime > 0 {
-			out.durationSec += ms(selected[i].Runtime) / 1000
-		} else if isPlayable(selected[i].Type) {
-			// Off-page items contribute known duration without issuing Media IDs.
-			info, _ := s.mediaInfoFor(ctx, pr, &selected[i])
-			if !info.Estimated && info.Duration > 0 {
-				out.durationSec += ms(info.Duration) / 1000
-			}
+		} else if title.Runtime > 0 {
+			out.durationSec += ms(title.Runtime) / 1000
+		} else {
+			out.durationSec += s.playlistDuration([]frontend.RatingKey{title.Key}) / 1000
 		}
 	}
 	return out, nil
@@ -653,8 +650,8 @@ func (s *Server) writeSmartPlaylistItems(w http.ResponseWriter, r *http.Request,
 	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
 	rows := s.renderTitles(ctx, pr, titles, renderOpts{media: true, storedOnly: storedOnly, availabilityInSQL: sqlAvailability != nil && sqlAvailability.BrowseAvailabilityInSQL()})
 	mc := &model.MediaContainer{RatingKey: pl.Key.String(), Title1: pl.Title, PlaylistType: "video", Smart: model.Ptr(true), LeafCount: model.Ptr(total), Metadata: rows, Size: len(rows)}
-	if total > 0 {
-		mc.Composite = "/playlists/" + pl.Key.String() + "/composite/" + strconv.FormatInt(unixOrZero(pl.UpdatedAt), 10)
+	if total > 0 || pl.PosterTag != "" {
+		mc.Composite = playlistComposite(pl)
 	}
 	for _, md := range rows {
 		mc.Duration += md.Duration / 1000

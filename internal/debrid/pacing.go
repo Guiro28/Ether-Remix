@@ -52,6 +52,9 @@ func (r *accountPaces) forAccount(kind, key string, now func() time.Time) *accou
 }
 
 type accountPacer struct {
+	adNext                                          time.Time
+	adFlights                                       map[[32]byte]*adFlight
+	adPending                                       map[[32]byte]time.Time
 	mu                                              sync.Mutex
 	adds, other                                     []time.Time
 	waiting, spacingWaiters, foreground, background int
@@ -81,7 +84,12 @@ func lowPriority(ctx context.Context) bool {
 	return previous != 0 || core.IsSpeculative(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || isAnalysisRead(ctx)
 }
 
+type inheritedAddPermissionKey struct{}
+
 func mayTrialAdd(ctx context.Context) bool {
+	if allow, ok := ctx.Value(inheritedAddPermissionKey{}).(func() bool); ok && !allow() {
+		return false
+	}
 	if !lowPriority(ctx) {
 		return true
 	}
@@ -105,11 +113,20 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (uint64, func(), e
 		if waiting > 0 || p.foreground > 0 || p.background > 0 || now.Before(p.until) {
 			return 0, nil, core.ErrBudgetExhausted
 		}
+		p.background++
 		next, err := p.reserveSlot(ctx, now, add, true)
+		p.background--
 		if err != nil {
 			return 0, nil, err
 		}
-		if !next.IsZero() {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		waiting = p.waiting
+		if !add {
+			waiting -= p.spacingWaiters
+		}
+		if !next.IsZero() || waiting > 0 || p.foreground > 0 || time.Now().Before(p.until) {
 			return 0, nil, core.ErrBudgetExhausted
 		}
 		p.background++
@@ -130,6 +147,9 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (uint64, func(), e
 		}
 		now := time.Now()
 		next := p.until
+		if now.Before(next) && core.IsDebridFailover(ctx) {
+			return 0, nil, p.throttleError()
+		}
 		var deferred error
 		if !now.Before(next) {
 			if add && p.pacesRDAdds() {
@@ -139,6 +159,12 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (uint64, func(), e
 			next, err = p.reserveSlot(ctx, now, add, false)
 			if err != nil {
 				return 0, nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, nil, err
+			}
+			if time.Now().Before(p.until) {
+				continue
 			}
 			if next.IsZero() {
 				p.foreground++
@@ -185,7 +211,18 @@ func (p *accountPacer) window(now time.Time, add, background bool) time.Time {
 	if p.share != nil {
 		limit = p.share(limit)
 	}
-	return reserveMinuteWindow(times, now, limit, background)
+	if p.kind == "alldebrid" && now.Before(p.adNext) {
+		return p.adNext
+	}
+	next := reserveMinuteWindow(times, now, limit, background)
+	if p.kind == "alldebrid" && next.IsZero() {
+		rate := 8
+		if p.share != nil {
+			rate = max(1, min(rate, p.share(rate)))
+		}
+		p.adNext = now.Add(time.Second / time.Duration(rate))
+	}
+	return next
 }
 
 func reserveMinuteWindow(times *[]time.Time, now time.Time, limit int, background bool) time.Time {
@@ -212,7 +249,7 @@ func (p *accountPacer) configureRDAdds(spacing time.Duration, holdSteps []time.D
 	defer p.mu.Unlock()
 	p.addSpacing = max(time.Duration(0), spacing)
 	if holdSteps != nil {
-		p.addHoldSteps = append(p.addHoldSteps[:0], holdSteps...)
+		p.addHoldSteps = append([]time.Duration(nil), holdSteps...)
 	}
 }
 
@@ -258,7 +295,11 @@ func (p *accountPacer) retryAt() time.Time {
 
 func (p *accountPacer) cooldownFor(ctx context.Context) error {
 	until := p.retryAt()
-	if deadline, ok := core.DebridPlaybackDeadline(ctx); ok && time.Now().Before(until) && !until.Before(deadline) {
+	if !time.Now().Before(until) {
+		return nil
+	}
+	deadline, bounded := core.DebridPlaybackDeadline(ctx)
+	if core.IsDebridFailover(ctx) || bounded && !until.Before(deadline) {
 		return p.throttleError()
 	}
 	return nil
@@ -313,7 +354,7 @@ func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bo
 		if lowPriority(ctx) {
 			return zero, core.ErrBudgetExhausted
 		}
-		if r.retry {
+		if r.retry || core.IsDebridFailover(ctx) {
 			return zero, p.throttleError()
 		}
 		r.retry = true

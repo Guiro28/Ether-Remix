@@ -153,7 +153,7 @@ func (s *Service) AddNZB(ctx context.Context, t *core.Title, filename, customNam
 	return AddedNZB{
 		VaultKey:  string(storedKey),
 		Duplicate: duplicate,
-		Release:   browserRelease(rel),
+		Release:   rel,
 	}, nil
 }
 
@@ -189,6 +189,9 @@ func (h *consoleAPI) enrichEpisodeFromShow(ctx context.Context, t *core.Title) *
 	}
 	if cp.ShowIDs == (core.IDs{}) {
 		cp.ShowIDs = showTitle.IDs
+	}
+	if cp.ShowEpisodeCount == 0 && showTitle.LeafCount > 0 {
+		cp.ShowEpisodeCount = showTitle.LeafCount
 	}
 	return &cp
 }
@@ -318,5 +321,6 @@ func (h *consoleAPI) addNZB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.invalidate(key)
+	added.Release = browserRelease(added.Release)
 	consoleJSON(w, http.StatusOK, added)
 }

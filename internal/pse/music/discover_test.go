@@ -3,6 +3,7 @@ package music
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,7 +55,17 @@ func fakeDiscoverDeezer(t *testing.T) *httptest.Server {
 		reply(w, map[string]any{"data": []any{tr(781, "Basique", 78, "Orelsan")}})
 	})
 	mux.HandleFunc("/artist/5/top", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, map[string]any{"data": []any{tr(1, "Ta fête", 5, "Stromae")}})
+		data := []any{tr(1, "Ta fête", 5, "Stromae")}
+		for i := 2; i <= 50; i++ {
+			data = append(data, tr(int64(i), fmt.Sprintf("Titre %d", i), 5, "Stromae"))
+		}
+		reply(w, map[string]any{"data": data})
+	})
+	mux.HandleFunc("/artist/5", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"id": 5, "name": "Stromae"})
+	})
+	mux.HandleFunc("/artist/5/albums", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"data": []any{map[string]any{"id": 1001, "title": "Racine carrée"}}})
 	})
 	mux.HandleFunc("/artist/5/radio", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{"data": []any{tr(781, "Basique", 78, "Orelsan")}})
@@ -177,14 +188,18 @@ func TestDiscovery(t *testing.T) {
 	jf("/Songs/" + JellyfinGUID(guidTrack, 1) + "/InstantMix")
 
 	// Plex
-	env := frontend.PSEMusicPlex{Write: func(w http.ResponseWriter, _ *http.Request, v any) {
-		b, err := model.Marshal(v, model.XML)
+	env := frontend.PSEMusicPlex{Write: func(w http.ResponseWriter, r *http.Request, v any) {
+		format := model.XML
+		if r.Header.Get("Accept") == "application/json" {
+			format = model.JSON
+		}
+		b, err := model.Marshal(v, format)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, _ = w.Write(b)
 	}}
-	plex := func(target string, want ...string) {
+	plex := func(target string, want ...string) string {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		if !s.ServePlex(rec, httptest.NewRequest("GET", target, nil), viewer, env) || rec.Code != 200 {
@@ -195,11 +210,49 @@ func TestDiscovery(t *testing.T) {
 				t.Fatalf("%s sans %q : %s", target, w, rec.Body.String())
 			}
 		}
+		return rec.Body.String()
 	}
 	sec := "/library/sections/5053"
 	plex(sec, `title="Par style"`)
 	plex(sec+"/genre", `title="Rap/Hip Hop"`)
 	plex(sec+"/all?type=9&genre=116", `title="Album rap"`)
 	plex("/hubs/sections/5053", `title="Découvertes · Ether-Remix"`, `title="Top France · Deezer"`)
-	plex("/hubs/metadata/"+psemKey(psemArtist, 5)+"/related", `title="Artistes similaires"`, `title="Angèle"`)
+	artist := "/library/metadata/" + psemKey(psemArtist, 5)
+	hubs := plex("/hubs/metadata/"+psemKey(psemArtist, 5)+"/related", `title="Artistes similaires"`, `title="Angèle"`, `title="Dans le même esprit"`)
+	if got := plex(artist + "/related?includeAugmentations=1&includeExternalMetadata=1&includeMeta=1"); got != hubs {
+		t.Fatalf("rangées de la fiche différentes de celles des hubs : %s", got)
+	}
+	plex(artist+"/similar", `title="Angèle"`, `title="Orelsan"`)
+	plex(artist+"?includeRelated=1", `<Similar tag="Angèle"`, `<Related>`, `title="Dans le même esprit"`)
+	if body := plex(artist, `<Similar tag="Angèle"`); strings.Contains(body, "<Related") || strings.Contains(body, "<PopularLeaves") {
+		t.Fatalf("fiche sans option : %s", body)
+	}
+	if body := plex(artist+"?includePopularLeaves=1", `<PopularLeaves key="`+artist+`/popular" size="10"`, `title="Ta fête"`); strings.Contains(body, `title="Titre 11"`) {
+		t.Fatalf("plus de 10 titres populaires dans la fiche : %s", body)
+	}
+	plex(artist+"/popular", `size="50"`, `title="Ta fête"`, `title="Titre 50"`)
+
+	req := httptest.NewRequest("GET", artist+"?includePopularLeaves=1", nil)
+	req.Header.Set("Accept", "application/json")
+	rec = httptest.NewRecorder()
+	if !s.ServePlex(rec, req, viewer, env) || rec.Code != 200 {
+		t.Fatalf("fiche JSON : %d", rec.Code)
+	}
+	var response struct {
+		MediaContainer struct {
+			Metadata []struct {
+				PopularLeaves struct {
+					Key      string
+					Size     int
+					Metadata []json.RawMessage
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || len(response.MediaContainer.Metadata) != 1 {
+		t.Fatalf("fiche JSON invalide : %v, %s", err, rec.Body.String())
+	}
+	if top := response.MediaContainer.Metadata[0].PopularLeaves; top.Key != artist+"/popular" || top.Size != 10 || len(top.Metadata) != 10 {
+		t.Fatalf("PopularLeaves JSON : %s", rec.Body.String())
+	}
 }

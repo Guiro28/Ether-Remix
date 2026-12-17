@@ -32,10 +32,12 @@ type LazyGrants interface {
 }
 
 type lazySession struct {
-	id        string
-	expires   int64
-	viewer    int64
-	idleSince time.Time // Raw reads keep a short warm session after their last range.
+	id         string
+	expires    int64
+	viewer     int64
+	renewAfter time.Time
+	idleSince  time.Time // Raw reads keep a short warm session after their last range.
+	redirected bool      // Direct-URL redirect hands bytes off to the source; do not reap after 10s.
 }
 
 type lazyStreams struct {
@@ -112,7 +114,7 @@ func (s *lazyStreams) Warm(ctx context.Context, credential string, req frontend.
 		return
 	}
 	title, err := s.broker.deps.MediaLookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
-	if err != nil || title == nil || title.Key != req.Item || (!title.Released.IsZero() && title.Released.After(s.broker.deps.Now())) {
+	if err != nil || title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) {
 		return
 	}
 	// Plan keys and profiles the later Prepare with the broker's caps, not
@@ -208,7 +210,7 @@ func (s *lazyStreams) issueOutput(ctx context.Context, credential string, req fr
 			lookup = s.broker.deps.CurrentMediaLookup
 		}
 		title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
-		if err != nil || title == nil || title.Key != req.Item || (!title.Released.IsZero() && title.Released.After(s.broker.deps.Now())) {
+		if err != nil || title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) {
 			if errors.Is(err, core.ErrUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return "", err
 			}
@@ -279,7 +281,10 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 	if _, err = capability.PruneHeadersInTx(ctx, tx, "lazy-stream", now.UnixMilli(), capability.HeaderBatchMax); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE expires<=? AND NOT EXISTS(SELECT 1 FROM capability_headers WHERE namespace='lazy-stream' AND digest=sessions_lazy_streams.hash)`, now.UnixMilli()); err != nil {
+	if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE hash IN (
+		SELECT s.hash FROM sessions_lazy_streams s WHERE s.expires<=?
+		AND NOT EXISTS (SELECT 1 FROM capability_headers h WHERE h.namespace='lazy-stream' AND h.digest=s.hash)
+		ORDER BY s.expires LIMIT ?)`, now.UnixMilli(), capability.HeaderBatchMax); err != nil {
 		return err
 	}
 
@@ -295,12 +300,30 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 		if s.protocol == "webdav" {
 			// The domain quota counts all surfaces together. Check it before
 			// inserting, since a PostgreSQL trigger error aborts the transaction.
-			var used int
-			if err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT used FROM sessions_lazy_viewer_capacity WHERE viewer_id=?),0)`, viewerID).Scan(&used); err != nil {
+			used, err := viewerLazyUsedInTx(ctx, tx, viewerID)
+			if err != nil {
 				return err
 			}
+			if used >= maxLazyViewerCapabilities {
+				// Expired rows keep their slots until their headers are pruned.
+				// Drain this viewer's expired rows before refusing or evicting live work.
+				if err = capability.LockHeaderScopeInTx(ctx, s.db, tx, header.HeaderScope); err != nil {
+					return err
+				}
+				if err = pruneExpiredViewerLazyInTx(ctx, tx, viewerID, now.UnixMilli()); err != nil {
+					return err
+				}
+				if used, err = viewerLazyUsedInTx(ctx, tx, viewerID); err != nil {
+					return err
+				}
+			}
 			if used > maxLazyViewerCapabilities {
-				return &capability.CapacityError{Scope: "viewer"}
+				// Keep the bounded cleanup even when a grandfathered viewer
+				// still exceeds the quota, so the next retry makes progress.
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+				return &capability.CapacityError{Scope: "viewer", Domain: "lazy-stream"}
 			}
 			if used == maxLazyViewerCapabilities {
 				unlock, err := s.evictIdleWebDAVInTx(ctx, tx, header.HeaderScope)
@@ -308,7 +331,10 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 					return err
 				}
 				if unlock == nil {
-					return &capability.CapacityError{Scope: "viewer"}
+					if err := tx.Commit(); err != nil {
+						return err
+					}
+					return &capability.CapacityError{Scope: "viewer", Domain: "lazy-stream"}
 				}
 				// Release only after commit or rollback, so local requests
 				// cannot begin using the selected row during eviction.
@@ -317,7 +343,7 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 			}
 		}
 		if err = capability.AdmitHeadersInTx(ctx, s.db, tx, []capability.Header{header}, capability.Limits{PerScope: maxLazyViewerCapabilities, PerShard: maxLazyCapabilities}); err != nil {
-			return err
+			return tagCapacityDomain(err, "lazy-stream")
 		}
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO sessions_lazy_streams(hash,protocol,viewer_id,grant_reference,request,expires) VALUES(?,?,?,?,?,?) ON CONFLICT(hash) DO NOTHING`, lazyHash(token), string(s.protocol), viewerID, ref, data, expires.UnixMilli())
@@ -349,7 +375,7 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 			return err
 		}
 		if (viewerCount > maxLazyViewerCapabilities || totalCount > maxLazyCapabilities) && !(activeReuse && s.broker.activeLazyBinding(lazyHash(token), viewerID, s.protocol, req.Device.ID)) {
-			return &capability.CapacityError{Scope: "viewer"}
+			return &capability.CapacityError{Scope: "viewer", Domain: "lazy-stream"}
 		}
 		if err = s.renewHeader(ctx, tx, lazyHash(token), viewerID, expires.UnixMilli(), now.UnixMilli()); err != nil {
 			return err
@@ -389,11 +415,30 @@ func sameLazyDecision(a, b frontend.PlanRequest) bool {
 // than an issued capability URL.
 type staticReadKey struct{}
 
+// webdavPrepareWait bounds how long a WebDAV read waits on the shared prepare
+// flight. rclone's default HTTP response-header timeout is 10 s and cancels the
+// request, so a cold read is answered 503 (Retry-After 2) at 7 s instead, which
+// leaves headroom for the ~50 ms of pre-plan work and the response. The flight
+// keeps running detached, and the client's retry joins it or reuses its result.
+const webdavPrepareWait = 7 * time.Second
+
+type prepareDeadlineKey struct{}
+
+// The deadline is a wait budget, so it does not cancel either the request
+// (which still needs to send a response) or the shared preparation.
+func withPrepareWait(ctx context.Context, wait time.Duration) context.Context {
+	return context.WithValue(ctx, prepareDeadlineKey{}, time.Now().Add(wait))
+}
+
 func (s *lazyStreams) ServeAuthenticated(w http.ResponseWriter, r *http.Request, credential string, req frontend.PlanRequest) {
+	if s.protocol == "webdav" {
+		r = r.WithContext(withPrepareWait(r.Context(), webdavPrepareWait))
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.NotFound(w, r)
 		return
 	}
+	r = r.WithContext(context.WithValue(r.Context(), staticReadKey{}, s.protocol == "jellyfin" || s.protocol == "emby"))
 	path, err := s.issueOutput(r.Context(), credential, req, true, nil, false, true)
 	if err != nil {
 		if errors.Is(err, core.ErrUnauthorized) {
@@ -403,7 +448,7 @@ func (s *lazyStreams) ServeAuthenticated(w http.ResponseWriter, r *http.Request,
 		s.writePlaybackError(w, r, err)
 		return
 	}
-	clone := r.Clone(context.WithValue(r.Context(), staticReadKey{}, s.protocol == "jellyfin" || s.protocol == "emby"))
+	clone := r.Clone(r.Context())
 	u := *r.URL
 	u.Path = path
 	u.RawPath = ""
@@ -563,8 +608,16 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return s.broker.confirmPreview(ctx, u, caps, false)
 		}
 	}
+	req.Viewer = viewer
+	reportFailure := func(err error, title *core.Title) {
+		if r.Method == http.MethodGet {
+			s.broker.reportPlaybackFailure(ctx, "delivery", req, title, err, time.Time{})
+		}
+	}
+
 	fresh, err := confirm(ctx, viewer, req.Caps)
 	if err != nil || (req.Item == 0) == (req.Channel == "") {
+		reportFailure(err, nil)
 		http.NotFound(w, r)
 		return
 	}
@@ -593,7 +646,14 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
-		if err != nil || title == nil || title.Key != req.Item || (!title.Released.IsZero() && title.Released.After(s.broker.deps.Now())) {
+		if err == nil && (title == nil || title.Key != req.Item) {
+			err = core.ErrNotFound
+		}
+		if err == nil && s.broker.titleUnreleased(ctx, title) {
+			err = &core.UnreleasedError{Title: title.Title, Date: title.Released}
+		}
+		if err != nil {
+			reportFailure(err, title)
 			http.NotFound(w, r)
 			return
 		}
@@ -653,7 +713,12 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		now := s.broker.deps.Now()
-		if now.UnixMilli() >= expires || s.persistLazy(ctx, token, reference, viewerID, req, raw, now, time.UnixMilli(expires), false, false, true) != nil {
+		if now.UnixMilli() >= expires {
+			http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err := s.persistLazy(ctx, token, reference, viewerID, req, raw, now, time.UnixMilli(expires), false, false, true); err != nil {
+			markViewerCapacity(w, err)
 			http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -753,6 +818,10 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		if !s.broker.reserveLazyBinding(binding, viewerID) {
 			if s.protocol != "webdav" || !s.evictIdleWebDAVBinding(ctx, viewerID) || !s.broker.reserveLazyBinding(binding, viewerID) {
+				if s.protocol == "webdav" {
+					frontend.SetPlaybackRetry(w, "viewer_capacity", 5)
+				}
+				reportFailure(core.ErrStreamLimit, nil)
 				http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
 				return
 			}
@@ -828,7 +897,14 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writePlaybackError(w, r, err)
 		return
 	}
-	if expires <= s.broker.deps.Now().UnixMilli() || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil || s.renewActiveBinding(ctx, hash, binding, reference, viewerID, id) != nil {
+	renewBinding := s.renewActiveBinding
+	if format == frontend.StreamHLS {
+		renewBinding = s.renewBindingIfDue
+	}
+	renew := func(ctx context.Context) error {
+		return renewBinding(ctx, hash, binding, reference, viewerID, id)
+	}
+	if expires <= s.broker.deps.Now().UnixMilli() || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil || renew(ctx) != nil {
 		if opened {
 			if s.discardOpened(ctx, access, id) {
 				reserved = false // retry worker owns the reservation
@@ -880,7 +956,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer close(done)
 		defer s.broker.releaseLazyHeartbeat()
-		s.heartbeatBinding(streamCtx, cancelStream, hash, binding, reference, viewerID, id, req)
+		s.heartbeatBinding(streamCtx, cancelStream, reference, viewerID, id, req, renew)
 	}()
 	defer func() {
 		cancelStream()
@@ -957,6 +1033,10 @@ func (s *lazyStreams) writePlaybackError(w http.ResponseWriter, r *http.Request,
 		http.Error(w, core.JobsBusyMessage(err), http.StatusServiceUnavailable)
 		return
 	}
+	if (s.protocol == "webdav" || r.Context().Value(staticReadKey{}) == nil) && markViewerCapacity(w, err) {
+		http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	var reqLang *core.RequiredAudioLanguageError
 	if errors.As(err, &reqLang) {
 		http.Error(w, reqLang.Error(), http.StatusUnprocessableEntity)
@@ -995,6 +1075,19 @@ func (s *lazyStreams) writePlaybackError(w http.ResponseWriter, r *http.Request,
 	}
 	http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
 }
+
+// markViewerCapacity marks a full viewer or transfer quota as retryable. It
+// sets the headers only; the caller writes the 503. The 409 conflicts for
+// replaced or unavailable sources stay separate.
+func markViewerCapacity(w http.ResponseWriter, err error) bool {
+	var capacity *capability.CapacityError
+	if !errors.As(err, &capacity) {
+		return false
+	}
+	frontend.SetPlaybackRetry(w, "viewer_capacity", 5)
+	return true
+}
+
 func serveSourceGone(policy core.SessionPolicy, w http.ResponseWriter, r *http.Request) {
 	if policy.PlainSourceGone {
 		w.Header().Set("Content-Type", "text/plain")
@@ -1034,7 +1127,7 @@ func (b *Broker) registerLazyTransfer(binding, id string, cancel context.CancelF
 		delete(b.lazyTransfers[id], key)
 		if len(b.lazyTransfers[id]) == 0 {
 			delete(b.lazyTransfers, id)
-			if entry, ok := b.lazySessions[binding]; idleTracked && ok && entry.id == id {
+			if entry, ok := b.lazySessions[binding]; idleTracked && ok && entry.id == id && !entry.redirected {
 				entry.idleSince = b.deps.Now()
 				b.lazySessions[binding] = entry
 			}
@@ -1059,7 +1152,7 @@ func (b *Broker) releaseLazyHeartbeat() {
 	b.mu.Unlock()
 }
 
-func (s *lazyStreams) heartbeatBinding(ctx context.Context, cancel context.CancelFunc, hash, binding, reference string, viewerID int64, id string, req frontend.PlanRequest) {
+func (s *lazyStreams) heartbeatBinding(ctx context.Context, cancel context.CancelFunc, reference string, viewerID int64, id string, req frontend.PlanRequest, renew func(context.Context) error) {
 	interval := min(time.Minute, s.ttl/3)
 	var ticks <-chan time.Time
 	var stop func()
@@ -1100,17 +1193,32 @@ func (s *lazyStreams) heartbeatBinding(ctx context.Context, cancel context.Cance
 					lookup = s.broker.deps.MediaLookup
 				}
 				title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
-				if err != nil || title == nil || title.Key != req.Item || (!title.Released.IsZero() && title.Released.After(s.broker.deps.Now())) {
+				if err != nil || title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) {
 					cancel()
 					return
 				}
 			}
-			if s.renewActiveBinding(ctx, hash, binding, reference, viewerID, id) != nil {
+			if renew(ctx) != nil {
 				cancel()
 				return
 			}
 		}
 	}
+}
+
+func (s *lazyStreams) renewBindingIfDue(ctx context.Context, hash, binding, reference string, viewerID int64, sessionID string) error {
+	if !s.bindingRenewalDue(binding, sessionID) {
+		return ctx.Err()
+	}
+	unlock, err := s.broker.gates.Acquire(ctx, "lazy-renew/"+hash)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if !s.bindingRenewalDue(binding, sessionID) {
+		return ctx.Err()
+	}
+	return s.renewActiveBinding(ctx, hash, binding, reference, viewerID, sessionID)
 }
 
 func (s *lazyStreams) renewActiveBinding(ctx context.Context, hash, binding, reference string, viewerID int64, sessionID string) error {
@@ -1154,10 +1262,18 @@ func (s *lazyStreams) renewActiveBinding(ctx context.Context, hash, binding, ref
 	s.broker.mu.Lock()
 	if entry, ok := s.broker.lazySessions[binding]; ok && entry.id == sessionID {
 		entry.expires = until.UnixMilli()
+		entry.renewAfter = now.Add(min(time.Minute, until.Sub(now)/3))
 		s.broker.lazySessions[binding] = entry
 	}
 	s.broker.mu.Unlock()
 	return nil
+}
+
+func (s *lazyStreams) bindingRenewalDue(binding, id string) bool {
+	s.broker.mu.Lock()
+	entry := s.broker.lazySessions[binding]
+	s.broker.mu.Unlock()
+	return entry.id != id || !s.broker.deps.Now().Before(entry.renewAfter)
 }
 
 func validLazyTail(tail string) bool {

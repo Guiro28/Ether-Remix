@@ -37,6 +37,7 @@ type RuntimeRowViews struct {
 	Live                SnapshotLiveSource
 	Situation           func(frontend.RowRequest) core.HomeSituation
 	Snapshot            func(context.Context, frontend.RowRequest, core.HomeSituation) ([]frontend.Row, error)
+	ScopeLibrary        func(context.Context, *core.User, string) context.Context
 }
 
 func (d RuntimeRowViews) placementRevision(ctx context.Context, placement frontend.Placement, viewer *core.User, viewerRevision string) string {
@@ -108,7 +109,7 @@ type rowListingSituationKey struct{}
 type rowRevisionKey struct{}
 
 func snapshotRequest(req frontend.RowViewRequest) frontend.RowRequest {
-	return frontend.RowRequest{Viewer: req.Viewer, Device: req.Device, Placement: req.Placement, ViewID: req.ViewID, Item: req.Item, Limit: 50}
+	return frontend.RowRequest{Viewer: req.Viewer, Device: req.Device, Placement: req.Placement, ViewID: req.ViewID, Tab: req.Tab, Item: req.Item, Limit: 50}
 }
 
 type rowRevisionProof struct {
@@ -168,6 +169,12 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 	}
 	options := RowViewOptions{
 		DB: d.DB, TTL: 15 * time.Minute, Active: d.Active, Receipts: receipts,
+		ScopePlacement: func(ctx context.Context, u *core.User, placement frontend.Placement, viewID string) context.Context {
+			if placement == frontend.PlacementLibrary && viewID != "" && d.ScopeLibrary != nil {
+				return d.ScopeLibrary(ctx, u, viewID)
+			}
+			return ctx
+		},
 		PreparePolicy: func(ctx context.Context, u *core.User) (context.Context, error) {
 			revision, err := d.rowViewRevision(ctx, u)
 			return context.WithValue(ctx, rowRevisionKey{}, rowRevisionProof{u, revision}), err
@@ -240,7 +247,7 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 			}
 			out := make([]RowViewSnapshot, 0, len(result))
 			for _, row := range result {
-				s := RowViewSnapshot{Row: row, Situation: situation, Placement: request.Placement, ViewID: request.ViewID, Item: request.Item, Revision: after, Truncated: row.More || len(row.Entries) >= 50}
+				s := RowViewSnapshot{Row: row, Situation: situation, Placement: request.Placement, ViewID: request.ViewID, Tab: request.Tab, Item: request.Item, Revision: after, Truncated: row.More || len(row.Entries) >= 50}
 				for _, entry := range row.Entries {
 					s.Entries = append(s.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: RowEntryIdentity(entry), Badge: entry.Badge, Watchlist: entry.Watchlist})
 				}
@@ -308,19 +315,19 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 					if batch, ok := ctx.Value(rowCollectionBatchKey{}).(rowCollectionBatchProof); ok && batch.viewer == u {
 						if preWant, checked := batch.want[s.Row.Collection]; checked && slices.Equal(preWant, want) {
 							c := batch.cols[s.Row.Collection]
-							if c == nil || !batch.matched[s.Row.Collection] || !visibility.CollectionAllowed(u, c) {
+							if c == nil || !batch.matched[s.Row.Collection] || !visibility.CollectionRowAllowed(u, c) { // PSE-HOOK: rangées de collection des bibliothèques à règles — voir docs/pse/FORK.fr.md
 								return false
 							}
 							return true
 						}
 					}
 					c, matched, err := checker.CheckMembers(ctx, u, s.Row.Collection, want, rowViewMemberScanLimit)
-					if err != nil || c == nil || !matched || !visibility.CollectionAllowed(u, c) {
+					if err != nil || c == nil || !matched || !visibility.CollectionRowAllowed(u, c) { // PSE-HOOK: rangées de collection des bibliothèques à règles — voir docs/pse/FORK.fr.md
 						return false
 					}
 				} else {
 					c, err := d.Collections.Get(ctx, u, s.Row.Collection)
-					if err != nil || c == nil || !visibility.CollectionAllowed(u, c) {
+					if err != nil || c == nil || !visibility.CollectionRowAllowed(u, c) { // PSE-HOOK: rangées de collection des bibliothèques à règles — voir docs/pse/FORK.fr.md
 						return false
 					}
 					if !RowViewCollectionMembers(ctx, d.Collections, u, s.Row.Collection, s.Entries) {

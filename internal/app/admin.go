@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -33,6 +34,7 @@ import (
 )
 
 func (a *App) buildAdmin() http.Handler {
+	a.adminRolesOnce.Do(func() { a.adminRoles = admins.NewStore(a.db) })
 	local, _ := identity.NewLocal(a.db)
 	grants, _ := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil, a.cfg)
 	limiter, _ := identity.NewLoginLimiter(a.db, 15*time.Minute, 30, 8, nil)
@@ -51,7 +53,15 @@ func (a *App) buildAdmin() http.Handler {
 	}
 	publicExtensions["audiobook-reader"] = a.audiobookReaderHandler(grants)
 	deps := admin.Deps{
+		SQLiteHealth:     a.sqliteHealth,
 		EventBus:         a.eventBus,
+		AuditLog:         a.auditLog(),
+		Problems:         a.problemsHandler(),
+		Admins:           a.adminRoles,
+		HasSeasons:       a.hasSeasons,
+		Season:           a.seasonFor,
+		SeasonPrefs:      a.seasonPrefs,
+		SaveSeasonPrefs:  a.saveSeasonPrefs,
 		Flows:            a.flowsAdminDeps(),
 		FavoritesMirror:  a.favorites,
 		NotInterested:    notInterestedPortal{a},
@@ -63,6 +73,7 @@ func (a *App) buildAdmin() http.Handler {
 		StremioPortalURL: a.frontends.viewerPortalSecureURL,
 		CreateDLNAGuest:  a.createDLNAGuest,
 		Invites:          invites,
+		PSEMarkWatched:   a.pseMarkWatched, // PSE-HOOK: marquer vu pour un spectateur — voir docs/pse/FORK.fr.md
 		Lifecycle:        a.users,
 		LocalOwnerConfigured: func(ctx context.Context) bool {
 			owner, err := a.users.Owner(ctx)
@@ -94,6 +105,7 @@ func (a *App) buildAdmin() http.Handler {
 		Logger:           a.log.With("component", "admin"),
 		Logs:             a.logs,
 		Support:          a.support,
+		RecordedProblem:  a.recordedProblem,
 		LogDir:           filepath.Join(a.opts.DataDir, "logs"),
 		Version:          a.opts.Version,
 		PlexAuth:         &plexAuth{app: a, pins: map[string]*plextv.PIN{}},
@@ -205,9 +217,10 @@ func (a *App) buildAdmin() http.Handler {
 		TestSkipDB: func(ctx context.Context, apiKey string) error {
 			return markers.ProbeSkipDB(ctx, "", apiKey)
 		},
+		LLMHealth: &a.llmHealth,
 		TestLLM: func(ctx context.Context, c config.LLM) error {
 			c.Enabled = true // test the settings before the owner switches them on
-			_, err := llm.NewClient(llm.ClientOptions{Config: c, Logger: a.log.With("component", "llm")}).Chat(ctx,
+			_, err := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: c, Logger: a.log.With("component", "llm")}).Chat(ctx,
 				[]llm.Message{{Role: "user", Content: "Reply with the word ok."}}, false)
 			return err
 		},
@@ -247,6 +260,9 @@ func (a *App) buildAdmin() http.Handler {
 		SystemLoad:   func(context.Context) any { return a.load.Snapshot() },
 		RetestHardware: func() {
 			a.transcoder.RetestHardware()
+			if a.deployment != nil && a.deployment.encoder != nil {
+				a.deployment.encoder.RetestHardware()
+			}
 		},
 		HWAccelStatus: func(context.Context) any {
 			if a.transcoder == nil {
@@ -258,6 +274,12 @@ func (a *App) buildAdmin() http.Handler {
 				hw["vendor"] = vendor
 			}
 			cap := a.transcoder.Capability()
+			if cap.Reason != "" {
+				hw["reason"] = cap.Reason
+			}
+			if cap.Testing {
+				hw["testing"] = true
+			}
 			if cap.Notice != "" {
 				hw["notice"] = cap.Notice
 				hw["noticeInformational"] = cap.NoticeInformational
@@ -319,6 +341,7 @@ func (a *App) buildAdmin() http.Handler {
 			return a.pluginsRT.catalogImports
 		}(),
 		CatalogHelper:      a.collections,
+		CatalogTags:        a.catalog,
 		TitleManagement:    a,
 		MetadataSources:    a.metadataSources,
 		PluginTitleDetail:  a.pluginTitleDetail,
@@ -363,6 +386,7 @@ func (a *App) buildAdmin() http.Handler {
 		PlexWatch:             a.plexWatchAPI(),
 		Trakt:                 a.traktAPI(),
 		PlexServers:           a.plexServersAPI(),
+		MediaServers:          a.mediaServers,
 		SharePlexViewer:       a.sharePlexViewer,
 		SharePlexViewerNoSync: a.sharePlexViewerNoSync,
 		SyncPlexFriends:       a.syncPlexFriends,

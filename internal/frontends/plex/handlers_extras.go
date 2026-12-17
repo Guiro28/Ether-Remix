@@ -181,16 +181,19 @@ func (s *Server) viewerLanguage(pr *Request) string {
 	return s.cfg().Catalog.Language
 }
 
-// extrasFor lists a title's playable extras, honouring the extraTypes
-// filter (comma-separated Plex numeric types) when present.
-func (s *Server) extrasFor(ctx context.Context, pr *Request, parent *frontend.Title, extraTypes string) []frontend.ExtraClip {
+func requestedExtraTypes(extraTypes string) map[int]bool {
 	want := map[int]bool{}
 	for _, part := range strings.Split(extraTypes, ",") {
 		if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil {
 			want[n] = true
 		}
 	}
-	list, err := s.exp().DetailExtras(ctx, s.extrasSource(), parent, s.viewerLanguage(pr), want)
+	return want
+}
+
+// extrasFor lists a title's playable extras, honouring the extraTypes filter.
+func (s *Server) extrasFor(ctx context.Context, pr *Request, parent *frontend.Title, extraTypes string) []frontend.ExtraClip {
+	list, err := s.exp().DetailExtras(ctx, s.extrasSource(), parent, s.viewerLanguage(pr), requestedExtraTypes(extraTypes))
 	if err != nil {
 		s.log.Debug("extras list", "key", parent.Key, "err", err)
 		return nil
@@ -279,7 +282,7 @@ func (s *Server) extraMetadataByKey(ctx context.Context, pr *Request, key fronte
 		return model.Metadata{}, false
 	}
 	parent, err := s.metadataTitle(ctx, pr, e.ParentKey)
-	if err != nil || !s.visibleTitle(ctx, pr.User, parent) {
+	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		return model.Metadata{}, false
 	}
 	return s.extraMetadata(ctx, e, parent, true), true
@@ -295,7 +298,7 @@ func (s *Server) handleExtras(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parent, err := s.metadataTitle(ctx, pr, k)
-	if err == nil && !k.IsPluginKey() && !s.visibleTitle(ctx, pr.User, parent) {
+	if err == nil && !k.IsPluginKey() && !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		err = frontend.ErrNotFound
 	}
 	if err != nil {
@@ -306,8 +309,21 @@ func (s *Server) handleExtras(w http.ResponseWriter, r *http.Request) {
 	for _, e := range s.extrasFor(ctx, pr, parent, r.URL.Query().Get("extraTypes")) {
 		mc.Metadata = append(mc.Metadata, s.extraMetadata(ctx, e, parent, true))
 	}
-	if pluginExtras := s.pluginVideoExtras(ctx, pr, parent); len(pluginExtras) > 0 {
-		mc.Metadata = append(mc.Metadata, pluginExtras...)
+	want := requestedExtraTypes(r.URL.Query().Get("extraTypes"))
+	if len(want) == 0 || want[musicVideoExtraType] {
+		offset, limit := pr.pageOf(0)
+		providerCount := len(mc.Metadata)
+		providerStart := min(offset, providerCount)
+		providerEnd := min(providerStart+limit, providerCount)
+		videoLimit := limit - (providerEnd - providerStart)
+		page := s.artistMusicVideos(ctx, pr, parent, max(offset-providerCount, 0), max(videoLimit, 1))
+		if page.Total > 0 {
+			mc.Metadata = mc.Metadata[providerStart:providerEnd]
+			if videoLimit > 0 {
+				mc.Metadata = append(mc.Metadata, page.Items...)
+			}
+			mc.SetPage(offset, providerCount+page.Total)
+		}
 	}
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
@@ -380,7 +396,7 @@ func (s *Server) handleExtraPlayback(w http.ResponseWriter, r *http.Request) boo
 		return true
 	}
 	parent, err := s.catalog().Get(ctx, e.ParentKey)
-	if err != nil || !s.visibleTitle(ctx, pr.User, parent) {
+	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
@@ -640,6 +656,23 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 	if dec.Container == "" {
 		dec.Container = "mpegts"
 	}
+	unlockOwner, unlockEncoder := func() {}, func() {}
+	if !dash && p.protocol != frontend.ProtocolHTTP {
+		var locked bool
+		unlockOwner, locked = s.lockPlaybackRequest(w, r)
+		if !locked {
+			return
+		}
+		defer unlockOwner()
+		var err error
+		unlockEncoder, err = s.lockEncoder(ctx, p.sessionID)
+		if err != nil {
+			s.writeStartErr(w, r, pr, err)
+			return
+		}
+		defer unlockEncoder()
+	}
+	entry, _ := s.transcodes.get(p.sessionID)
 	if existing, ok := s.transcoder().Session(p.sessionID); ok && existing != nil {
 		if sess.started && sess.offset == p.offset {
 			if dash {
@@ -653,7 +686,10 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 					return
 				}
 			} else {
-				s.writeMasterPlaylist(w, r, p.sessionID, existing, sess.info, dec)
+				body := s.masterPlaylist(r, entry, existing, sess.info, dec)
+				unlockEncoder()
+				unlockOwner()
+				writeMasterPlaylist(w, r, body)
 				return
 			}
 		}
@@ -673,7 +709,7 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 		}
 	}
 	hs, err := s.transcoder().StartHLS(context.WithoutCancel(ctx), frontend.HLSRequest{
-		SessionID: p.sessionID, InputURL: sess.resolved.Input(),
+		SessionID: p.sessionID, InputURL: sess.resolved.Input(), ShortMedia: true, EncoderViewer: pr.User.Username,
 		InputHeaders: sess.resolved.Headers, NoVideoTranscode: sess.caps.NoVideoTranscode,
 		Info: sess.info, Decision: dec, StartOffset: p.offset, Protocol: proto,
 		PMSDASH: dash && !strings.EqualFold(strings.TrimSpace(pr.Product), "Plex Web"),
@@ -688,7 +724,7 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 		s.extraPlay.put(sess)
 	}
 	s.prerollStarted(ctx, pr, e)
-	if entry, ok := s.transcodes.get(p.sessionID); ok {
+	if entry != nil {
 		s.bindTranscodeStarted(entry, dec, p.offset)
 	}
 	if dash {
@@ -711,7 +747,10 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 		stream.ServeHTTP(w, r)
 		return
 	}
-	s.writeMasterPlaylist(w, r, p.sessionID, hs, sess.info, dec)
+	body := s.masterPlaylist(r, entry, hs, sess.info, dec)
+	unlockEncoder()
+	unlockOwner()
+	writeMasterPlaylist(w, r, body)
 }
 
 // handleExtraPart serves complete cached extras with byte-range support,
@@ -739,7 +778,7 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	parent, err := s.catalog().Get(ctx, e.ParentKey)
-	if err != nil || !s.visibleTitle(ctx, pr.User, parent) {
+	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
@@ -747,7 +786,13 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		writeHTTPError(w, http.StatusForbidden)
 		return true
 	}
-	s.prewarmFeature(ctx, pr, s.featureForExtra(pr, e), s.clientCaps(pr))
+	caps := s.clientCaps(pr)
+	s.prewarmFeature(ctx, pr, s.featureForExtra(pr, e), caps)
+	w, r, finish := frontend.TrackExtraResponse(s.extrasSource(), w, r, frontend.PlaySession{
+		UserID: pr.User.ID, Username: pr.User.Username, ClientID: caps.ClientID, Client: caps, Key: key, TitleName: e.Title,
+	})
+	defer finish()
+	ctx = r.Context()
 	if streams, ok := s.extrasSource().(frontend.ProgressiveExtraStreams); ok && streams.CanStreamExtra(e) {
 		err := rangefile.ServeExtra(w, r, streams, key, "")
 		if err == nil {
@@ -878,7 +923,11 @@ func (s *Server) cinemaTrailerKeys(ctx context.Context, pr *Request, feature fro
 	if err != nil {
 		return nil
 	}
-	candidates = s.visibleTitles(pr.User, candidates)
+	featureTitle := frontend.Title{Key: feature}
+	if title, err := s.metadataTitle(ctx, pr, feature); err == nil && title != nil {
+		featureTitle = *title
+	}
+	candidates = s.visibleTitles(ctx, pr.User, candidates)
 	state := s.stateFor(ctx, pr, candidates)
 	lang := s.viewerLanguage(pr)
 	var out []frontend.RatingKey
@@ -888,7 +937,7 @@ func (s *Server) cinemaTrailerKeys(ctx context.Context, pr *Request, feature fro
 		if len(out) >= n || checked >= 12 {
 			break
 		}
-		if c.Key == feature || c.Type != frontend.TypeMovie || state[c.Key].ViewCount > 0 {
+		if frontend.SameTrailerTitle(featureTitle, c) || c.Type != frontend.TypeMovie || state[c.Key].ViewCount > 0 {
 			continue
 		}
 		checked++
@@ -897,7 +946,7 @@ func (s *Server) cinemaTrailerKeys(ctx context.Context, pr *Request, feature fro
 			continue
 		}
 		for _, e := range list {
-			if e.IsTrailer() {
+			if e.IsTrailer() && e.ParentKey != feature {
 				out = append(out, e.Key)
 				break
 			}

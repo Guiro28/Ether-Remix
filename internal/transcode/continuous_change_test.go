@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -88,5 +89,38 @@ func TestLiveFillSkipsOnlyBothStreamFillerBursts(t *testing.T) {
 	}
 	if kept := run(sound, time.Millisecond); kept != 62 {
 		t.Fatalf("picture-only gap dropped sound: kept %d of 62", kept)
+	}
+}
+
+func TestLiveDecoderEOFRequiresRecentErrorsAndBacklog(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		errors, queued int
+		watch, changed bool
+	}{
+		{"clean end", 0, liveAudioStarved, true, false},
+		{"one damaged packet", 1, liveAudioStarved, true, false},
+		{"no backlog", 4, 0, true, false},
+		{"not live", 4, liveAudioStarved, false, false},
+		{"decoder lost audio", 4, liveAudioStarved, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &continuousProcess{ctx: t.Context(), done: make(chan struct{}), stderr: newTailBuffer(24)}
+			for range tc.errors {
+				p.stderr.add("Error submitting packet to decoder: Invalid data")
+			}
+			close(p.done)
+			audio := make(chan decoderBuffer)
+			close(audio)
+			video := make(chan decoderBuffer, tc.queued)
+			for range tc.queued {
+				video <- decoderBuffer{}
+			}
+			d := &continuousDecoder{}
+			_, err := d.receive(p, audio, video, tc.watch, liveAudioStarved)
+			if errors.Is(err, ErrInputChanged) != tc.changed || !tc.changed && !errors.Is(err, io.EOF) {
+				t.Fatalf("unexpected end: %v", err)
+			}
+		})
 	}
 }

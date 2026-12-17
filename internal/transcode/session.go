@@ -27,6 +27,8 @@ import (
 // track per representation (video, audio); ffmpeg's dash muxer writes short
 // chunks that the session regroups into numbered segments by timestamp.
 type Session struct {
+	hw                 *hardwareState
+	countedAsTranscode bool // registration snapshot, guarded by Manager.mu
 	replayKey          [32]byte
 	replayProbe        replayOpeningProbe
 	replaySegments     [][]byte
@@ -45,6 +47,7 @@ type Session struct {
 	// Explicit quality sessions retire the old run before starting a rung.
 	serialRungs             bool
 	adaptiveHLS             bool
+	coldSourceOpening       bool
 	adaptiveUnavailable     string
 	sdrFallback             string // quality rung an HDR master lists as its SDR alternative
 	adaptiveCopyAligned     bool
@@ -66,6 +69,8 @@ type Session struct {
 	resumeWarmUsed          bool
 	resumePlayhead          bool // the player's latest media GET went to resumeWarm
 	speculative             bool
+	resumeChild             bool // client media demand belongs to the parent session
+	shortMedia              bool
 	androidMatroskaHLS      bool // immutable client HLS contract, retained across source swaps
 	healTimestamps          bool // positively sampled MPEG-TS clock discontinuity
 	qsvCodec                string
@@ -84,6 +89,7 @@ type Session struct {
 	segDur                  time.Duration
 	startupSegments         int
 	startupSegment          int // first media segment at the admitted play position
+	primedOpeningRendition  string
 	startupWaitLogged       bool
 	startupBuffered         map[int]bool // guarded by mu; leading segments became ready together per rendition
 	base                    time.Duration
@@ -111,6 +117,15 @@ type Session struct {
 	sessionEncoding
 	sessionDelivery
 	sessionAdaptation
+
+	// Startup timing for the one "first segment sent" line. Guarded by mu.
+	playbackStartedAt   time.Time // playback session start, when the caller knows it
+	firstFFmpegAt       time.Time // the session's first ffmpeg start
+	firstSentLogged     bool
+	firstManifestLogged bool
+	firstInitRequested  bool
+	firstMediaRequested bool
+	openingNote         openingNote
 }
 
 // IndependentSegments implements core.HLSIndependentSegments. It reports
@@ -137,10 +152,7 @@ type sessionInput struct {
 	inputLease             core.EncoderInputLease
 	inputHeaders           map[string]string
 	input                  string
-	// clockInput is the input whose run wrote the retained fMP4 clock. Only a
-	// run reading that same input may be forced onto it (a short-video tail
-	// restart); a swapped-in source must match the clock on its own or be refused.
-	clockInput          string
+
 	info                core.MediaInfo
 	decision            core.Decision
 	softwareDecode      bool // decoder failed; retain hardware encoder
@@ -193,6 +205,16 @@ type sessionInput struct {
 
 // videoTranscodingOff reports whether video re-encoding is forbidden for this
 // session by the operator policy, or by the user and server playback settings.
+func (s *Session) hardware() *hardwareState {
+	if s != nil && s.hw != nil {
+		return s.hw
+	}
+	if s != nil && s.m != nil {
+		return s.m.hardware()
+	}
+	return emptyHardwareState
+}
+
 func (s *Session) videoTranscodingOff() bool {
 	if s == nil {
 		return false
@@ -200,7 +222,7 @@ func (s *Session) videoTranscodingOff() bool {
 	if s.liveInput {
 		return s.m != nil && s.m.videoEncodeBlocked()
 	}
-	return s.noVideoTranscode || (s.m != nil && s.m.VideoTranscodingOff())
+	return s.noVideoTranscode || (s.m != nil && s.m.videoTranscodingOffFor(s.hardware()))
 }
 
 // sessionEncoding owns one aspect of the session. Fields are guarded by Session.mu.
@@ -249,7 +271,8 @@ type sessionEncoding struct {
 type sessionDelivery struct {
 	completedDeliveries map[int]map[int]bool // bounded by the rolling segment window
 	done                []map[int]bool       // finished segments per track
-	inflight            map[int]int          // video segment -> in-flight GETs
+	inflight            map[int]int          // segment -> in-flight GETs
+	inflightTracks      map[int]map[int]int  // segment -> track -> in-flight GETs
 	lastReq             int                  // playhead: oldest fetch still inside the restart window
 	recoverySeekAt      time.Time
 	mkvDelivery         map[int]mkvDelivery // last response per track, including retries of a seek
@@ -275,6 +298,11 @@ type sessionDelivery struct {
 	// fmp4Edits is, per HLS fMP4 init scope, the edits of the first init
 	// published there: the clock later runs are held to (fmp4_edit.go).
 	fmp4Edits map[clockScope]map[string]trackEdit
+	fmp4Inits map[clockScope]fmp4Init
+	// Replacement clocks have distinct map URIs. Keep every advertised init
+	// available for the lifetime of the session.
+	fmp4InitVersions map[clockScope]string // track and run sequence
+	fmp4ResetTracks  map[int]bool
 }
 
 // sessionAdaptation owns one aspect of the session. Fields are guarded by Session.mu.
@@ -309,12 +337,19 @@ type mkvDelivery struct {
 
 // run is one ffmpeg process producing segments from startSeg on.
 type run struct {
+	firstFragmentAt      time.Time
+	firstFragmentTrack   int
+	firstFragmentSegment int
+
 	decodeCorruption    *decodeCorruption
 	decodeInput         decodeInput
 	decodeFallback      string // guarded by Session.mu
 	releaseID           string
 	previewTap          *previewTap
-	archivePrepared     bool // written by the output watcher before publishing segment zero
+	archivePrepared     bool          // written by the output watcher before publishing segment zero
+	pollNext            int           // next playlist segment the watcher has yet to consume
+	pollDisk            chan struct{} // fences unlocked file work before a replacement can reuse paths
+	playlist            playlistCache // the watcher's last parse of ffmpeg's playlist
 	textSubtitles       map[int]*textSubtitleRead
 	releaseArchiveInput func()
 

@@ -5,6 +5,7 @@ package mediabrowser
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -16,11 +17,15 @@ import (
 // car detailSources ne relance la recherche que sans version. Si une recherche
 // démarre, elle est attendue dans le même budget que detailSources, puis la
 // fiche est reconstruite avec les releases trouvées.
-func (i *instance) pseRefillDetail(r *http.Request, d frontend.ItemDetail, rebuild func() (frontend.ItemDetail, error)) frontend.ItemDetail {
-	if i.host.Editions == nil || r == nil || len(d.Versions) == 0 || d.Title.Key.IsPluginKey() || (d.Title.Type != "movie" && d.Title.Type != "episode") {
+func (i *instance) pseRefillDetail(r *http.Request, viewer *frontend.Viewer, d frontend.ItemDetail, rebuild func() (frontend.ItemDetail, error)) frontend.ItemDetail {
+	if i.host.Editions == nil || r == nil || len(d.Versions) == 0 || !strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) || d.Title.Key.IsPluginKey() || (d.Title.Type != "movie" && d.Title.Type != "episode") {
 		return d
 	}
 	if !d.Title.Released.IsZero() && d.Title.Released.After(time.Now()) {
+		return d
+	}
+	client := device(r).ID
+	if viewer == nil || client == "" || frontend.DetailBurst(viewer.ID, client, d.Title.Key) {
 		return d
 	}
 	t := d.Title

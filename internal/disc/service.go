@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -349,7 +350,7 @@ func (s *Service) run(ss *session) {
 		if ss.ctx.Err() != nil {
 			return
 		}
-		ss.setState(DiscState{Mode: Ended, Reason: "error", Message: err.Error(), PreparationError: err})
+		ss.setPreparationResult(DiscState{Mode: Ended, Reason: "error", Message: err.Error(), PreparationError: err})
 		s.releaseResources(ss)
 		s.mu.Lock()
 		ss.admitted = false
@@ -376,7 +377,7 @@ func (s *Service) run(ss *session) {
 			value, _ := ss.snapshot()
 			if e, ok := ss.engine.(Advancer); ok && ss.ctx.Err() == nil && value.State.Mode != Ended {
 				ctx, cancel := context.WithTimeout(ss.ctx, 90*time.Second)
-				state, err := e.Advance(ctx)
+				state, err := runDiscEngine(func() (DiscState, error) { return e.Advance(ctx) })
 				if err != nil {
 					state, err = s.handleBDJTransfer(ctx, ss, err)
 				}
@@ -414,7 +415,17 @@ func (s *Service) prepareInBackground(ss *session) error {
 	}
 }
 
-func (s *Service) prepare(ss *session) error {
+func (s *Service) prepare(ss *session) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			log := ss.log
+			if log == nil {
+				log = slog.Default()
+			}
+			log.Error("disc preparation panic", "panic", value, "stack", string(debug.Stack()))
+			err = errors.New("The disc menu session ended. Reopen the disc menu to continue.")
+		}
+	}()
 	op, cancel := operation(ss.operation, ss.ctx)
 	defer cancel()
 	op = withPreparationProgress(op, func(hint string, progress *float64) {
@@ -451,11 +462,21 @@ func (s *Service) prepare(ss *session) error {
 	if state.Mode == "" {
 		return ErrInvalid
 	}
-	ss.stateMu.Lock()
-	ss.value.Format = ss.mounted.Format
-	ss.stateMu.Unlock()
-	ss.setState(state)
+	ss.setPreparationResult(state)
 	return nil
+}
+
+func (ss *session) setPreparationResult(state DiscState) {
+	format := ss.mounted.Format
+	if errors.Is(state.PreparationError, ErrNeedsBDJ) {
+		format = BDJ
+	}
+	if format != "" {
+		ss.stateMu.Lock()
+		ss.value.Format = format
+		ss.stateMu.Unlock()
+	}
+	ss.setState(state)
 }
 
 func (s *Service) installBinding(ss *session, b Binding) {
@@ -473,20 +494,24 @@ func (s *Service) startMounted(ctx context.Context, ss *session) (DiscState, err
 			return DiscState{}, err
 		}
 	}
+	unavailable := ErrUnsupported
+	if ss.mounted.Format == BDJ {
+		unavailable = ErrNeedsBDJ
+	}
 	factory := s.opts.Factories[ss.mounted.Format]
 	if factory == nil {
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	engine := factory()
 	if engine == nil {
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	if available, ok := engine.(FeatureAvailability); ok && !available.DiscMenuAvailable() {
 		_ = engine.Close()
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	ss.engine = engine
-	return engine.Start(ctx, ss.mounted)
+	return runDiscEngine(func() (DiscState, error) { return engine.Start(ctx, ss.mounted) })
 }
 
 func (s *Service) handleBDJTransfer(ctx context.Context, ss *session, cause error) (DiscState, error) {
@@ -516,7 +541,7 @@ func (s *Service) handleBDJTransfer(ctx context.Context, ss *session, cause erro
 				title := transfer.Title
 				ss.mounted.Format = BDJ
 				ss.mounted.Request.StartTitle = &title
-				state, err := engine.Start(ctx, ss.mounted)
+				state, err := runDiscEngine(func() (DiscState, error) { return engine.Start(ctx, ss.mounted) })
 				if err == nil {
 					ss.stateMu.Lock()
 					ss.value.Format = BDJ
@@ -681,7 +706,13 @@ func (s *Service) Poll(ctx context.Context, owner Owner, id string, after *uint6
 		return DiscSession{}, err
 	}
 	signal(ss.touch)
-	timer := time.NewTimer(s.opts.Poll)
+	wait := s.opts.Poll
+	if value, _ := ss.snapshot(); value.State.Preparing {
+		// Return the current scene while a provider is still opening the disc.
+		// A new revision still wakes this request immediately.
+		wait = min(wait, 3*time.Second)
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
 		if s.ctx.Err() != nil {
@@ -754,7 +785,7 @@ func (s *Service) Input(ctx context.Context, owner Owner, id string, input DiscI
 	if err := op.Err(); err != nil {
 		return DiscSession{}, err
 	}
-	state, err := ss.engine.Input(op, input)
+	state, err := runDiscEngine(func() (DiscState, error) { return ss.engine.Input(op, input) })
 	if err != nil {
 		state, err = s.handleBDJTransfer(op, ss, err)
 		if err != nil {
@@ -877,4 +908,14 @@ func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, str
 		return nil, "", ErrNotFound
 	}
 	return h, ss.request.ClientID, nil
+}
+
+// runDiscEngine contains parser panics at the session boundary.
+func runDiscEngine(run func() (DiscState, error)) (state DiscState, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("The disc menu session ended. Reopen the disc menu to continue.")
+		}
+	}()
+	return run()
 }

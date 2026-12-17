@@ -35,6 +35,7 @@ func (m *Manager) OpenOriginalDownload(ctx context.Context, viewer *core.Viewer,
 	id := identity{userID: viewer.ID, clientID: caps.ClientID, key: title.Key, surface: m.playbackSurface(string(caps.Protocol))}
 	profile := m.selectProfile(caps, viewer, title.Key)
 	s := newSession(randomID(16), id, viewer, caps, title, profileKey(profile), m.now())
+	s.threeDMode = profile.ThreeDMode
 	defer s.sources.seal()
 	defer s.stopCancel()
 	s.prefer, s.exact = release, release != "" && !core.IsAutoVersionSelector(release)
@@ -91,7 +92,7 @@ func (m *Manager) OpenOriginalDownload(ctx context.Context, viewer *core.Viewer,
 	name := g.src.Name()
 	info := g.infoSnapshot()
 	// The grant needs probe facts. Keep seek indexes on the generation.
-	info.Keyframes, info.CopyTimeline = nil, nil
+	info.Keyframes, info.KeyframesSource, info.CopyTimeline = nil, "", nil
 	// Warm playback probes may carry another session's subtitle selections.
 	info.Streams = slices.DeleteFunc(info.Streams, func(st core.StreamInfo) bool { return st.External })
 	releaseName := ""
@@ -163,10 +164,13 @@ func (m *Manager) serveDownloadRange(w http.ResponseWriter, r *http.Request, s *
 		return
 	}
 	defer g.release()
+	w, ctx, endRange := newSessionRangeWriter(w, r.Context(), s.stopCtx, m.opts.WriteStallTimeout)
+	defer endRange()
+	r = r.WithContext(ctx)
 	name, size := g.src.Name(), g.src.Size()
 	w.Header().Set("Content-Type", contentTypeForInfo(g.infoSnapshot(), name, sourceMIME(g.src)))
 	w.Header().Set("ETag", etag)
-	w = frontend.MeterMediaResponse(newStallWriter(w, m.opts.WriteStallTimeout), func(n int) {
+	w = frontend.MeterMediaResponse(w, func(n int) {
 		s.bytes.Add(int64(n))
 		s.recordMediaBytes(n, m.now())
 	})

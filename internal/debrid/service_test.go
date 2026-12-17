@@ -132,7 +132,7 @@ func TestServicePriorityFallbackAndPayloadReuse(t *testing.T) {
 
 func TestServiceNotCachedIsASkipNotAFailure(t *testing.T) {
 	h := newHarness(t, 1<<20, "realdebrid", "alldebrid")
-	_, err := h.svc.Acquire(context.Background(), torrentRelease("r"))
+	_, err := h.svc.Acquire(core.WithExplicitPlay(context.Background()), torrentRelease("r"))
 	if !errors.Is(err, core.ErrNotCached) || !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("got %v", err)
 	}
@@ -143,7 +143,7 @@ func TestServiceNotCachedIsASkipNotAFailure(t *testing.T) {
 	}
 	// The answer is remembered: no provider is asked again for a while.
 	calls := h.provs["realdebrid-0"].callCount("acquire")
-	if _, err = h.svc.Acquire(context.Background(), torrentRelease("r1")); !errors.Is(err, core.ErrNotCached) || h.provs["realdebrid-0"].callCount("acquire") != calls {
+	if _, err = h.svc.Acquire(core.WithExplicitPlay(context.Background()), torrentRelease("r1")); !errors.Is(err, core.ErrNotCached) || h.provs["realdebrid-0"].callCount("acquire") != calls {
 		t.Fatalf("uncached memory: %v", err)
 	}
 	// No playable file is a property of the torrent.
@@ -154,7 +154,7 @@ func TestServiceNotCachedIsASkipNotAFailure(t *testing.T) {
 	}
 	rel := torrentRelease("r2")
 	rel.InfoHash = other
-	if _, err = h.svc.Acquire(context.Background(), rel); !errors.Is(err, core.ErrReleaseRejected) {
+	if _, err = h.svc.Acquire(core.WithExplicitPlay(context.Background()), rel); !errors.Is(err, core.ErrReleaseRejected) {
 		t.Fatalf("no video: %v", err)
 	}
 }
@@ -364,5 +364,49 @@ func TestServiceCheckCachedByAndKnownCachedBy(t *testing.T) {
 	ref, ok = h.svc.ServiceRef("gone-id", "torbox")
 	if !ok || ref != (core.DebridServiceRef{ID: "gone-id", Name: "TorBox"}) {
 		t.Fatalf("ServiceRef fallback = %+v %v", ref, ok)
+	}
+}
+
+func TestServicePrefersHoldingAccountAfterPayloadExpires(t *testing.T) {
+	h := newHarness(t, 1<<20, "realdebrid", "alldebrid", "torbox")
+	h.cacheEverywhere(testHash)
+	now := time.Unix(1_800_000_000, 0)
+	h.svc.now = func() time.Time { return now }
+	rel := torrentRelease("pinned")
+	rel.DebridCached = []string{"realdebrid"}
+
+	acquire := func(want string) {
+		t.Helper()
+		raw, err := h.svc.Acquire(core.WithExplicitPlay(t.Context()), rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := DecodePayload(raw)
+		if err != nil || p.Provider != want {
+			t.Fatalf("provider %q, want %q: %v", p.Provider, want, err)
+		}
+	}
+
+	last := h.provs["torbox-2"]
+	last.torrents[testHash] = "existing-last"
+	acquire("torbox-2")
+
+	second := h.provs["alldebrid-1"]
+	second.torrents[testHash] = "existing-second"
+	acquire("torbox-2") // still uses the saved payload
+	now = now.Add(defaultPayloadTTL + time.Second)
+	acquire("alldebrid-1") // both hold it, so priority breaks the tie
+
+	// Checking a different file of the same hash must not trial-add it elsewhere
+	// when the copies on the holding accounts are still downloading.
+	last.cached[testHash], second.cached[testHash] = false, false
+	healthCtx := core.WithReleaseHealthCheck(t.Context())
+	if _, err := h.svc.Acquire(healthCtx, torrentRelease("pin-health")); !errors.Is(err, core.ErrForegroundOnly) {
+		t.Fatalf("health check with pending copies: %v", err)
+	}
+
+	first := h.provs["realdebrid-0"]
+	if first.callCount("acquire") != 0 || second.adds != 0 || last.adds != 0 {
+		t.Fatal("selection tried to add a torrent already held on an account")
 	}
 }

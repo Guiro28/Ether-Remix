@@ -13,6 +13,7 @@ import (
 
 // Continue coordinates resume and next-episode selection using viewer-scoped dependencies.
 type Continue struct {
+	CustomLibrary func(context.Context, *core.User, *core.Title) bool
 	// ShowOnDeck provides the surface-specific selector for history-eligible shows.
 	ShowOnDeck func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
 	// PrepareShowOnDeck batches the history candidates before selection. It
@@ -34,6 +35,7 @@ type Continue struct {
 	// (absent keys have none); it must agree with NextEpisode.
 	NextEpisodes       func(context.Context, []core.RatingKey) (map[core.RatingKey]*core.Title, error)
 	Visible            func(context.Context, *core.User, *core.Title) bool
+	PreloadRatings     func(context.Context, *core.User, []core.Title) context.Context
 	SameDayUnavailable func(context.Context, *core.Title) bool
 	GetTitles          func(context.Context, []core.RatingKey) []core.Title
 	SectionAllowed     func(*core.User, core.MediaType) bool
@@ -130,9 +132,25 @@ func (c Continue) appendNext(ctx context.Context, viewer *core.User, titles []co
 		if c.PrepareShowOnDeck != nil {
 			c.PrepareShowOnDeck(ctx, shows)
 		}
+		type deckCandidate struct {
+			episode core.Title
+			state   map[core.RatingKey]core.WatchStatus
+			viewed  time.Time
+		}
+		var deck []deckCandidate
+		var episodes []core.Title
 		for _, h := range recent {
-			ep, states := c.ShowOnDeck(ctx, showByEpisode[h.Key])
-			if ep == nil || !c.Visible(ctx, viewer, ep) || c.SameDayUnavailable(ctx, ep) {
+			if ep, states := c.ShowOnDeck(ctx, showByEpisode[h.Key]); ep != nil {
+				deck = append(deck, deckCandidate{*ep, states, h.ViewedAt})
+				episodes = append(episodes, *ep)
+			}
+		}
+		if c.PreloadRatings != nil {
+			ctx = c.PreloadRatings(ctx, viewer, episodes)
+		}
+		for _, item := range deck {
+			ep, states := &item.episode, item.state
+			if !c.Visible(ctx, viewer, ep) || c.SameDayUnavailable(ctx, ep) {
 				continue
 			}
 			st := states[ep.Key]
@@ -144,10 +162,10 @@ func (c Continue) appendNext(ctx context.Context, viewer *core.User, titles []co
 					st.UpdatedAt = parentState.UpdatedAt
 				}
 			}
-			if st.LastViewedAt.Before(h.ViewedAt) {
-				st.LastViewedAt = h.ViewedAt
+			if st.LastViewedAt.Before(item.viewed) {
+				st.LastViewedAt = item.viewed
 			}
-			if !run.admit(h.ViewedAt, ep, st) { // PSE-HOOK: réglages de Continuer à regarder — voir docs/pse/FORK.fr.md
+			if !run.admit(item.viewed, ep, st) { // PSE-HOOK: réglages de Continuer à regarder — voir docs/pse/FORK.fr.md
 				continue
 			}
 			state[ep.Key] = st
@@ -327,13 +345,16 @@ func (c Continue) inProgressBatchMode(ctx context.Context, viewer *core.User, t 
 	keys := make([]core.RatingKey, 0, len(sts))
 	state := make(map[core.RatingKey]core.WatchStatus, len(sts))
 	for _, st := range sts {
-		if watchstate.ContinueFinished(st) {
+		if core.ReachedWatchedThreshold(st.ViewOffset, st.Duration) {
 			continue
 		}
 		keys = append(keys, st.Key)
 		state[st.Key] = st
 	}
 	candidates := c.GetTitles(ctx, keys)
+	if !unrestricted && c.PreloadRatings != nil {
+		ctx = c.PreloadRatings(ctx, viewer, candidates)
+	}
 	// Visibility checks the episode's parent. Preload all parents once, just
 	// as appendNext does for completed episodes, before checking candidates.
 	if c.PrefetchTitles != nil {
@@ -400,6 +421,9 @@ func (c Continue) inProgressBatchMode(ctx context.Context, viewer *core.User, t 
 			PrioritizeFavoriteShows(titles, favorites)
 		}
 	}
+	if !unrestricted && c.PreloadRatings != nil {
+		ctx = c.PreloadRatings(ctx, viewer, titles)
+	}
 	seenShows := map[core.RatingKey]bool{}
 	out := titles[:0:0]
 	for _, ti := range titles {
@@ -414,7 +438,7 @@ func (c Continue) inProgressBatchMode(ctx context.Context, viewer *core.User, t 
 		}
 		allowed := unrestricted || c.Visible(ctx, viewer, &ti)
 		// PSE-HOOK: titres accordés par un thème Remix Jellyfin — voir docs/pse/FORK.fr.md
-		if !c.pseSectionAllowed(ctx, viewer, &ti) || !allowed {
+		if !allowed || (c.SectionAllowed != nil && !c.pseSectionAllowed(ctx, viewer, &ti)) {
 			continue
 		}
 		if ti.Type == core.TypeEpisode {

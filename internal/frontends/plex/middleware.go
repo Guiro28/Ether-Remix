@@ -1,7 +1,6 @@
 package plex
 
 import (
-	"compress/gzip"
 	"context"
 	"errors"
 	"log/slog"
@@ -144,7 +143,7 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			s.log.Info("hls request", "method", r.Method, "path", r.URL.Path, "query", redactTraceQuery(r.URL.Query()),
+			s.log.Info("hls request", "method", r.Method, "path", r.URL.Path, "query", frontend.SafeDiagnosticQuery(r.URL.Query()),
 				"range", r.Header.Get("Range"), "status", status, "bytes", sr.Bytes, "duration", time.Since(start))
 		}
 		s.log.Debug("request", "method", r.Method, "path", r.URL.Path, "status", sr.Status,
@@ -164,22 +163,6 @@ func traceTranscodePath(path string) bool {
 		strings.Contains(path, "/:/transcode/universal/session/")
 }
 
-// redactTraceQuery keeps the request query except credential parameters.
-func redactTraceQuery(q url.Values) string {
-	if len(q) == 0 {
-		return ""
-	}
-	cloned := url.Values{}
-	for k, vs := range q {
-		if traceSecretQuery(k) {
-			cloned[k] = []string{"redacted"}
-			continue
-		}
-		cloned[k] = vs
-	}
-	return cloned.Encode()
-}
-
 func traceSecretQuery(k string) bool {
 	switch strings.ToLower(k) {
 	case "x-plex-token", "token", "accesstoken", "access_token",
@@ -193,8 +176,11 @@ func traceSecretQuery(k string) bool {
 // parse attaches the parsed request context.
 func (s *Server) parse(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		server := s.cfg().Server
+		cfg := s.cfg()
+		server := cfg.Server
 		pr := parseRequest(r, clientnet.ProxyPrefixes(server.EffectiveTrustedProxyCIDRs()), server.HomeNetworks)
+		showCounts := cfg.Plex.ShowUnwatchedEpisodeCounts
+		pr.hideUnwatchedEpisodeCounts = showCounts != nil && !*showCounts && !requiresEpisodeCounts(pr.Product)
 		if pr.pagingInvalid {
 			writeHTTPError(w, http.StatusInternalServerError)
 			return
@@ -354,7 +340,12 @@ func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
 	if pr.Remote && s.svc().remoteClientSeen != nil {
 		s.svc().remoteClientSeen(pr.RemoteIP.String())
 	}
-	s.dashboard().SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	dashboard := s.dashboard()
+	if observer, ok := dashboard.(frontend.DeviceObserver); ok {
+		observer.ObserveDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	} else {
+		dashboard.SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	}
 	s.recentClients.recordRequest(r, pr, s.now())
 	s.observePlaybackRequestStart(r, pr)
 }
@@ -477,6 +468,21 @@ func (s *Server) encodeResponse(r *http.Request, v any) ([]byte, error) {
 	// permission; containers that don't carry the attribute keep not
 	// carrying it.
 	if mc, ok := v.(*model.MediaContainer); ok {
+		q := r.URL.Query()
+		if q.Get(episodeCountShelfParam) == "1" && isEpisodeCountShelfLink(r.URL.Path, q.Get("etherHub")) {
+			copy := *mc
+			copy.Metadata = withoutRowEpisodeCounts(mc.Metadata)
+			mc, v = &copy, &copy
+		}
+		if len(mc.Metadata) > 0 && q.Get(wideShelfParam) == "1" && q.Get(rankedShelfParam) != "1" && !plainRankedArtwork(pr) {
+			// A hub's item links carry Wide through refresh and paging. Render
+			// only the response copy, leaving detail and shared artwork intact.
+			items := append([]model.Metadata(nil), mc.Metadata...)
+			landscapeMetadata(items, true)
+			mc.Metadata = items
+			h := model.Hub{Type: items[0].Type, Metadata: items, Meta: mc.Meta}
+			mc.Meta = wideDisplayImageMeta(pr, h)
+		}
 		if !strings.HasSuffix(r.URL.Path, "/decision") && !metadataOptionOn(r.URL.Query().Get("includeChapters")) {
 			for i := range mc.Metadata {
 				omitChapterRows(&mc.Metadata[i])
@@ -560,16 +566,15 @@ func (s *Server) encodeResponse(r *http.Request, v any) ([]byte, error) {
 				}
 			}
 		}
-		return model.MarshalWithExclusions(v, pr.Format, names("excludeFields"), elements)
+		return marshalResponse(v, pr, names("excludeFields"), elements)
 	}
 	if mc, ok := v.(*model.MediaContainer); ok {
 		if fields, elements := responseExclusions(r); len(fields) > 0 || len(elements) > 0 {
 			substituteExcludedCounts(mc, elements)
-			return model.MarshalWithExclusions(v, pr.Format, fields, elements)
+			return marshalResponse(v, pr, fields, elements)
 		}
 	}
-	return model.Marshal(v, pr.Format)
-
+	return marshalResponse(v, pr, nil, nil)
 }
 
 // writeBody writes an encoded body, gzip-compressed when the client accepts
@@ -602,9 +607,7 @@ func (s *Server) writeBody(w http.ResponseWriter, r *http.Request, status int, b
 			_, _ = w.Write(gz)
 			return
 		}
-		zw := gzip.NewWriter(w)
-		_, _ = zw.Write(body)
-		_ = zw.Close()
+		_ = writeGzip(w, body)
 		return
 	}
 	h.Set("Content-Length", strconv.Itoa(len(body)))
@@ -692,6 +695,10 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		writeHTTPError(w, http.StatusUnauthorized)
 	case errors.Is(err, frontend.ErrStreamLimit), errors.Is(err, frontend.ErrTooManyTranscodes):
 		w.Header().Set("Retry-After", "5")
+		if code, _, message := frontend.PlaybackSourceProblem(err, notificationLanguage(r)); code == frontend.PlaybackCapacityCode {
+			http.Error(w, message, http.StatusServiceUnavailable)
+			return
+		}
 		writeHTTPError(w, http.StatusServiceUnavailable)
 	case errors.Is(err, frontend.ErrArchiveUnstreamable):
 		s.log.Warn("archive format or compression method cannot be streamed", "path", r.URL.Path, "err", err)

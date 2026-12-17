@@ -20,6 +20,7 @@ import (
 
 // Settings : réglages PSE_ALKO_ONLY_*.
 type Settings struct {
+	ImportMissing bool // Importer les fiches sans filtrer les bibliothèques.
 	Movies, Shows bool // n'afficher que les titres Alkodiques
 	// SearchMovies, SearchShows : l'appliquer aussi à la recherche (défaut :
 	// oui), sans effet quand le type n'est pas filtré.
@@ -38,7 +39,8 @@ func Load() Settings {
 		return def
 	}
 	return Settings{
-		Movies: on("PSE_ALKO_ONLY_MOVIES", false), Shows: on("PSE_ALKO_ONLY_SHOWS", false),
+		ImportMissing: on("PSE_ALKO_IMPORT_MISSING", false),
+		Movies:        on("PSE_ALKO_ONLY_MOVIES", false), Shows: on("PSE_ALKO_ONLY_SHOWS", false),
 		SearchMovies: on("PSE_ALKO_ONLY_SEARCH_MOVIES", true), SearchShows: on("PSE_ALKO_ONLY_SEARCH_SHOWS", true),
 	}
 }

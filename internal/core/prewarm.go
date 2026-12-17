@@ -16,6 +16,13 @@ type PlaybackPrepareWithin interface {
 	PrepareWithin(context.Context, time.Duration, *User, RatingKey, ClientCaps, string, bool) (*PlaySession, error)
 }
 
+// SurfacePrepareWithin is PlaybackPrepareWithin for a surface-scoped source
+// (PrepareSurface). The same ErrPrepareSlow contract applies: the shared
+// preparation keeps running after a positive wait expires.
+type SurfacePrepareWithin interface {
+	PrepareSurfaceWithin(context.Context, time.Duration, *User, RatingKey, ClientCaps, string, bool) (*PlaySession, error)
+}
+
 // Reasons for PrewarmOptions.Reason.
 const (
 	PrewarmDetail      = "detail"      // a detail page was opened
@@ -57,6 +64,16 @@ type PrewarmOptions struct {
 // scheduled (false when skipped by budgets or already warm).
 type Prewarmer interface {
 	Prewarm(ctx context.Context, user *User, key RatingKey, caps ClientCaps, opts PrewarmOptions) bool
+}
+
+// VersionPrechecker is optionally implemented by playback managers that can
+// run, ahead of Play, the source check a picked non-Auto version (selector)
+// will need: its Usenet grab and health check. offer is the release the
+// viewer's menu showed for that pick, when known. It makes no warm entry, so
+// Auto's warm-up and every Auto Play are unchanged, and it never changes
+// which release a Play picks. It reports whether a run was scheduled.
+type VersionPrechecker interface {
+	PrecheckVersion(ctx context.Context, user *User, key RatingKey, caps ClientCaps, selector string, offer Release) bool
 }
 
 // WarmProber is optionally implemented by playback managers that complete a

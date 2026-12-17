@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -18,11 +19,52 @@ import (
 const browseCacheLimit = 128
 const browseCacheMaxBody = 1 << 20
 
+// cachedDetailWarmLimit bounds the background admission a cached detail page
+// starts for its play warm-up.
+const cachedDetailWarmLimit = 5 * time.Second
+
 type cachedBody struct {
 	code  int
 	ctype string
 	body  []byte
 	at    time.Time
+	until time.Time
+
+	// warm is the play warm-up the handler started for this page; a cached
+	// copy starts it again (zero Item when the handler did not).
+	warm detailWarm
+}
+
+// detailWarm is the warm-up a detail page started: the item's, or for a
+// version's item read, that version's source check (version is its handle,
+// release what the handle resolved to).
+type detailWarm struct {
+	item    frontend.RatingKey
+	version string
+	release string
+}
+
+type releaseBoundaryKey struct{}
+
+// detailWarmKey carries a *detailWarm the detail handler sets when it starts
+// an item's play warm-up, so the cached page can repeat it.
+type detailWarmKey struct{}
+
+// noteDetailWarm records that the page being rendered warmed key.
+func noteDetailWarm(r *http.Request, key frontend.RatingKey) {
+	noteWarm(r, detailWarm{item: key})
+}
+
+// noteVersionWarm records that the version item page being rendered started
+// the source check of version (a handle naming release of key).
+func noteVersionWarm(r *http.Request, key frontend.RatingKey, version, release string) {
+	noteWarm(r, detailWarm{item: key, version: version, release: release})
+}
+
+func noteWarm(r *http.Request, w detailWarm) {
+	if p, ok := r.Context().Value(detailWarmKey{}).(*detailWarm); ok {
+		*p = w
+	}
 }
 
 type browseCache struct {
@@ -34,7 +76,10 @@ func newBrowseCache() *browseCache {
 	return &browseCache{m: map[string]cachedBody{}}
 }
 
-func (c *browseCache) wrap(next http.Handler, fresh func() frontend.PageFreshness) http.Handler {
+// wrap serves cacheable browse pages from memory. warm, when set, restarts
+// the play warm-up the handler began for a cached detail page: apps such as
+// Jellyfin Web fetch that page again right before Play.
+func (c *browseCache) wrap(next http.Handler, fresh func() frontend.PageFreshness, warm func(*http.Request, detailWarm)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !cacheableBrowse(r) || fresh == nil {
 			next.ServeHTTP(w, r)
@@ -42,6 +87,9 @@ func (c *browseCache) wrap(next http.Handler, fresh func() frontend.PageFreshnes
 		}
 		key := browseCacheKey(fresh(), r)
 		if body, ok := c.get(key); ok {
+			if body.warm.item != 0 && warm != nil {
+				warm(r, body.warm)
+			}
 			h := w.Header()
 			h.Set("Content-Type", body.ctype)
 			w.WriteHeader(body.code)
@@ -51,9 +99,13 @@ func (c *browseCache) wrap(next http.Handler, fresh func() frontend.PageFreshnes
 		cap := &bodyCapture{ResponseWriter: w}
 		// A stored hash is joined inside the handler. Hashing that has not
 		// finished stays on the background worker; the cache must not wait for it.
-		next.ServeHTTP(cap, r.WithContext(frontend.WithoutSynchronousArtworkMetadata(r.Context())))
+		var until time.Time
+		var warmed detailWarm
+		ctx := context.WithValue(frontend.WithoutSynchronousArtworkMetadata(r.Context()), releaseBoundaryKey{}, &until)
+		ctx = context.WithValue(ctx, detailWarmKey{}, &warmed)
+		next.ServeHTTP(cap, r.WithContext(ctx))
 		if cap.code == http.StatusOK && cap.buf.Len() > 0 && cap.buf.Len() <= browseCacheMaxBody {
-			c.put(key, cachedBody{code: cap.code, ctype: cap.Header().Get("Content-Type"), body: append([]byte(nil), cap.buf.Bytes()...), at: time.Now()})
+			c.put(key, cachedBody{code: cap.code, ctype: cap.Header().Get("Content-Type"), body: append([]byte(nil), cap.buf.Bytes()...), at: time.Now(), until: until, warm: warmed})
 		}
 	})
 }
@@ -62,6 +114,10 @@ func (c *browseCache) get(key string) (cachedBody, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	body, ok := c.m[key]
+	if ok && !body.until.IsZero() && !time.Now().Before(body.until) {
+		delete(c.m, key)
+		return cachedBody{}, false
+	}
 	return body, ok
 }
 
@@ -86,6 +142,9 @@ func cacheableBrowse(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
+	if strings.HasSuffix(p, "/NextUp") && (frontend.MixedNextUp(r) || firstQuery(r, "fromItemId") != "") {
+		return false
+	}
 	if strings.Contains(p, "/Images/") || strings.Contains(p, "/Playback") || strings.Contains(p, "/Download") || strings.Contains(p, "/File") || strings.Contains(p, "/Subtitles/") || strings.Contains(p, "/Videos/") {
 		return false
 	}
@@ -119,8 +178,11 @@ func browseCacheKey(f frontend.PageFreshness, r *http.Request) string {
 		r.Header.Get("X-MediaBrowser-Token"),
 		r.Header.Get("X-Emby-Device-Id"),
 		r.Header.Get("X-Emby-Authorization"),
+		r.Header.Get("X-Emby-Client"),
+		r.Header.Get("X-Emby-Device-Name"),
+		r.Header.Get("User-Agent"),
 	}, "\n")))
-	return fmt.Sprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s", f.Catalog, f.Config, f.Watch, f.Favorite, f.Hidden, f.Listed, f.Images, f.Grants, f.Accounts, f.Safety, f.Libraries, f.KindSync, f.Layout, frontend.PSEThemesGeneration(), r.URL.RequestURI(), hex.EncodeToString(sum[:8]), r.Header.Get("Accept-Language"))
+	return fmt.Sprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s", f.Catalog, f.Config, f.Watch, f.Favorite, f.Hidden, f.Listed, f.Images, f.Grants, f.Accounts, f.Safety, f.Libraries, f.KindSync, f.Layout, frontend.PSEThemesGeneration(), f.Availability, r.URL.RequestURI(), hex.EncodeToString(sum[:8]), device(r).Language)
 }
 
 type bodyCapture struct {

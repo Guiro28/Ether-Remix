@@ -24,6 +24,9 @@ func (a *App) buildAvailability() error {
 			}
 		}
 	}
+	if a.resolver != nil {
+		a.catalog.SetPlaybackPins(a.resolver.HasPlaybackPin)
+	}
 	s, err := availability.New(availability.Deps{Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver,
 		CacheCheck: a.debrid.CheckCached, PackFiles: a.debrid.CachedPackMatcher, Search: func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 			if a.indexers == nil {
@@ -111,6 +114,10 @@ func (a *App) discoveredReleases(ctx context.Context, t *core.Title) []core.Rele
 	return verified
 }
 func strictReferenceAdmission(req core.SearchRequest, r core.Release) string {
+	// The native library already matched the file and granted this viewer access.
+	if r.GrantedLocalFile() {
+		return ""
+	}
 	if req.Type != core.TypeMovie && req.Type != core.TypeEpisode && req.Type != core.TypeShow {
 		return ""
 	}
@@ -122,6 +129,15 @@ func strictReferenceAdmission(req core.SearchRequest, r core.Release) string {
 func (a *App) observeRelease(ctx context.Context, t *core.Title, r core.Release) {
 	if a.availability != nil {
 		a.availability.Observe(ctx, t, r)
+	}
+}
+
+func (a *App) invalidatePinVisibility() {
+	if a.catalog != nil {
+		a.catalog.InvalidatePlaybackPinVisibility()
+	}
+	if a.availability != nil {
+		a.availability.InvalidateTitleMatches()
 	}
 }
 

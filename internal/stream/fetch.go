@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 type providerBackoffWaiter interface {
@@ -106,6 +107,7 @@ type fetchOpts struct {
 	prefix         *articlePrefix        // a live flight this fetch starts publishes its decoded prefix here
 	progress       *core.ArticleProgress // non-nil for the opt-in fetch, including CRC-only retry
 	prefixFailure  *prefixFailure        // the provisional read already tried the first slot
+	views          *viewSink             // readFile lends segment bytes here instead of copying (ReadViewsAtContext)
 
 	// Keep the flags together so fetch options retain their ordinary size.
 	layoutProbe  bool // optional sibling discovery does not establish playback health
@@ -138,10 +140,8 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 		if !abandoned {
 			return seg, err
 		}
-		// The flight was abandoned by its other waiters just as this request
-		// joined it; fetch again on our own behalf. segmentOnce reports
-		// abandonment only after that flight ended, so each retry makes
-		// progress; the abandoned flight's cancellation is not ours to report.
+		// The completed flight was abandoned, or its owner was refused
+		// admission. Retry on behalf of this request.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -160,7 +160,7 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 
 	if id == "" {
 		if fo.cacheID != "" && e.cache != nil {
-			if seg, ok := e.cachedSegment(fo.cacheID, key.seg, pf, i); ok {
+			if seg, ok := e.cachedSegment(ctx, fo.cacheID, key.seg, pf, i); ok {
 				e.learnHot(rel, pf, i, seg)
 				return seg, false, nil
 			}
@@ -239,7 +239,14 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 	} else {
 		// The owner's stream key lets the fetcher tell this stream's stalls
 		// from other viewers' variance.
-		fctx, cancel := context.WithCancelCause(core.WithStreamKey(core.InheritBackground(e.ctx, ctx), core.StreamKey(ctx)))
+		parent := core.WithStreamKey(core.InheritBackground(e.ctx, ctx), core.StreamKey(ctx))
+		if prio == core.PriorityPrefetch && core.InterruptiblePrefetch(ctx) {
+			parent = core.WithInterruptiblePrefetch(parent)
+		}
+		if admit := core.UsenetRead(ctx); admit != nil && prio == core.PriorityLive {
+			parent = core.WithUsenetRead(parent, admit)
+		}
+		fctx, cancel := context.WithCancelCause(parent)
 		liveCtx, liveCancel := context.WithCancel(fctx)
 		fl = &flight{
 			decoded:    make(chan struct{}),
@@ -321,6 +328,11 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 				holdTimer.Stop()
 			}
 			if fl.err != nil && errors.Is(fl.err, context.Canceled) && ctx.Err() == nil && e.ctx.Err() == nil {
+				return nil, true, fl.err
+			}
+			if joined && errors.Is(fl.err, core.ErrStreamLimit) {
+				// Admission belongs to the request that owned the miss.
+				// Let a different viewer retry with its own admission callback.
 				return nil, true, fl.err
 			}
 			return fl.seg, false, fl.err
@@ -533,7 +545,7 @@ func (e *Engine) grantRaised(ctx context.Context, pf *postedFile, i int, fo fetc
 	e.mu.Unlock()
 	// A write that finished before the lookup above left the article on disk.
 	if !ok && fo.cacheID != "" && e.cache != nil {
-		seg, ok = e.cachedSegment(fo.cacheID, g.key.seg, pf, i)
+		seg, ok = e.cachedSegment(ctx, fo.cacheID, g.key.seg, pf, i)
 	}
 	if !ok {
 		return false
@@ -684,7 +696,7 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 			<-winner.stored
 			if winner.putErr != nil && won != nil && fo.cacheID != "" && e.cache != nil {
 				winner.retryPut.Do(func() {
-					winner.retryPutErr = e.cache.Put(fo.cacheID, key.seg, encodeSegment(won))
+					winner.retryPutErr = e.putSegment(fo.cacheID, key.seg, won)
 				})
 				fl.putErr = winner.retryPutErr
 			}
@@ -735,7 +747,7 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 		if !write {
 			return
 		}
-		perr := e.cache.Put(fo.cacheID, key.seg, encodeSegment(seg))
+		perr := e.putSegment(fo.cacheID, key.seg, seg)
 		fl.putErr = perr
 		if perr != nil {
 			if debuggate.Enabled(ctx, e.log) {
@@ -765,9 +777,14 @@ func (e *Engine) load(ctx context.Context, pf *postedFile, i int, id string, glo
 
 func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i int, id string, global int, prio core.Priority, fo fetchOpts) (*segData, bool, error) {
 	if fo.cacheID != "" && e.cache != nil {
-		if seg, ok := e.cachedSegment(fo.cacheID, global, pf, i); ok {
+		if seg, ok := e.cachedSegment(ctx, fo.cacheID, global, pf, i); ok {
 			e.cacheHits.Add(1)
 			return seg, true, nil
+		}
+	}
+	if admit := core.UsenetRead(ctx); admit != nil {
+		if err := admit(ctx); err != nil {
+			return nil, false, err
 		}
 	}
 	var lastErr error
@@ -1047,29 +1064,44 @@ const (
 )
 
 func encodeSegment(s *segData) []byte {
+	return append(appendSegmentHeader(make([]byte, 0, segmentHeaderSize(s)+len(s.data)), s), s.data...)
+}
+
+func segmentHeaderSize(s *segData) int { return 4 + 8 + 8 + 4 + 2 + 1 + min(len(s.name), 1024) }
+
+// appendSegmentHeader appends everything that precedes the data.
+func appendSegmentHeader(b []byte, s *segData) []byte {
 	name := s.name
 	if len(name) > 1024 {
-		name = name[:1024]
+		name = textclip.Bytes(name, 1024)
 	}
-	b := make([]byte, 4+8+8+4+2+1+len(name)+len(s.data))
-	copy(b, segMagic)
-	binary.LittleEndian.PutUint64(b[4:], uint64(s.begin))
-	binary.LittleEndian.PutUint64(b[12:], uint64(s.fileSize))
-	binary.LittleEndian.PutUint32(b[20:], uint32(s.total))
-	binary.LittleEndian.PutUint16(b[24:], uint16(len(name)))
+	magic, flags := segMagic, byte(0)
 	if s.rangeExact {
-		b[26] = 1
+		flags = 1
 	}
 	if s.repairedSpan {
-		copy(b, repairedSegMagic)
-		b[26] |= 2
+		magic = repairedSegMagic
+		flags |= 2
 	}
 	if s.untrustedMeta {
-		b[26] |= 4
+		flags |= 4
 	}
-	copy(b[27:], name)
-	copy(b[27+len(name):], s.data)
-	return b
+	b = append(b, magic...)
+	b = binary.LittleEndian.AppendUint64(b, uint64(s.begin))
+	b = binary.LittleEndian.AppendUint64(b, uint64(s.fileSize))
+	b = binary.LittleEndian.AppendUint32(b, uint32(s.total))
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(name)))
+	b = append(b, flags)
+	return append(b, name...)
+}
+
+// putSegment writes s to the disk cache. A cache that takes the header and
+// the data separately is spared a second article-sized buffer and copy.
+func (e *Engine) putSegment(cacheID string, slot int, s *segData) error {
+	if c, ok := e.cache.(core.SegmentPartsWriter); ok {
+		return c.PutParts(cacheID, slot, appendSegmentHeader(make([]byte, 0, segmentHeaderSize(s)), s), s.data)
+	}
+	return e.cache.Put(cacheID, slot, encodeSegment(s))
 }
 
 // spanRefMagic marks a disk-cache record that points at the slot holding a
@@ -1090,8 +1122,8 @@ func encodeSpanRef(target int, s *segData) []byte {
 // cachedSegment reads and validates a disk record before it can teach the
 // slot's range. A rejected entry is a cache miss and a successful fetch
 // replaces it through the normal persistence path.
-func (e *Engine) cachedSegment(cacheID string, global int, pf *postedFile, i int) (*segData, bool) {
-	b, ok := e.cache.Get(cacheID, global)
+func (e *Engine) cachedSegment(ctx context.Context, cacheID string, global int, pf *postedFile, i int) (*segData, bool) {
+	b, ok := core.GetCachedSegment(ctx, e.cache, cacheID, global)
 	if !ok {
 		return nil, false
 	}
@@ -1105,7 +1137,7 @@ func (e *Engine) cachedSegment(cacheID string, global int, pf *postedFile, i int
 			(target >= pf.segBase+listed && target < pf.cacheSlot(listed)) {
 			return nil, false
 		}
-		b, ok = e.cache.Get(cacheID, target)
+		b, ok = core.GetCachedSegment(ctx, e.cache, cacheID, target)
 		if !ok {
 			return nil, false
 		}
@@ -1174,6 +1206,12 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 	if len(p) == 0 {
 		return 0, nil
 	}
+	// Only this assembly lends views; nothing it calls does.
+	views := fo.views
+	if views != nil && views.spoiled {
+		views = nil
+	}
+	fo.views = nil
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	// Join the bounded queue on every return, including health cancellation.
@@ -1285,7 +1323,18 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 		if !fo.noRepair && e.repairOptions().Enabled {
 			e.observeRepair(rel, pf, seg)
 		}
-		c := copy(p[n:], seg.data[cur-seg.begin:])
+		var c int
+		if views != nil && !lendableSegment(seg) {
+			views.spoil()
+			views = nil
+		}
+		if views != nil {
+			from := cur - seg.begin
+			c = int(min(int64(len(p)-n), int64(len(seg.data))-from))
+			views.add(seg.data[from : from+int64(c)])
+		} else {
+			c = copy(p[n:], seg.data[cur-seg.begin:])
+		}
 		n += c
 		cur += int64(c)
 	}

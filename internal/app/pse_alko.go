@@ -125,8 +125,7 @@ func (a *App) startPSEAlko() {
 	a.startPSEAlkoImport()
 }
 
-// startPSEAlkoImport lance l'import des fiches manquantes ; il ne demande rien
-// tant que « uniquement les Alkodiques » est désactivé.
+// startPSEAlkoImport importe les fiches demandées indépendamment du filtrage.
 func (a *App) startPSEAlkoImport() {
 	if a.db == nil || a.catalog == nil {
 		return
@@ -156,6 +155,13 @@ func (a *App) startPSEAlkoImport() {
 }
 
 func pseAlkoImportTypes() []core.MediaType {
+	if releasedb.AlkoAPIEnabled() && alkoonly.Load().ImportMissing {
+		return []core.MediaType{core.TypeMovie, core.TypeShow}
+	}
+	return pseAlkoOnlyTypes()
+}
+
+func pseAlkoOnlyTypes() []core.MediaType {
 	if !releasedb.AlkoAPIEnabled() {
 		return nil
 	}
@@ -242,7 +248,7 @@ func (a *App) pseAlkoStatus(ctx context.Context) map[string]any {
 	// attente d'un premier titre, et avancement de l'import.
 	if types := pseAlkoImportTypes(); len(types) > 0 {
 		only := map[core.MediaType]bool{}
-		for _, t := range types {
+		for _, t := range pseAlkoOnlyTypes() {
 			only[t] = alkoonly.Active(t)
 		}
 		out["only"] = only
@@ -316,7 +322,7 @@ func (a *App) pseAlkoOnlyRefresh() {
 // listes mises en cache sont périmées, et le filtre est relu tant qu'un type
 // coché attend son premier titre.
 func (a *App) pseAlkoTitleSeen() {
-	for _, t := range pseAlkoImportTypes() {
+	for _, t := range pseAlkoOnlyTypes() {
 		if !alkoonly.Active(t) {
 			a.pseAlkoOnlyRefresh()
 			return

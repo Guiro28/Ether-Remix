@@ -27,10 +27,8 @@ var _ frontend.VersionSwitcher = (*Broker)(nil)
 // SwitchVersion swaps the underlying media source of an active VOD session to
 // another offered version at position, keeping the same session ID.
 //
-// When the target version requires a long fetch (uncached torrent or slow
-// preparation exceeding versionSwitchWait), the active session is left
-// completely untouched and a PreparingError is returned so the client can show
-// "preparing" and retry.
+// If the target needs more than the caller's preparation budget, the active
+// session keeps playing while the source opens for a later retry.
 func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, sessionID, versionHandle string, position time.Duration) (frontend.PlayPlan, error) {
 	if versionHandle == "" || position < 0 || b.deps.DB == nil {
 		return frontend.PlayPlan{}, core.ErrNotFound
@@ -39,10 +37,10 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}
-	if s.live || s.restored || s.public.Item == 0 || (s.public.Item.IsPluginKey() && b.deps.KindSource == nil) {
+	if s.live || s.restored || s.public.Item == 0 || (b.isKindKey(s.public.Item) && b.deps.KindSource == nil) {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
-	isPlugin := s.public.Item.IsPluginKey()
+	isPlugin := b.isKindKey(s.public.Item)
 	unlock, err := b.gates.Acquire(ctx, ownerGateKey(s.public.ViewerID, s.clientID))
 	if err != nil {
 		return frontend.PlayPlan{}, err
@@ -80,7 +78,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			return frontend.PlayPlan{}, err
 		}
 	}
-	if title == nil || title.Key != s.public.Item || (!title.Released.IsZero() && title.Released.After(b.deps.Now())) {
+	if title == nil || title.Key != s.public.Item || b.titleUnreleased(ctx, title) {
 		return frontend.PlayPlan{}, core.ErrNotFound
 	}
 	if title.Type == core.TypeShow || title.Type == core.TypeSeason {
@@ -126,12 +124,16 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	}
 	selector := targetSelector
 	offered := b.shownVersionOffer(s.public.Protocol, viewer.ID, s.public.Device.ID, normalizeVersionHandle(versionHandle))
-	offered = versionDeliveryFacts(chosen, offered)
+	// A recorded cold slot names discovery. Keep its flight keyed to the
+	// slot even if a subsequent menu now has a concrete release for it.
+	if offered.ID == "" || offered.Release.ID != "" || !core.IsExplicitVersionSlotSelector(selector) {
+		offered = versionDeliveryFacts(chosen, offered)
+	}
 	isAuto := core.IsAutoVersionSelector(selector)
 	exact := !isAuto
 	targetSelector = core.ExactVersionRelease(selector, offered)
-	if exact && (targetSelector == "" || offered.Availability == core.VersionUnavailable) {
-		return frontend.PlayPlan{}, core.ErrVersionUnavailable
+	if exact && targetSelector == "" {
+		targetSelector = selector
 	}
 
 	entry, ok := b.bindings.Get(sessionID)
@@ -156,7 +158,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		},
 	}
 	if !core.IsAutoVersionSelector(targetSelector) {
-		if _, err := b.checkVersionDelivery(planReq, offered, s.clientCap); err != nil {
+		if _, err := b.checkReplacementVersionDelivery(planReq, offered, s.clientCap, sessionID); err != nil {
 			return frontend.PlayPlan{}, err
 		}
 	}
@@ -201,20 +203,36 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 		previous, existed = playback.SessionForSurface(string(s.public.Protocol), viewer.ID, caps.ClientID, s.public.Item, targetSelector, exact)
 		wait := versionSwitchWait
-		if chosen != nil && chosen.Availability == core.VersionFetch && chosen.Release.Protocol == core.ProtocolTorrent {
+		if a.Protocol == "vela" || offered.Availability == core.VersionFetch && offered.Release.Protocol == core.ProtocolTorrent {
 			wait = versionSwitchFastWait
 		}
-		if switcher, ok := playback.(interface {
-			PrepareVersionSwitch(context.Context, time.Duration, *core.User, core.RatingKey, core.ClientCaps, string, bool, string) (*core.PlaySession, error)
-		}); ok {
-			ps, err = switcher.PrepareVersionSwitch(ctx, wait, viewer, s.public.Item, caps, targetSelector, exact, s.playID)
-		} else if within, ok := playback.(core.PlaybackPrepareWithin); ok {
-			ps, err = within.PrepareWithin(ctx, wait, viewer, s.public.Item, caps, targetSelector, exact)
-		} else {
-			if chosen != nil && chosen.Availability == core.VersionFetch {
-				return frontend.PlayPlan{}, core.ErrVersionUnavailable
+		open := func(openCtx context.Context, target string) (*core.PlaySession, error) {
+			if switcher, ok := playback.(interface {
+				PrepareVersionSwitch(context.Context, time.Duration, *core.User, core.RatingKey, core.ClientCaps, string, bool, string) (*core.PlaySession, error)
+			}); ok {
+				return switcher.PrepareVersionSwitch(openCtx, wait, viewer, s.public.Item, caps, target, exact, s.playID)
 			}
-			ps, err = playback.PrepareSurface(ctx, viewer, s.public.Item, caps, targetSelector, exact)
+			if within, ok := playback.(core.PlaybackPrepareWithin); ok {
+				return within.PrepareWithin(openCtx, wait, viewer, s.public.Item, caps, target, exact)
+			}
+			if offered.Availability == core.VersionFetch {
+				return nil, core.ErrVersionUnavailable
+			}
+			return playback.PrepareSurface(openCtx, viewer, s.public.Item, caps, target, exact)
+		}
+		openCtx := ctx
+		if exact {
+			ctx = core.WithExplicitPlay(ctx)
+			openCtx = b.exactVersionContext(ctx, s.public.Item, targetSelector, offered)
+			if slot := pickedSlotFor(targetSelector, chosen, offered); slot != "" {
+				openCtx = core.WithPickedVersionSlot(openCtx, targetSelector, slot)
+			}
+		}
+		if exact && chosen != nil && chosen.Availability == core.VersionUnavailable && chosen.Release.Protocol != core.ProtocolTorrent &&
+			(chosen.Release.ID == targetSelector || chosen.ID == targetSelector) {
+			err = &core.PickedVersionError{}
+		} else {
+			ps, err = open(openCtx, targetSelector)
 		}
 	}
 	if err != nil {
@@ -223,8 +241,6 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			return frontend.PlayPlan{}, err
 		case errors.Is(err, core.ErrDownloadQueued):
 			return frontend.PlayPlan{}, &core.PreparingError{RetryAfter: versionSwitchRetryAfter, Err: err}
-		case errors.Is(err, core.ErrNotCached):
-			return frontend.PlayPlan{}, core.ErrVersionUnavailable
 		case errors.Is(err, core.ErrVideoTranscodingDisabled):
 			return frontend.PlayPlan{}, &frontend.NoCompatiblePathError{
 				RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "video", Reasons: []string{reasonVideoTranscodingOff}}},
@@ -239,19 +255,19 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if ps == nil {
 		return frontend.PlayPlan{}, core.ErrVersionUnavailable
 	}
-	if exact && (ps.Resolution == nil || !ps.Resolution.MatchesVersion(targetSelector)) {
+	if exact && !ps.Resolution.MatchesVersion(targetSelector) {
 		if !existed || previous == nil || previous.ID != ps.ID {
 			if ps.ID != s.playID {
 				b.deps.Playback.Stop(ps.ID)
 			}
 		}
-		return frontend.PlayPlan{}, core.ErrVersionUnavailable
+		return frontend.PlayPlan{}, &core.PickedVersionError{}
 	}
 
 	sameSource := ps.ID == s.playID
 	existed = existed && previous != nil && previous.ID == ps.ID
 	if !sameSource {
-		b.acquirePlanSource(ps.ID, !existed)
+		b.acquirePlanSource(ps.ID, !existed || ps.PreparedOnly)
 	}
 	committed := false
 	pinned := false
@@ -288,10 +304,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	// track instead of the track carried from the previous version:
 	// choosing the version is the viewer's newest audio choice.
 	{
-		chosenID, fulfilled := "", ""
-		if chosen != nil {
-			chosenID = chosen.ID
-		}
+		chosenID, fulfilled := offered.ID, ""
 		if ps.Resolution != nil {
 			fulfilled = ps.Resolution.VersionSelector
 		}
@@ -374,7 +387,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{
 			DeliveryUnchanged: true,
 			ID:                sessionID, Media: publicMedia(current.Info), Decision: s.decision, ETag: etag,
-			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.ReleaseDisplayName(current.Resolution.Release),
+			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(current), SourceOrigin: frontend.PlayingSourceOrigin(current),
 			AutoSelectionReason: autoReason,
 		}, nil
 	}
@@ -392,21 +405,24 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 	}
 
-	var releaseName string
-	if ps.Resolution != nil {
-		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
-	}
-
 	if !sameSource {
-		if scoped, ok := b.deps.Playback.(core.SurfaceScopedPlayback); !ok || !scoped.MarkSurfaceOpened(ps.ID) {
-			return frontend.PlayPlan{}, core.ErrNotAvailable
+		if capacity, ok := b.deps.Playback.(interface {
+			ReserveVersionSwitch(context.Context, string, string) (func(), error)
+		}); ok {
+			release, err := capacity.ReserveVersionSwitch(ctx, ps.ID, s.playID)
+			if err != nil {
+				return frontend.PlayPlan{}, err
+			}
+			defer release()
 		}
 	}
-
 	if err := b.retireVersionDelivery(ctx, s); err != nil {
 		return frontend.PlayPlan{}, err
 	}
 	if !sameSource {
+		if scoped, ok := b.deps.Playback.(core.SurfaceScopedPlayback); !ok || !scoped.MarkSurfaceOpened(ps.ID) {
+			return frontend.PlayPlan{}, core.ErrNotAvailable
+		}
 		if binding, ok := b.deps.Playback.(interface {
 			BindClientSession(context.Context, string, string) error
 		}); ok {
@@ -522,7 +538,8 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		ETag:                  etag,
 		VersionHandle:         normHandle,
 		ReleaseID:             relID,
-		ReleaseName:           releaseName,
+		ReleaseName:           frontend.PlayingReleaseName(ps),
+		SourceOrigin:          frontend.PlayingSourceOrigin(ps),
 		OriginalOverClientCap: originalChoice,
 	}, nil
 }
@@ -658,11 +675,15 @@ func admittedAutoReason(res *core.Resolution) core.AutoSelectionReason {
 
 func exactVersionOpenError(err error) error {
 	switch {
-	case errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow):
+	case errors.Is(err, core.ErrVersionUnavailable), errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow),
+		errors.Is(err, core.ErrDownloadQueued), errors.Is(err, core.ErrDownloadRefused), errors.Is(err, core.ErrDownloadLimit),
+		errors.Is(err, core.ErrReleaseIdentity):
 		return err
+	case errors.Is(err, core.ErrNotCached):
+		return &core.PickedVersionError{Uncached: true}
 	case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrNotAvailable), errors.Is(err, core.ErrSourceChanged),
-		errors.Is(err, core.ErrNotCached), errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArchiveUnstreamable):
-		return core.ErrVersionUnavailable
+		errors.Is(err, core.ErrSourceUnavailable), errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArchiveUnstreamable):
+		return &core.PickedVersionError{}
 	default:
 		return err
 	}

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -53,6 +54,24 @@ CREATE TABLE pse_alko_checked(
 `)
 	store.Register("pse_alko", 2, `ALTER TABLE pse_alko_files ADD COLUMN pub_reason TEXT NOT NULL DEFAULT '';`)
 	store.Register("pse_alko", 3, `ALTER TABLE pse_alko_files ADD COLUMN verified_by TEXT NOT NULL DEFAULT '';`+rereadSQL)
+	// Rejouer les refus concernés sans republier les fichiers déjà disponibles.
+	store.Register("pse_alko", 4, retryConflictsSQL())
+	store.Register("pse_alko", 5, `ALTER TABLE pse_alko_files ADD COLUMN label_state INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX pse_alko_labels ON pse_alko_files(label_state) WHERE label_state<>0;`+retryLabelsSQL())
+}
+
+// Prioriser les fiches concernées avant celles déjà programmées pour le rattrapage.
+func retryConflictsSQL() string {
+	return retrySQL("pub=2 AND pub_reason IN ('year_conflict','episode_conflict')")
+}
+func retryLabelsSQL() string {
+	return retrySQL("pub=2 AND ((kind='episode' AND pub_reason IN ('year_conflict','episode_conflict')) OR (kind='movie' AND pub_reason='media_type_conflict'))")
+}
+func retrySQL(rejected string) string {
+	return `UPDATE pse_alko_checked SET checked_at=-1 WHERE title_key IN (
+ SELECT tmdb+CASE kind WHEN 'movie' THEN ` + core.MovieKey(0).String() + ` ELSE ` + core.ShowKey(0).String() + ` END
+ FROM pse_alko_files WHERE ` + rejected + `);
+ UPDATE pse_alko_files SET pub_sig='' WHERE ` + rejected + `;`
 }
 
 // rereadSQL fait relire tout le catalogue à la prochaine synchronisation, pour
@@ -227,11 +246,12 @@ func (s Store) seen(ctx context.Context, ids []string, gen int64) error {
 
 // published enregistre l'état de publication de ces fichiers.
 type published struct {
-	Reason   string
-	ID       string
-	Pub      int
-	RelID    string
-	TitleKey int64
+	LabelState int
+	Reason     string
+	ID         string
+	Pub        int
+	RelID      string
+	TitleKey   int64
 }
 
 func (s Store) setPublished(ctx context.Context, sig string, list []published) error {
@@ -243,13 +263,13 @@ func (s Store) setPublished(ctx context.Context, sig string, list []published) e
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `UPDATE pse_alko_files SET pub=?,pub_sig=?,rel_id=?,title_key=?,pub_reason=? WHERE playback_id=?`)
+	stmt, err := tx.PrepareContext(ctx, `UPDATE pse_alko_files SET pub=?,pub_sig=?,rel_id=?,title_key=?,pub_reason=?,label_state=? WHERE playback_id=?`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, p := range list {
-		if _, err := stmt.ExecContext(ctx, p.Pub, sig, p.RelID, p.TitleKey, p.Reason, p.ID); err != nil {
+		if _, err := stmt.ExecContext(ctx, p.Pub, sig, p.RelID, p.TitleKey, p.Reason, p.LabelState, p.ID); err != nil {
 			return err
 		}
 	}
@@ -341,6 +361,7 @@ func (s Store) forSearch(ctx context.Context, kind string, tmdb int64, season, e
 
 // Counts résume le miroir.
 type Counts struct {
+	Verified  int            `json:"verified"`
 	Pending   int            `json:"pending"`
 	Rejected  int            `json:"rejected"`
 	Reasons   map[string]int `json:"reasons,omitempty"`
@@ -352,8 +373,8 @@ type Counts struct {
 
 func (s Store) counts(ctx context.Context) (Counts, error) {
 	var c Counts
-	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN kind='movie' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN kind='episode' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN pub=1 THEN 1 ELSE 0 END),0) FROM pse_alko_files`).
-		Scan(&c.Files, &c.Movies, &c.Episodes, &c.Published)
+	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(NULLIF(verified_by,'')),COALESCE(SUM(CASE WHEN kind='movie' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN kind='episode' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN pub=1 THEN 1 ELSE 0 END),0) FROM pse_alko_files`).
+		Scan(&c.Files, &c.Verified, &c.Movies, &c.Episodes, &c.Published)
 	if err != nil {
 		return c, err
 	}

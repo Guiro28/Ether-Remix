@@ -24,6 +24,8 @@ type StoredEpisodeDeps struct {
 	// Customized reports that the viewer, or the owner's defaults, change
 	// some series' episode set (an episode group or hidden specials).
 	Customized func(context.Context, *core.User) (bool, error)
+	// Searchable reports that the stored episode names match the visible layout.
+	Searchable func() bool
 }
 
 func (d StoredEpisodeDeps) complete() bool {
@@ -121,6 +123,9 @@ func (s *Service) storedEpisodePage(ctx context.Context, v *core.User, library *
 		}
 		if !library.Virtual {
 			if id, ok := s.d.Visibility.SectionFor(core.TypeEpisode); !ok || !SectionAllowed(v, id) {
+				if s.d.Visibility.CustomLibrary != nil {
+					return core.Page{}, false, nil
+				}
 				return core.Page{Items: []core.Title{}}, true, nil
 			}
 		}
@@ -236,7 +241,7 @@ func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []cor
 		}
 		if !skipSectionCheck {
 			id, ok := vis.SectionFor(title.Type)
-			if !ok || !SectionAllowed(v, id) {
+			if (!ok || !SectionAllowed(v, id)) && !vis.CustomLibraryAllowed(ctx, v, &title) {
 				continue
 			}
 		}

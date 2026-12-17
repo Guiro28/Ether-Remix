@@ -88,7 +88,7 @@ func (a *App) startPSEScrobPush() {
 		},
 	}
 	rt.scrob.Store(p)
-	a.background.start(p.Run)
+	a.background.Start(p.Run)
 	unsub := a.state.Subscribe(p.Handle)
 	a.closers = append(a.closers, func() { unsub() })
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"io"
 	"log/slog"
 	"mime"
@@ -223,11 +224,34 @@ type AcquireRequest struct {
 	// removed again (RemoveUncached); false keeps it on the account because
 	// a cluster node is streaming from it.
 	MayRemove func(ctx context.Context, torrentID string) bool
+	// skipAdd forbids adding the torrent (the owner's Real-Debrid name list
+	// matched the release): a provider answers errAddNameSkipped instead of
+	// sending an add request. A torrent already on the account is used.
+	skipAdd bool
 }
 
 // mayRemove reports whether a torrent added by this request may be removed.
 func (r AcquireRequest) mayRemove(ctx context.Context, torrentID string) bool {
 	return r.MayRemove == nil || r.MayRemove(ctx, torrentID)
+}
+
+// cleanupAdded removes only items owned by this acquire, after checking active use.
+func (r AcquireRequest) cleanupAdded(ctx context.Context, added bool, id string, remove func(context.Context, string) error) bool {
+	if !added || !r.RemoveUncached {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return r.mayRemove(ctx, id) && remove(ctx, id) == nil
+}
+
+// recordPositionalCache leaves unanswered hashes unknown.
+func recordPositionalCache(out map[string]bool, hashes []string, verdict func(int) *bool) {
+	for i, hash := range hashes {
+		if value := verdict(i); value != nil {
+			out[strings.ToLower(hash)] = *value
+		}
+	}
 }
 
 // Acquired is a torrent made available by a provider.
@@ -257,6 +281,9 @@ type DirectLink struct {
 	// zero keeps linkMargin before Expires.
 	refreshAt time.Time
 	noCache   bool // valid for the active source only
+	// redirectable: the provider vouches that a player can fetch URL
+	// itself (Debridge's "redirectable"). TorBox needs no such mark.
+	redirectable bool
 }
 
 // Account is what the admin test reports.
@@ -297,12 +324,14 @@ type Provider interface {
 // ProviderOptions are shared by provider constructors (tests point BaseURL
 // at an httptest server and shorten the polls).
 type ProviderOptions struct {
-	paces        *accountPaces
-	HTTPClient   *http.Client
-	BaseURL      string
-	PollInterval time.Duration // 0 = 500ms
-	ReadyPolls   int           // 0 = 6: how long a cached torrent may take to report ready
-	Now          func() time.Time
+	paces      *accountPaces
+	HTTPClient *http.Client
+	// MediaHTTPClient overrides the guarded client for provider media reads.
+	MediaHTTPClient *http.Client
+	BaseURL         string
+	PollInterval    time.Duration // 0 = 500ms
+	ReadyPolls      int           // 0 = 6: how long a cached torrent may take to report ready
+	Now             func() time.Time
 	// RealDebridAddSpacing overrides the configured production interval in
 	// focused provider tests. Zero follows config (whose zero means 20s).
 	RealDebridAddSpacing time.Duration
@@ -426,9 +455,25 @@ func cleanDiagnostic(s, key string) string {
 	s = diagnosticURL.ReplaceAllString(s, "[redacted-url]")
 	s = diagnosticCredential.ReplaceAllString(s, "${1}[redacted]")
 	if len(s) > 512 {
-		s = s[:512]
+		s = textclip.Bytes(s, 512)
 	}
 	return s
+}
+
+type scrubbedProviderError struct {
+	message string
+	cause   error
+}
+
+func (e scrubbedProviderError) Error() string { return e.message }
+func (e scrubbedProviderError) Unwrap() error { return e.cause }
+
+func scrubProviderError(err *error, key string) {
+	if *err != nil {
+		if message := cleanDiagnostic((*err).Error(), key); message != (*err).Error() {
+			*err = scrubbedProviderError{message: message, cause: *err}
+		}
+	}
 }
 
 // logProviderResponse records a failed provider response only when a playback
@@ -492,7 +537,23 @@ func logProviderHTTPError(ctx context.Context, key string, status int, body []by
 // call performs an API request and returns the status and body. Errors
 // never include the request URL: several providers take the key as a
 // query parameter.
-func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth func(*http.Request)) (int, []byte, error) {
+func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth func(*http.Request)) (status int, _ []byte, callErr error) {
+	// Cached-only adds still create account entries. File selection can
+	// start a waiting Real-Debrid download, and Debridge provisions its
+	// upstream stream through the same endpoint used for link refreshes.
+	class := endpointClass(r)
+	if (class == "add" || class == "select" || r.path == "/v1/streams") && !mayTrialAdd(ctx) {
+		return 0, nil, errBackgroundUndecided
+	}
+	if d, ok := ctx.Value(diagnosticKey{}).(providerDiagnostic); ok && d.log != nil && d.log.Enabled(ctx, slog.LevelDebug) {
+		start := time.Now()
+		// Log only the endpoint class, which excludes provider URL and credentials.
+		defer func() {
+			d.log.DebugContext(ctx, "debrid API call", "provider", d.provider, "release", d.release,
+				"step", class, "status", status,
+				"took", time.Since(start), "ok", callErr == nil)
+		}()
+	}
 	if err := core.SpendBackground(ctx, "debrid", base, 1); err != nil {
 		return 0, nil, err
 	}
@@ -526,7 +587,6 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	}
 	pace := r.pace
 	if pace != nil {
-		class := endpointClass(r)
 		pace.noteAttempt(ctx, class, r.retry)
 		replayCtx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
@@ -666,16 +726,20 @@ func sleep(ctx context.Context, d time.Duration) error {
 // listCache remembers a provider's torrent list (hash -> id) briefly so
 // reuse lookups cost at most one list call per minute.
 type listCache struct {
-	mu     sync.Mutex
-	at     time.Time
-	byHash map[string]string
-	flight *listFlight // used only by TorBox and Debrid-Link
+	mu             sync.Mutex
+	at             time.Time
+	nextBackground time.Time
+	byHash         map[string]string
+	flight         *listFlight
 }
 
 const listTTL = time.Minute
 
 // known returns a fresh local listing without waiting behind an account refresh.
 func (c *listCache) known(now time.Time, hash string) string {
+	if hash == "" {
+		return ""
+	}
 	if !c.mu.TryLock() {
 		return ""
 	}
@@ -686,48 +750,14 @@ func (c *listCache) known(now time.Time, hash string) string {
 	return c.byHash[strings.ToLower(hash)]
 }
 
-func (c *listCache) find(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) (string, error) {
-	hash = strings.ToLower(hash)
-	c.mu.Lock()
-	if c.byHash != nil && now.Sub(c.at) <= listTTL {
-		id := c.byHash[hash]
-		c.mu.Unlock()
-		return id, nil
-	}
-	if f := c.flight; f != nil {
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-f.done:
-			if f.err != nil {
-				return "", f.err
-			}
-			c.mu.Lock()
-			id := c.byHash[hash]
-			c.mu.Unlock()
-			return id, nil
-		}
-	}
-	f := &listFlight{done: make(chan struct{})}
-	c.flight = f
-	c.mu.Unlock()
-	items, err := load(ctx)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err == nil {
-		c.byHash, c.at = items, now
-	}
-	f.err = err
-	c.flight = nil
-	close(f.done)
-	return items[hash], err
-}
-
 // listFlight publishes one shared refresh without holding mu during I/O.
 type listFlight struct {
-	done chan struct{}
-	err  error
+	done       chan struct{}
+	background bool
+	err        error
+	items      map[string]string
+	added      map[string]string
+	removed    map[string]struct{}
 }
 
 // shared starts a bounded refresh or joins the one already running. Detached
@@ -737,7 +767,7 @@ func (c *listCache) shared(ctx context.Context, now time.Time, load func(context
 	if c.flight != nil {
 		return c.flight
 	}
-	f := &listFlight{done: make(chan struct{})}
+	f := &listFlight{done: make(chan struct{}), background: lowPriority(ctx)}
 	c.flight = f
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerOpTimeout)
 	go func() {
@@ -746,9 +776,36 @@ func (c *listCache) shared(ctx context.Context, now time.Time, load func(context
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if err == nil {
+			if m == nil {
+				m = map[string]string{}
+			}
+			for h, id := range m {
+				if _, gone := f.removed[id]; gone {
+					delete(m, h)
+				}
+			}
+			for h, id := range f.added {
+				m[h] = id
+			}
 			c.byHash, c.at = m, now
+		} else {
+			var limited *rateLimitError
+			var wait time.Duration
+			switch {
+			case errors.As(err, &limited):
+				wait = max(limited.retryAfter, listTTL)
+			case errors.Is(err, ErrRateLimited), errors.Is(err, core.ErrDebridThrottled):
+				wait = listTTL
+			case errors.Is(err, ErrAuth):
+				wait = authBackoff
+			}
+			if wait > 0 {
+				if next := now.Add(wait); next.After(c.nextBackground) {
+					c.nextBackground = next
+				}
+			}
 		}
-		f.err = err
+		f.items, f.err = m, err
 		c.flight = nil
 		close(f.done)
 	}()
@@ -756,20 +813,30 @@ func (c *listCache) shared(ctx context.Context, now time.Time, load func(context
 }
 
 // background returns only fresh local state; a cold snapshot is fetched once
-// alongside the caller. Holding mu never entails waiting on network I/O.
+// alongside the caller at low priority. Holding mu never entails waiting on network I/O.
 func (c *listCache) background(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.byHash != nil && now.Sub(c.at) <= listTTL {
+		if hash == "" {
+			return ""
+		}
 		return c.byHash[strings.ToLower(hash)]
 	}
-	c.shared(ctx, now, load)
+	if c.flight == nil && !now.Before(c.nextBackground) {
+		c.nextBackground = now.Add(listTTL)
+		warmCtx, _ := core.WithSpeculative(ctx)
+		c.shared(warmCtx, now, load)
+	}
 	return ""
 }
 
 // reuse waits only for an already-running refresh, and returns a positive
 // fresh hint. A negative snapshot never substitutes for duplicate recovery.
 func (c *listCache) reuse(ctx context.Context, now time.Time, hash string) (string, error) {
+	if hash == "" {
+		return "", nil
+	}
 	c.mu.Lock()
 	f := c.flight
 	c.mu.Unlock()
@@ -788,41 +855,81 @@ func (c *listCache) reuse(ctx context.Context, now time.Time, hash string) (stri
 	return "", nil
 }
 
-func (c *listCache) findShared(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) (string, error) {
-	c.mu.Lock()
-	if c.byHash != nil && now.Sub(c.at) <= listTTL {
-		id := c.byHash[strings.ToLower(hash)]
+func (c *listCache) find(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) (string, error) {
+	if hash == "" {
+		return "", nil
+	}
+	key := strings.ToLower(hash)
+	for attempt := 0; attempt < 2; attempt++ {
+		c.mu.Lock()
+		if c.byHash != nil && now.Sub(c.at) <= listTTL {
+			id := c.byHash[key]
+			c.mu.Unlock()
+			return id, nil
+		}
+		f := c.shared(ctx, now, load)
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-f.done:
+		}
+		if f.err != nil {
+			// A foreground lookup that joined a low-priority background warm
+			// retries once at its own priority when that warm yields or fails.
+			if attempt == 0 && f.background && !lowPriority(ctx) {
+				continue
+			}
+			return "", f.err
+		}
+		c.mu.Lock()
+		id := f.items[key]
 		c.mu.Unlock()
 		return id, nil
 	}
-	f := c.shared(ctx, now, load)
-	c.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-f.done:
-	}
-	if f.err != nil {
-		return "", f.err
-	}
-	return c.reuse(ctx, now, hash)
+	return "", nil
 }
 
 // remember records an id the provider just returned.
 func (c *listCache) remember(hash, id string) {
+	if hash == "" || id == "" {
+		return
+	}
+	key := strings.ToLower(hash)
 	c.mu.Lock()
 	if c.byHash != nil {
-		c.byHash[strings.ToLower(hash)] = id
+		c.byHash[key] = id
+	}
+	if c.flight != nil {
+		if c.flight.added == nil {
+			c.flight.added = map[string]string{}
+		}
+		c.flight.added[key] = id
+		delete(c.flight.removed, id)
 	}
 	c.mu.Unlock()
 }
 
 // forget drops a removed torrent.
 func (c *listCache) forget(id string) {
+	if id == "" {
+		return
+	}
 	c.mu.Lock()
 	for h, v := range c.byHash {
 		if v == id {
 			delete(c.byHash, h)
+		}
+	}
+	if c.flight != nil {
+		if c.flight.removed == nil {
+			c.flight.removed = map[string]struct{}{}
+		}
+		c.flight.removed[id] = struct{}{}
+		for h, v := range c.flight.added {
+			if v == id {
+				delete(c.flight.added, h)
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -1283,8 +1390,14 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 			if len(fileSeasons) > 0 {
 				fullInfo.Seasons = fileSeasons
 			}
-			if releaseparse.EpisodeMatches(baseInfo, cand.Season, cand.Episode) ||
-				(len(baseInfo.Episodes) == 0 && (len(videos) == 1 || len(fullInfo.Episodes) == 1) && releaseparse.EpisodeMatches(fullInfo, cand.Season, cand.Episode)) ||
+			// PSE-HOOK: seul le numéro de la vidéo établit l’épisode d’un pack SFR — voir docs/pse/FORK.fr.md
+			if releaseparse.EpisodeMatches(baseInfo, cand.Season, cand.Episode) {
+				return f, nil
+			}
+			if target.RequireEpisodeMatch {
+				continue
+			}
+			if (len(baseInfo.Episodes) == 0 && (len(videos) == 1 || len(fullInfo.Episodes) == 1) && releaseparse.EpisodeMatches(fullInfo, cand.Season, cand.Episode)) ||
 				(cand.Season > 0 && len(baseInfo.Episodes) == 0 && len(baseInfo.AbsoluteEpisodes) == 0 && releaseparse.EpisodeMatchesAirDateString(baseInfo, target.AirDate)) {
 				return f, nil
 			}
@@ -1294,9 +1407,10 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		}
 		// Pass 2: classic pack numbering ("Season 2/05 - Title.mkv", "205 - Title.avi",
 		// or miniseries "Part 2 - Title.mkv") when no standard SxxExx matched.
-		if len(videos) > 1 {
+		if len(videos) > 1 || target.RequireEpisodeMatch { // PSE-HOOK: numérotation classique même pour un pack SFR à un seul fichier — voir docs/pse/FORK.fr.md
 			for _, f := range videos {
-				if sizeGate.Accept(f.Path, f.Size) && classicPackEpisodeMatches(f.Path, cand.Season, cand.Episode) {
+				if sizeGate.Accept(f.Path, f.Size) && classicPackEpisodeMatches(f.Path, cand.Season, cand.Episode) &&
+					(!target.RequireEpisodeMatch || pseClassicPackNumberUncontradicted(f.Path, cand.Season)) { // PSE-HOOK: packs SFR — voir docs/pse/FORK.fr.md
 					return f, nil
 				}
 			}
@@ -1305,7 +1419,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 	// A single-episode torrent whose file name carries no episode number.
 	// A file that names a different episode (a partial pack) never stands
 	// in for the wanted one.
-	if len(videos) == 1 {
+	if len(videos) == 1 && !target.RequireEpisodeMatch { // PSE-HOOK: pas de vidéo sans numéro pour un pack SFR — voir docs/pse/FORK.fr.md
 		normPath := strings.ReplaceAll(videos[0].Path, "\\", "/")
 		baseInfo := releaseparse.Parse(path.Base(normPath))
 		info := releaseparse.Parse(strings.ReplaceAll(normPath, "/", " "))
@@ -1325,7 +1439,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 // checks. Numbered files still go through the regular selector so the hint
 // cannot override episode, absolute, season, or cour numbering.
 func sourceNamedFile(files []File, target *core.ReleaseTarget) (File, bool) {
-	if target == nil || target.Episode <= 0 || target.FileName == "" {
+	if target == nil || target.Episode <= 0 || target.FileName == "" || target.RequireEpisodeMatch { // PSE-HOOK: le nom fourni ne suffit pas pour un pack SFR — voir docs/pse/FORK.fr.md
 		return File{}, false
 	}
 	basename := func(p string) string {

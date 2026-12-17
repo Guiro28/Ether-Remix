@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 func notFound(w http.ResponseWriter) {
@@ -54,6 +56,16 @@ func titleDTO(t frontend.Title, state frontend.WatchStatus) map[string]any {
 	}
 	if t.Type == "episode" {
 		out["episode_number"] = t.Episode
+	}
+	return out
+}
+
+func (i *instance) titleDTO(r *http.Request, t frontend.Title, state frontend.WatchStatus) map[string]any {
+	out := titleDTO(t, state)
+	summary, future := i.host.ReleaseSummary(r.Context(), t, time.Now(), r.Header.Get("Accept-Language"))
+	out["overview"] = summary
+	if !future.IsZero() {
+		out["release_date"] = future.Format("2006-01-02")
 	}
 	return out
 }
@@ -379,10 +391,9 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		i.catchUpSections(w, r, v, credential, layout, rowID, limit)
 		return
 	}
-	var configGen, layoutGen uint64
+	var freshness frontend.PageFreshness
 	if i.host.PageFreshness != nil {
-		freshness := i.host.PageFreshness()
-		configGen, layoutGen = freshness.Config, freshness.Layout
+		freshness = i.host.PageFreshness()
 	}
 	var policyGen int64
 	if source, ok := i.host.Experience.(interface {
@@ -400,7 +411,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		sectionReadError(w, err)
 		return
 	}
-	cacheKey := siloSectionKey(v, configGen, layoutGen, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
+	cacheKey := siloSectionKey(v, freshness, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
 	if !layout && rowID == "" {
 		if cached, ok := i.cachedSections(cacheKey); ok {
 			reply(w, 200, map[string]any{"sections": cached.sections})
@@ -419,13 +430,25 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		sectionReadError(w, err)
 		return
 	}
-	projected := projectSections(rows, native != "")
+	projected := projectSections(rows, native != "", rowtext.Locale(device(r).Language))
 	if rowID != "" {
 		projected = selectSection(projected, rowID)
 		if len(projected) == 0 {
 			notFound(w)
 			return
 		}
+	}
+	projected, views, viewsFailed := i.filterProjectedSections(r.Context(), v, projected)
+	if viewsFailed {
+		partial = true
+	}
+	if rowID != "" && len(projected) == 0 {
+		if partial {
+			http.Error(w, "Unavailable", 503)
+		} else {
+			notFound(w)
+		}
+		return
 	}
 	var entries []any
 	if layout {
@@ -467,10 +490,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	for _, projectedSection := range projected {
 		row := projectedSection.row
 		if projectedSection.collection {
-			views, e := i.host.Experience.Views(r.Context(), v)
-			if e != nil {
-				partial = true
-			} else if section := i.collectionSection(r, v, credential, row, views); section != nil {
+			if section := i.collectionSection(r, v, credential, row, views); section != nil {
 				for key, value := range projectedSection.metadata {
 					if key != "item_limit" {
 						section[key] = value
@@ -555,12 +575,63 @@ type siloSectionPage struct {
 	impressions []frontend.NeutralImpression
 }
 
-func siloSectionKey(v *frontend.Viewer, configGen, layoutGen uint64, policyGen int64, dev frontend.Device, prefix, uri string) string {
+func countLiveChannelCards(row frontend.Row) int {
+	n := 0
+	for _, entry := range row.Entries {
+		if entry.Kind != frontend.RowEntryLiveChannel || entry.LiveChannel == nil {
+			continue
+		}
+		if _, err := ids.StringGUID(ids.Channel, entry.LiveChannel.ID); err != nil {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+func (i *instance) filterProjectedSections(ctx context.Context, v *frontend.Viewer, sections []projectedSection) ([]projectedSection, []frontend.View, bool) {
+	var views []frontend.View
+	var viewsLoaded, viewsFailed bool
+	out := make([]projectedSection, 0, len(sections))
+	for _, section := range sections {
+		if section.collection {
+			if !viewsLoaded {
+				viewsLoaded = true
+				var err error
+				views, err = i.host.Experience.Views(ctx, v)
+				if err != nil {
+					viewsFailed = true
+				}
+			}
+			if viewsFailed {
+				continue
+			}
+			n := i.countCollectionCards(ctx, section.row, views)
+			if n == 0 {
+				continue
+			}
+			section.count = n
+			section.metadata["item_limit"] = n
+		} else if section.row.Purpose == frontend.RowLive {
+			n := countLiveChannelCards(section.row)
+			if n == 0 {
+				continue
+			}
+			section.count = n
+			section.metadata["item_limit"] = n
+		}
+		out = append(out, section)
+	}
+	return out, views, viewsFailed
+}
+
+func siloSectionKey(v *frontend.Viewer, fresh frontend.PageFreshness, policyGen int64, dev frontend.Device, prefix, uri string) string {
 	id := int64(0)
 	if v != nil {
 		id = v.ID
 	}
-	return strconv.FormatInt(id, 10) + "\n" + strconv.FormatUint(configGen, 10) + "\n" + strconv.FormatUint(layoutGen, 10) + "\n" + strconv.FormatInt(policyGen, 10) + "\n" + dev.ID + "\n" + prefix + "\n" + uri
+	return fmt.Sprintf("%d\n%v\n%d\n%s\n%s\n%s\n%s\n%s",
+		id, fresh, policyGen, dev.ID, dev.Language, dev.Platform, prefix, uri)
 }
 
 func (i *instance) cachedSections(key string) (siloSectionPage, bool) {
@@ -830,12 +901,16 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key})
+	req := frontend.ItemRequest{Viewer: v, Device: device(r), Key: key}
+	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), req)
 	if err != nil {
+		if detailOpensSource(r.URL.Path) && writePlaybackSourceProblem(w, i.host.UnreleasedPlaybackError(r.Context(), req, time.Now(), err), r.Header.Get("Accept-Language")) {
+			return
+		}
 		notFound(w)
 		return
 	}
-	out := titleDTO(d.Title, d.UserData)
+	out := i.titleDTO(r, d.Title, d.UserData)
 	if d.Title.OriginalTitle != "" {
 		out["original_title"] = d.Title.OriginalTitle
 	}
@@ -965,6 +1040,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	out["versions"] = []any{}
 	if (d.Title.Type == "movie" || d.Title.Type == "episode") && i.host.Sessions != nil && i.host.Capabilities != nil {
 		dev := device(r)
+		frontend.RefillDetailSearch(i.host.Editions, v.ID, dev.ID, d.Title)
 		capability, e := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, Version: dev.Version, DeviceName: dev.DeviceName}, UserAgent: r.UserAgent()})
 		if warmer, ok := i.host.Sessions.(frontend.DetailWarmer); ok && e == nil {
 			// The broker warms with this device's last declared play caps,
@@ -992,8 +1068,8 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				audioOrdinal, chosenAudio := 0, -1
 				chosenLanguage := ""
 				choseDefault := false
-				// An unresolved estimate is not a probed source. Required Silo
-				// numbers stay zero and strings stay empty until playback resolves it.
+				// Track details require a probe. Release facts can still
+				// describe the version before playback.
 				estimated := version.Media.Estimated
 				streams := version.Media.Streams
 				if estimated {
@@ -1174,13 +1250,32 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				container, duration, size, bitrate := version.Media.Container, int64(version.Media.Duration.Seconds()), version.Media.Size, version.Media.BitrateKbps
 				if estimated {
 					container, duration, size, bitrate = "", 0, 0, 0
+					if version.Display.Height > 0 {
+						resolution = strconv.Itoa(version.Display.Height) + "p"
+					}
+					audio, hdr = version.Display.AudioCodec, version.Display.HDR
 				}
+				if version.Display.Size > 0 {
+					size = version.Display.Size
+				}
+				// Silo’s Apple DTO decodes file_size as a required Int64.
+				// Zero remains the compatibility value for an unknown size.
 				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
 				if d.Title.DateAdded(time.Now()).IsZero() {
 					delete(item, "added_at")
 				}
-				if version.FileName != "" {
-					item["file_name"] = version.FileName
+				if fileName := frontend.ReleaseDisplayName(frontend.Release{Name: version.FileName}); fileName != "" {
+					item["file_name"] = fileName
+				} else if version.Display.ReleaseName != "" {
+					item["file_name"] = version.Display.ReleaseName
+				} else if estimated && resolution == "" && audio == "" && !hdr && version.Display.Label != "" {
+					item["file_name"] = version.Display.Label
+				}
+				if version.Display.Label != "" {
+					item["quality_label"] = version.Display.Label
+				}
+				if version.Display.ReleaseName != "" {
+					item["release_name"] = version.Display.ReleaseName
 				}
 				if playedSource != nil && playedSource.ReleaseDigest != "" {
 					sum := sha256.Sum256([]byte(version.ID))

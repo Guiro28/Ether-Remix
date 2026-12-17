@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Debrid accounts in a cluster.
@@ -241,7 +242,7 @@ func shortError(msg string) string {
 	if len(msg) <= limit {
 		return msg
 	}
-	return msg[:limit] + "…"
+	return textclip.Bytes(msg, limit) + "…"
 }
 
 // observe updates e's breaker after a call and broadcasts a pause or its
@@ -316,7 +317,8 @@ func (s *Service) onBackoff(msg []byte) {
 	}
 	if ev.State == "rate_limited" {
 		if p, ok := e.p.(pacedProvider); ok {
-			p.accountPace().applyPause(time.UnixMilli(ev.Until))
+			now := s.now()
+			p.accountPace().applyPause(now.Add(min(maxBackoff, time.UnixMilli(ev.Until).Sub(now))))
 		}
 	} else {
 		e.applyRemote(s.now(), ev)

@@ -103,6 +103,10 @@ func BumpPSEThemesGeneration() { pseThemesGen.Add(1) }
 // les clés de cache qui dépendent des droits de bibliothèque d'un spectateur.
 func PSEThemesGeneration() uint64 { return pseThemesGen.Load() + mediaaccess.Revision() }
 
+// PSEMediaAccessRevision change à chaque modification de partage de dossier
+// local : les frontends l'ajoutent à leurs empreintes de cache d'autorisation.
+func PSEMediaAccessRevision() uint64 { return mediaaccess.Revision() }
+
 // CurrentPSEThemes renvoie le service actif, ou nil.
 func CurrentPSEThemes() PSEThemes {
 	if b := pseThemes.Load(); b != nil {
@@ -294,7 +298,10 @@ func themeGrantKeys(viewer *core.User) map[core.RatingKey]bool {
 				complete = false
 			}
 			for _, k := range keys {
-				union[k] = true
+				// PSE-HOOK: un thème n'ouvre que les titres de son type — voir docs/pse/FORK.fr.md
+				if themeKeyFitsType(th.Type, k) {
+					union[k] = true
+				}
 			}
 		}
 	}
@@ -326,4 +333,18 @@ func PSEThemeGrant(viewer *core.User, title *core.Title) bool {
 		return false
 	}
 	return keys[title.Key] || (title.ShowKey != 0 && keys[title.ShowKey])
+}
+
+// themeKeyFitsType écarte d'une bibliothèque à thème les titres d'un autre
+// type que le sien : une collection mixte ne doit pas ouvrir des séries dans un
+// thème de films, ni l'inverse.
+func themeKeyFitsType(typ core.MediaType, k core.RatingKey) bool {
+	switch typ {
+	case core.TypeMovie:
+		// Les vidéos locales sans correspondance (clé locale) sont des films.
+		return k.Kind() == core.KindMovie || k.Kind() == core.KindLocal
+	case core.TypeShow:
+		return k.Kind() == core.KindShow
+	}
+	return true
 }

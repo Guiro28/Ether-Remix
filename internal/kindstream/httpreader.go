@@ -201,6 +201,7 @@ type httpReaderConfig struct {
 	Client                *http.Client
 	CloseIdleConnections  func()
 	AllowHost             func(host string) bool
+	AuthorizeURL          func(context.Context, *url.URL) (context.Context, error)
 	Backoff               *HostBackoff
 }
 
@@ -223,6 +224,7 @@ type HTTPReaderAt struct {
 	closeIdleConnections  func()
 	closeOnce             sync.Once
 	allowHost             func(host string) bool
+	authorizeURL          func(context.Context, *url.URL) (context.Context, error)
 	backoff               *HostBackoff
 
 	head            []byte      // first <=512 bytes captured during initial probe
@@ -251,6 +253,7 @@ func newHTTPReaderAt(ctx context.Context, cfg httpReaderConfig) (*HTTPReaderAt, 
 		client:                client,
 		closeIdleConnections:  cfg.CloseIdleConnections,
 		allowHost:             cfg.AllowHost,
+		authorizeURL:          cfg.AuthorizeURL,
 		backoff:               backoff,
 	}
 	if err := r.probe(ctx); err != nil {
@@ -368,9 +371,15 @@ func (r *HTTPReaderAt) probe(ctx context.Context) error {
 
 	default:
 		_ = resp.Body.Close()
-		return fmt.Errorf("kindstream: probe HTTP %d", resp.StatusCode)
+		return &ProbeStatusError{Status: resp.StatusCode}
 	}
 }
+
+// ProbeStatusError is an open probe that the source answered with an
+// unexpected HTTP status.
+type ProbeStatusError struct{ Status int }
+
+func (e *ProbeStatusError) Error() string { return fmt.Sprintf("kindstream: probe HTTP %d", e.Status) }
 
 func (r *HTTPReaderAt) doRangeRequest(ctx context.Context, start, end int64) (*http.Response, string, error) {
 	targetURL, err := r.tmpl.Expand(TemplateVars{
@@ -421,10 +430,13 @@ func (r *HTTPReaderAt) doRangeRequest(ctx context.Context, start, end int64) (*h
 				stripKeys = filtered
 			}
 		}
-		client := wrapRedirectClient(r.client, req.URL, req.Header, stripKeys, r.keepHeadersOnRedirect, r.allowHost)
+		client := wrapRedirectClient(r.client, req.URL, req.Header, stripKeys, r.keepHeadersOnRedirect, r.allowHost, r.authorizeURL)
+		if err := authorizeRequest(req, r.authorizeURL); err != nil {
+			return nil, targetURL, err
+		}
 		resp, err := client.Do(req)
 		if err != nil {
-			if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrInvalidTemplate) {
+			if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrInvalidTemplate) || errors.Is(err, safefetch.ErrBlocked) {
 				return nil, targetURL, err
 			}
 			lastErr = err
@@ -654,6 +666,9 @@ func newSeqBufferedReaderAtWindows(ctx context.Context, r io.ReaderAt, size int6
 		ctx = context.Background()
 	}
 	hr, _ := r.(*HTTPReaderAt)
+	if verified, ok := r.(*verifyingHTTPSource); ok {
+		hr = verified.http
+	}
 	return &seqBufferedReaderAt{
 		ctx:    ctx,
 		r:      r,
@@ -721,9 +736,6 @@ func (b *seqBufferedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 					b.startPrefetch()
 				}
 				if result.err != nil {
-					if errors.Is(result.err, io.EOF) && off < b.size {
-						return total, io.ErrUnexpectedEOF
-					}
 					return total, result.err
 				}
 				continue
@@ -748,7 +760,7 @@ func (b *seqBufferedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		} else {
 			b.buf = b.buf[:fetchLen]
 		}
-		n, err := b.rawReadAt(b.buf, off)
+		n, err := b.readWindow(b.ctx, b.buf, off)
 		if n > 0 {
 			b.buf = b.buf[:n]
 			b.bufOff = off
@@ -760,9 +772,6 @@ func (b *seqBufferedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			b.bufOff = -1
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) && off < b.size {
-				return total, io.ErrUnexpectedEOF
-			}
 			return total, err
 		}
 		if sequential {
@@ -798,7 +807,7 @@ func (b *seqBufferedReaderAt) startPrefetch() {
 	}
 	b.prefetch = pending
 	go func() {
-		n, err := b.rawReadAtContext(ctx, pending.buf, pending.off)
+		n, err := b.readWindow(ctx, pending.buf, pending.off)
 		pending.done <- seqReadAheadResult{n: n, err: err}
 	}()
 }
@@ -813,14 +822,22 @@ func (b *seqBufferedReaderAt) stopPrefetch() {
 	b.prefetch = nil
 }
 
+func (b *seqBufferedReaderAt) readWindow(ctx context.Context, p []byte, off int64) (int, error) {
+	n, err := b.rawReadAtContext(ctx, p, off)
+	if errors.Is(err, io.EOF) {
+		if n == len(p) {
+			return n, nil
+		}
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 func (b *seqBufferedReaderAt) rawReadAt(p []byte, off int64) (int, error) {
 	return b.rawReadAtContext(b.ctx, p, off)
 }
 
 func (b *seqBufferedReaderAt) rawReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
-	if b.hr != nil {
-		return b.hr.readAtCtx(ctx, p, off, true)
-	}
 	if cr, ok := b.r.(core.ConcurrentRangeReaderAt); ok {
 		return cr.ReadAtConcurrentContext(ctx, p, off)
 	}

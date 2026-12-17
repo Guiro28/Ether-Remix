@@ -96,8 +96,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var queueItem int64
 	if !offline {
-		key = s.queues.TimelineQueue(pr.User.ID, pr.ClientID, key, q.Get("playQueueItemID"), q.Has("playQueueItemID"))
+		key, queueItem = s.queues.TimelineQueue(pr.User.ID, pr.ClientID, key, q.Get("playQueueItemID"), q.Has("playQueueItemID"))
 	}
 	// Pre-rolls and trailers are synthetic extras, not catalog titles.
 	// Acknowledge their timelines without writing feature watch progress.
@@ -114,7 +115,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			title, err := s.catalog().Get(ctx, e.ParentKey)
-			if err != nil || !s.visibleTitle(ctx, pr.User, title) {
+			if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
@@ -140,9 +141,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ctx = frontend.WithHistoryTitle(ctx, title)
-		visible := s.titleVisible(pr.User, title)
-		if key.IsPluginKey() {
-			visible = s.canSeePluginTitle(pr.User, title)
+		visible := s.titleVisible(ctx, pr.User, title)
+		if s.isExpKindKey(key) {
+			visible = s.canSeePluginTitle(ctx, pr.User, title)
 		}
 		if !visible {
 			writeHTTPError(w, http.StatusNotFound)
@@ -275,7 +276,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		// report is the evidence of where this viewer actually got to.
 		offset = min(offset, s.lastKnownOffset(ctx, user.ID, tid, key))
 	}
-	ctx, watchResult, watchErr := s.timelineWatch(ctx, pr, key, offset, duration, state, r)
+	ctx, watchResult, watchErr := s.timelineWatch(ctx, pr, key, offset, duration, state, queueItem, r)
 	if watchErr != nil {
 		s.writeErr(w, r, watchErr)
 		return
@@ -475,9 +476,9 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		_, err = s.collectionRaw(ctx, pr.User, key)
 		known = err == nil
 	default:
-		if key.IsPluginKey() {
+		if s.isExpKindKey(key) {
 			title, e := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, key)
-			known = e == nil && title != nil && s.canSeePluginTitle(pr.User, title)
+			known = e == nil && title != nil && s.canSeePluginTitle(ctx, pr.User, title)
 		} else if s.catalog() != nil {
 			var title *frontend.Title
 			var e error
@@ -486,7 +487,7 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 			} else {
 				title, e = s.catalog().Get(ctx, key)
 			}
-			known = e == nil && title != nil && s.titleVisible(pr.User, title)
+			known = e == nil && title != nil && s.titleVisible(ctx, pr.User, title)
 		}
 	}
 	if !known {
@@ -529,7 +530,7 @@ func (s *Server) scrobble(w http.ResponseWriter, r *http.Request, watched bool) 
 	}
 	// Containers mark every episode.
 	keys := []frontend.RatingKey{key}
-	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (key.IsPluginKey() && title != nil && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
+	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (s.isExpKindKey(key) && title != nil && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
 		if ks, err := s.expandKey(noExpandCtx, pr, key); err == nil && len(ks) > 0 {
 			keys = ks
 		}
@@ -615,7 +616,7 @@ func (s *Server) handleRemoveFromContinueWatching(w http.ResponseWriter, r *http
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
-	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleTitle(ctx, pr.User, title) {
+	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -690,7 +691,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		md.SessionKey = strconv.Itoa(e.sessionKey)
 		md.ViewOffset = ms(e.offset)
 		sessionUserID := s.plexAccountIDFor(ctx, &e.user)
-		md.User = &model.SessionUser{ID: strconv.FormatInt(sessionUserID, 10), Thumb: e.user.Thumb, Title: e.user.Title}
+		md.User = &model.SessionUser{ID: strconv.FormatInt(sessionUserID, 10), Thumb: s.accountAvatarURL(r, &e.user), Title: e.user.Title}
 		if md.User.Title == "" {
 			md.User.Title = e.user.Username
 		}

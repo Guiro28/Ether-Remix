@@ -14,18 +14,20 @@ import (
 // RowInteractionPolicy rechecks persisted impressions against current scope
 // before recording personalization events.
 type RowInteractionPolicy struct {
-	Libraries           []Library
-	LiveLibraries       func() []Library
-	Visibility          Visibility
-	Get                 func(context.Context, core.RatingKey) (*core.Title, error)
-	AllowEntry          func(context.Context, *core.User, string, string) bool
-	CollectionMembers   func(context.Context, *core.User, core.RatingKey, []core.NeutralEntryRef) bool
-	Collections         core.Collections
-	ChannelPermissions  func(context.Context, *core.User, []string) (map[string]bool, error)
-	PlaylistExistsBatch func(context.Context, int64, []core.RatingKey) (map[core.RatingKey]bool, error)
-	Impression          func(*core.User, core.NeutralImpression)
-	EntryImpression     func(*core.User, core.NeutralImpression, core.NeutralEntryRef)
-	DetailOpen          func(context.Context, *core.User, *core.Title)
+	Libraries            []Library
+	LiveLibraries        func() []Library
+	PluginLibraryAllowed func(context.Context, *core.User, core.LibraryID) bool
+	ScopeLibrary         func(context.Context, *core.User, string) context.Context
+	Visibility           Visibility
+	Get                  func(context.Context, core.RatingKey) (*core.Title, error)
+	AllowEntry           func(context.Context, *core.User, string, string) bool
+	CollectionMembers    func(context.Context, *core.User, core.RatingKey, []core.NeutralEntryRef) bool
+	Collections          core.Collections
+	ChannelPermissions   func(context.Context, *core.User, []string) (map[string]bool, error)
+	PlaylistExistsBatch  func(context.Context, int64, []core.RatingKey) (map[core.RatingKey]bool, error)
+	Impression           func(*core.User, core.NeutralImpression)
+	EntryImpression      func(*core.User, core.NeutralImpression, core.NeutralEntryRef)
+	DetailOpen           func(context.Context, *core.User, *core.Title)
 }
 
 func (p RowInteractionPolicy) libraries() []Library {
@@ -183,7 +185,7 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 			if want, valid := rowViewMemberKeys(imp.Entries); valid {
 				if preWant, ok := pf.want[imp.Collection]; ok && slices.Equal(preWant, want) {
 					c := pf.cols[imp.Collection]
-					if c == nil || !pf.matched[imp.Collection] || !p.Visibility.CollectionAllowed(u, c) {
+					if c == nil || !pf.matched[imp.Collection] || !p.Visibility.CollectionRowAllowed(u, c) { // PSE-HOOK: rangées de collection des bibliothèques à règles — voir docs/pse/FORK.fr.md
 						return false
 					}
 					checked = true
@@ -191,7 +193,7 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 			}
 		}
 		if !checked {
-			if !p.AllowEntry(ctx, u, string(frontend.RowEntryCollection), imp.Collection.String()) {
+			if !p.AllowEntry(ctx, u, string(frontend.RowEntryCollection), imp.Collection.String()) && !p.rowCollection(ctx, u, imp.Collection) { // PSE-HOOK: rangées de collection des bibliothèques à règles — voir docs/pse/FORK.fr.md
 				return false
 			}
 			if !p.CollectionMembers(ctx, u, imp.Collection, imp.Entries) {
@@ -210,8 +212,14 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 				break
 			}
 		}
-		if err != nil || !valid || !SectionAllowed(u, id) {
+		if err != nil || !SectionAllowed(u, id) {
 			return false
+		}
+		if !valid && (p.PluginLibraryAllowed == nil || !p.PluginLibraryAllowed(ctx, u, core.LibraryID(id))) {
+			return false
+		}
+		if p.ScopeLibrary != nil {
+			ctx = p.ScopeLibrary(ctx, u, imp.ViewID)
 		}
 	case frontend.PlacementDetail:
 		if imp.Item == 0 {
@@ -225,6 +233,17 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 		return false
 	}
 	for _, entry := range imp.Entries {
+		if entry.Kind == string(frontend.RowEntryTitle) && entry.Watchlist {
+			key, err := core.ParseRatingKey(entry.ID)
+			if err != nil {
+				return false
+			}
+			title, err := p.Get(core.WithCatalogViewer(ctx, u), key)
+			if err != nil || title == nil || title.Key != key || !p.Visibility.RowTitle(ctx, u, title, entry.Watchlist) {
+				return false
+			}
+			continue
+		}
 		if entry.Kind == string(frontend.RowEntryCollection) {
 			if checker, ok := p.Collections.(collectionCardHeaders); ok {
 				key, err := core.ParseRatingKey(entry.ID)
@@ -349,4 +368,12 @@ func (p RowInteractionPolicy) Record(ctx context.Context, u *core.User, subject 
 		}
 	}
 	return errors.New("experience: unsupported row interaction")
+}
+
+func (p RowInteractionPolicy) rowCollection(ctx context.Context, u *core.User, key core.RatingKey) bool {
+	if p.Collections == nil {
+		return false
+	}
+	c, err := p.Collections.Get(ctx, u, key)
+	return err == nil && c != nil && c.Key == key && (c.OwnerUserID == 0 || c.OwnerUserID == u.ID) && p.Visibility.CollectionRowAllowed(u, c)
 }

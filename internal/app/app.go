@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/arrdownload"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
+	"github.com/braedonsaunders/ether/internal/auditlog"
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/backup"
@@ -48,10 +50,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/liveevents"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/loudness"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/mdblist"
+	"github.com/braedonsaunders/ether/internal/mediaservers"
 	"github.com/braedonsaunders/ether/internal/migrate"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/notify"
@@ -68,6 +72,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/prefetch"
 	"github.com/braedonsaunders/ether/internal/prerolls"
 	"github.com/braedonsaunders/ether/internal/pse/audiobooktts"
+	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/recommend"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
@@ -89,6 +94,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/stremio"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/sysload"
+	"github.com/braedonsaunders/ether/internal/telemetry"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/trakt"
@@ -104,6 +110,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,6 +155,9 @@ type Options struct {
 	fixtureNow func() time.Time
 	// fixtureDisablePluginScheduler keeps periodic plugin work out of response fixtures.
 	fixtureDisablePluginScheduler bool
+	// fixtureDisablePluginWriteChunkBudget lets catalogue fixture writes use
+	// the test context without the bulk writer's per-transaction timer.
+	fixtureDisablePluginWriteChunkBudget bool
 	// fixtureStartupSubtitleWait overrides the broker's foreground wait in tests.
 	fixtureStartupSubtitleWait time.Duration
 	// FlowActions optionally injects a Flows action registry; nil creates an
@@ -200,9 +210,8 @@ type App struct {
 	pluginLiveTVMu sync.Mutex
 	arrMu          sync.Mutex
 	arrDownloads   *arrdownload.Service
-	arrRevision    map[string]uint64 // guarded by arrMu
+	arrSweeps      map[string]*arrCataloguePass // guarded by arrMu
 	arrEvents      chan queuedArrEvent
-	arrFileChecks  arrFileChecks
 	catalogueWake  chan struct{}
 	prowlarrMu     sync.Mutex
 	apiKeysMu      sync.Mutex
@@ -223,6 +232,7 @@ type App struct {
 	familyClosed  bool
 	familyPending map[string]bool
 	db            *sql.DB
+	sqliteMonitor *store.SQLiteMonitor
 	// databaseURL is the cluster database, placed in join tokens
 	// (cluster_settings.go); empty on a standalone server.
 	databaseURL string
@@ -244,14 +254,18 @@ type App struct {
 	// (heartbeated; see rolling.go).
 	draining atomic.Bool
 
-	tmdb              *tmdb.Client
-	tvmaze            tvmazeVerification
-	libraries         *libraries.Service
-	manualFileBrowser manualFileBrowser
-	libProfiles       *libraryProfiles
-	catalog           *catalog.Catalog
-	catalogJobs       context.Context
-	metadataSources   *core.MetadataSources
+	tmdb                 *tmdb.Client
+	tvmaze               tvmazeVerification
+	libraries            *libraries.Service
+	localMedia           *localmedia.Service
+	localFilesRunner     *localmedia.Runner
+	localRootMu          sync.Mutex
+	arrFileMigrationDone atomic.Bool
+	manualFileBrowser    manualFileBrowser
+	libProfiles          *libraryProfiles
+	catalog              *catalog.Catalog
+	catalogJobs          context.Context
+	metadataSources      *core.MetadataSources
 
 	catalogStatusSnapshot atomic.Pointer[catalog.Stats]
 	// titleRefresh serves app "Refresh metadata" requests (title_refresh.go).
@@ -270,12 +284,14 @@ type App struct {
 	simklDevice         *simkl.DeviceManager
 	mdblistTokens       *mdblist.TokenStore
 	llm                 *llm.Service
+	llmHealth           llm.HealthTracker
 	recommend           *recommend.Recommender
 	personalize         *personalize.Engine
 	subtitles           *subtitles.Service
 	lang                *langfeat.Service
 	fetcher             *usenet.Fetcher
 	cache               *segcache.Cache
+	memoryCache         *ramcache.Cache
 	mediaFiles          *blobcache.Cache
 	cacheConfig         atomic.Pointer[config.Cache]
 	engine              *stream.Engine
@@ -309,6 +325,7 @@ type App struct {
 	plexMeta            *plexmeta.Service
 	plexWatch           *plexwatch.Service
 	plexServers         *plexwatch.Servers
+	mediaServers        *mediaservers.Service
 	users               *auth.Service
 	sessionEvents       *sessions.EventBus
 	sessionCoordination *sessions.Coordination
@@ -327,6 +344,7 @@ type App struct {
 	hostResources     *hoststat.Resources
 	notifications     *notify.Service
 	livetv            *livetv.Service
+	liveDVRLibrary    *dvrLibrary
 	calendar          *calendar.Service
 	trackprefs        *trackprefs.Service
 	markers           *markers.Service
@@ -394,6 +412,11 @@ type App struct {
 	eventBus           *events.Bus
 	plexWebhooks       *plextv.WebhookDelivery
 	eventRegistry      *events.Registry
+	adminRolesOnce     sync.Once
+	adminRoles         *admins.Store
+	auditlogOnce       sync.Once
+	auditlog           *auditlog.Store
+	problemsRT         problemsRuntime
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
 	liveEvents         *liveevents.Hub
@@ -468,6 +491,9 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 				err = fmt.Errorf("%w: %w", errRestoreRolledBack, err)
 			}
 		}
+		if a.built != nil {
+			close(a.built)
+		}
 	}()
 	if err := config.ValidateOperatorPolicy(); err != nil {
 		return nil, startFail(startup.FailConfig, err)
@@ -522,6 +548,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		}
 	}
 	config.SetDebridKindAllowedFunc(a.cfg.OperatorPolicy().AllowsDebridKind)
+	a.startTelemetry(ctx)
 	// Subscribe independently of playback/source wiring: specialist roles also
 	// serve the console. Keep a startup --log-level override until an edit.
 	if a.opts.LogLevel != nil {
@@ -621,6 +648,11 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	a.closers = append(a.closers, func() { a.db.Close() })
 	a.audiobookLocal = audiobooktts.NewLocal(opts.DataDir)
 	a.closers = append(a.closers, a.audiobookLocal.Close)
+	if dialect == store.SQLite {
+		monitor, stop := store.MonitorSQLite(filepath.Join(opts.DataDir, "ether.db"))
+		a.sqliteMonitor = monitor
+		a.closers = append(a.closers, stop)
+	}
 	a.closers = append(a.closers, identity.TrackBackgroundWrites(a.db))
 	// The rest of construction writes through the gate in startup steps
 	// (restored-dump import, credential sealing, seeding). Hold the gate
@@ -663,6 +695,17 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}, CompilePluginPolicy: func(ctx context.Context, id core.LibraryID, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 			return nil, fmt.Errorf("plugin items unavailable")
+		}
+		lib, err := a.libraries.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if lib.Source == core.LibraryCollection && lib.IsPluginBacked() {
+			kind, err := a.pluginsRT.pluginitems.GetKind(ctx, lib.PluginID, lib.KindKey)
+			if err != nil {
+				return nil, err
+			}
+			id = kind.LibraryID
 		}
 		return a.pluginsRT.pluginitems.CompilePolicy(ctx, id, specs, fallback)
 	}}); err != nil {
@@ -709,6 +752,11 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	for _, problem := range append(admin.ValidateConfig(cfg), validatePlaybackConfig(cfg)...) {
 		a.log.Warn("saved configuration needs attention", "field", problem.Field, "reason", problem.Message)
 	}
+	if a.deployment == nil || cfg.Server.NodeRoles.FullServer() || cfg.Server.NodeRoles.Has(config.RoleSource) || cfg.Server.NodeRoles.Has(config.RoleTranscode) {
+		a.memoryCache = ramcache.New()
+		a.memoryCache.SetBudget(cfg.Cache.MemoryBytes)
+		a.closers = append(a.closers, a.memoryCache.Close)
+	}
 	if a.deployment != nil && !cfg.Server.NodeRoles.FullServer() {
 		if cfg.Server.NodeRoles.Has(config.RoleServer) {
 			if err := a.buildServerRole(ctx, cfg); err != nil {
@@ -752,9 +800,6 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if err := a.build(ctx, cfg); err != nil {
 		a.Close()
 		return nil, err
-	}
-	if a.built != nil {
-		close(a.built)
 	}
 	phase("service construction")
 	a.connectClusterHooks()
@@ -824,6 +869,7 @@ func (a *App) applyConfig(c config.Config) {
 	c.Cache = c.EffectiveCache()
 	a.applyOutbound(c)
 	a.tmdb.UpdateConfig(c.Catalog)
+	a.llmHealth.SetConfig(c.LLM)
 	a.llm.UpdateConfig(c.LLM)
 	a.fetcher.UpdateConfig(c.Usenet)
 	a.sites.ApplyConfig(c)
@@ -905,6 +951,11 @@ func (a *App) Config() *config.Store { return a.cfg }
 
 // Run serves until ctx is cancelled.
 func (a *App) Run(ctx context.Context) error {
+	ctx, done, admitted := a.background.Enter(ctx)
+	if !admitted {
+		return context.Canceled
+	}
+	defer done()
 	runStart := time.Now()
 	ctx = store.WithWorkProgress(ctx, a.upgradeProgress)
 	if a.deployment != nil && !a.cfg.Get().Server.NodeRoles.FullServer() {
@@ -1019,6 +1070,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.catalog.FinishStartup(ctx) })
 	background.start(func() { a.playback.FinishStartup(ctx) })
 	background.start(func() { a.importLegacyMediaFiles(ctx) })
+	background.start(func() { a.startLocalFiles(ctx) })
 
 	background.start(func() { a.runNodeControl(ctx) })
 	background.start(func() { a.refreshHomeNetworks(ctx) })
@@ -1043,6 +1095,13 @@ func (a *App) Run(ctx context.Context) error {
 	if a.plexWatch != nil {
 		background.start(func() { a.plexWatch.Run(ctx) })
 		background.start(func() { a.cluster.RunAsLeader(ctx, "plex watch imports", a.plexWatch.RunImports) })
+	}
+	if a.mediaServers != nil {
+		background.start(func() { a.mediaServers.Poll(ctx) })
+		background.start(func() { a.cluster.RunAsLeader(ctx, "media server sync", a.mediaServers.Run) })
+		background.start(func() {
+			a.cluster.RunAsLeader(ctx, "media server index", func(ctx context.Context) { a.mediaServers.RunIndex(ctx, a.plexStepAsideHeld) })
+		})
 	}
 	if a.plexServers != nil {
 		background.start(func() { a.cluster.RunAsLeader(ctx, "plex media server sync", a.plexServers.Run) })
@@ -1133,8 +1192,12 @@ func (a *App) Run(ctx context.Context) error {
 			if err := probe(ctx); err != nil {
 				return err
 			}
-			if err := a.notifications.Heartbeat(ctx); err != nil && ctx.Err() == nil {
+			err := a.notifications.Heartbeat(ctx)
+			if err != nil && ctx.Err() == nil {
 				a.log.Warn("external uptime heartbeat failed")
+			}
+			if ctx.Err() == nil {
+				a.observeHeartbeat(ctx, err)
 			}
 			return nil
 		}
@@ -1151,7 +1214,7 @@ func (a *App) Run(ctx context.Context) error {
 	case <-ctx.Done():
 	case err := <-front.errc:
 		if !errors.Is(err, http.ErrServerClosed) {
-			return err
+			runErr = err
 		}
 	case runErr = <-watchdogErr:
 	case runErr = <-a.privateErrors():
@@ -1251,6 +1314,9 @@ func (a *App) housekeeping(ctx context.Context) {
 			_ = a.users.FlushSeen(context.Background())
 			return
 		case <-receiptTimer.C:
+			if a.pluginsRT != nil && a.pluginsRT.librarySchedules != nil {
+				a.pluginsRT.librarySchedules.check()
+			}
 			err := receiptSweep.pass(ctx, a.cluster.IsLeader(), time.Now, func(ctx context.Context, now time.Time, shard int64) error {
 				_, err := experience.PruneReceiptShard(ctx, a.db, now, shard)
 				return err
@@ -1284,7 +1350,7 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
-		a.background.close()
+		a.background.Close()
 		if a.streamRT != nil {
 			a.streamRT.closeDashboard()
 		}
@@ -1347,4 +1413,31 @@ func hasPlaybackSource(cfg config.Config) bool {
 		}
 	}
 	return false
+}
+
+// startTelemetry turns on OpenTelemetry export when the Telemetry settings
+// (or ETHER_OTEL, which locks them) enable it. It reads the settings once:
+// a change in the console takes effect after a restart. Closers run in
+// reverse order of registration (see Close), and this one is registered
+// before every component that may emit spans, so it runs after they close.
+func (a *App) startTelemetry(ctx context.Context) {
+	cfg := a.cfg.Read().Telemetry
+	shutdown, err := telemetry.Init(ctx, a.log, a.opts.Version, telemetry.Settings{Enabled: cfg.Enabled, Endpoint: cfg.Endpoint})
+	if err != nil {
+		a.log.Warn("telemetry disabled: init failed", "error", err)
+		return
+	}
+	if !telemetry.Enabled() {
+		return
+	}
+	// Outermost, so records logged under a span carry trace_id and span_id.
+	a.log = slog.New(telemetry.WrapHandler(a.log.Handler()))
+	slog.SetDefault(a.log)
+	a.closers = append(a.closers, func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdown(sctx); err != nil {
+			a.log.Warn("telemetry shutdown", "error", err)
+		}
+	})
 }

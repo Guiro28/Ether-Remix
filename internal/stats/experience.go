@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"net/http"
 	"sort"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
@@ -56,7 +58,7 @@ func measure(p *core.PlaySession, release string) playMeasure {
 		q.bufferEvents, q.bufferMS = e.BufferEvents, e.Buffering.Milliseconds()
 	}
 	if len(release) > maxReleaseName {
-		release = release[:maxReleaseName]
+		release = textclip.Bytes(release, maxReleaseName)
 	}
 	q.release = release
 	q.sourceKbps = p.Info.BitrateKbps
@@ -531,7 +533,9 @@ func (s *Service) ExperienceForViewer(ctx context.Context, user int64, days int)
 		return out, err
 	}
 	out.Metrics = metrics(plays)
-	recent, err := s.experienceRowsFilter(ctx, `user_id=?`, realPlay, 20, user)
+	// Include terminal admissions while leaving background observations in diagnostics.
+	recent, err := s.experienceRowsFilter(ctx, `user_id=?`,
+		`(`+realPlay+` OR (start_failed=1 AND (attempt_ms IS NULL OR id LIKE '`+refusalRowPrefix+`%')))`, 20, user)
 	if err != nil {
 		return out, err
 	}
@@ -701,13 +705,15 @@ func (s *Service) PlayByID(ctx context.Context, id string) (map[string]any, erro
 	var sourceKbps, uhd, hdr int
 	var release string
 	var chapterCount *int
-	err = s.db.QueryRowContext(ctx, `SELECT source_kbps,uhd,hdr,release_name,chapter_count FROM stats_plays WHERE id=?`, rowID).Scan(&sourceKbps, &uhd, &hdr, &release, &chapterCount)
+	var releaseID string
+	err = s.db.QueryRowContext(ctx, `SELECT source_kbps,uhd,hdr,release_name,chapter_count,release_id FROM stats_plays WHERE id=?`, rowID).Scan(&sourceKbps, &uhd, &hdr, &release, &chapterCount, &releaseID)
 	if err != nil {
 		return nil, err
 	}
 	out["id"] = id
 	out["sourceKbps"], out["uhd"], out["hdr"], out["releaseName"] = sourceKbps, uhd != 0, hdr != 0, release
 	out["chapterCount"] = chapterCount
+	out["releaseId"] = releaseID
 	out["ttffMs"] = exp[0].StartMS
 	out["avgBitrateKbps"] = float64(0)
 	var ipStr string
@@ -728,11 +734,18 @@ func liveRelease(p *core.PlaySession) string {
 	if p == nil || p.Resolution == nil {
 		return ""
 	}
-	r := p.Resolution.Release.Name
+	r := frontend.PlayingReleaseName(p)
 	if len(r) > maxReleaseName {
 		r = r[:maxReleaseName]
 	}
 	return r
+}
+
+func liveOrigin(p *core.PlaySession) string {
+	if p.Resolution != nil && p.LiveChannel == nil {
+		return frontend.PlayingSourceOrigin(p)
+	}
+	return p.Origin
 }
 
 func (s *Service) localityReason(ip string, remote bool) string {
@@ -822,10 +835,11 @@ func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewi
 		"failed":         false,
 		"reasonKind":     q.reasonKind,
 		"reasonDetail":   q.reasonDetail,
-		"origin":         live.Origin,
+		"origin":         liveOrigin(live),
 		"sourceIndexer":  live.SourceIndexer,
 		"release":        rel,
 		"releaseName":    rel,
+		"releaseId":      live.SourceReleaseID(),
 		"remote":         live.Client.Remote,
 		"sourceKbps":     q.sourceKbps,
 		"chapterCount":   live.ProbedChapterCount(),
@@ -906,12 +920,14 @@ func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv
 	if live.QualityFallback != "" {
 		out["qualityFallback"] = live.QualityFallback
 	}
-	if live.Origin != "" {
-		out["origin"] = live.Origin
-		out["sourceIndexer"] = live.SourceIndexer
-	}
-	if rel := liveRelease(live); rel != "" {
+	out["sourceIndexer"] = live.SourceIndexer
+	if live.Resolution != nil {
+		rel := liveRelease(live)
 		out["release"], out["releaseName"] = rel, rel
+		out["releaseId"] = live.SourceReleaseID()
+	}
+	if origin := liveOrigin(live); origin != "" || live.Resolution != nil {
+		out["origin"] = origin
 	}
 	ipStr, _ := out["ip"].(string)
 	if live.Client.ClientIP != "" {

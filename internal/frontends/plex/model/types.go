@@ -298,19 +298,20 @@ type Metadata struct {
 	UltraBlurList []UltraBlurColors `plex:"UltraBlurColors"`
 	// GuidLead is Guid as list items (related hubs) carry it: before the
 	// tags, where detail pages put it after Country.
-	GuidLead   []GUID      `plex:"Guid"`
-	Genre      []Tag       `plex:"Genre"`
-	Country    []Tag       `plex:"Country"`
-	Guid       []GUID      `plex:"Guid"`
-	Rating_    []RatingTag `plex:"Rating"`
-	Collection []Tag       `plex:"Collection"`
-	Director   []Tag       `plex:"Director"`
-	Writer     []Tag       `plex:"Writer"`
-	Role       []Tag       `plex:"Role"`
-	Producer   []Tag       `plex:"Producer"`
-	Label      []Tag       `plex:"Label"`
-	Similar    []Tag       `plex:"Similar"`
-	Studio_    []Tag       `plex:"Studio"`
+	GuidLead   []GUID          `plex:"Guid"`
+	Genre      []Tag           `plex:"Genre"`
+	Country    []Tag           `plex:"Country"`
+	Guid       []GUID          `plex:"Guid"`
+	Rating_    []RatingTag     `plex:"Rating"`
+	Collection []Tag           `plex:"Collection"`
+	Director   []Tag           `plex:"Director"`
+	Writer     []Tag           `plex:"Writer"`
+	Role       []Tag           `plex:"Role"`
+	Producer   []Tag           `plex:"Producer"`
+	Label      []Tag           `plex:"Label"`
+	Similar    []Tag           `plex:"Similar"`
+	Studio_    []Tag           `plex:"Studio"`
+	Fields     []MetadataField `plex:"Field"`
 
 	TopUsers         []HistoryUser  `plex:"User"`
 	User             *SessionUser   `plex:"User,object"`
@@ -327,6 +328,8 @@ type Metadata struct {
 	OnDeck *OnDeck `plex:"OnDeck,object"`
 	// Children inside a detail response (includeChildren=1).
 	Children *Children `plex:"Children,object"`
+	// PSE-HOOK: titres populaires de la musique — voir docs/pse/FORK.fr.md
+	PopularLeaves *PopularLeaves `plex:"PopularLeaves,object"`
 }
 
 // SetElement overrides the XML element name.
@@ -361,6 +364,13 @@ type OnDeck struct {
 }
 
 type Children struct {
+	Size     int        `plex:"size"`
+	Metadata []Metadata `plex:"Metadata"`
+}
+
+// PSE-HOOK: modèle des titres populaires de la musique — voir docs/pse/FORK.fr.md
+type PopularLeaves struct {
+	Key      string     `plex:"key"`
 	Size     int        `plex:"size"`
 	Metadata []Metadata `plex:"Metadata"`
 }
@@ -541,9 +551,10 @@ type Stream struct {
 
 // Hub is a row of items.
 type Hub struct {
-	Meta           *Meta `plex:"Meta,object"`
-	RankedTop10    bool  `plex:"-"`
-	PreviewOnFocus bool  `plex:"-"`
+	Meta             *Meta `plex:"Meta,object"`
+	RankedTop10      bool  `plex:"-"`
+	HideEpisodeCount bool  `plex:"-"`
+	PreviewOnFocus   bool  `plex:"-"`
 	// Layout is the page row's look (core RowLook style: standard, hero,
 	// wide, tiles, tracks; "" = the app's default).
 	Layout string `plex:"-"`
@@ -629,6 +640,11 @@ type Field struct {
 	Title   string `plex:"title"`
 	Type    string `plex:"type"`
 	SubType string `plex:"subType,omitempty"`
+}
+
+type MetadataField struct {
+	Name   string `plex:"name"`
+	Locked bool   `plex:"locked"`
 }
 
 type FieldType struct {

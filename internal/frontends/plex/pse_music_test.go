@@ -152,3 +152,47 @@ func TestPSEMusicInMediaProviders(t *testing.T) {
 		t.Fatalf("types sans musique = %v", p["types"])
 	}
 }
+
+type plexampLevelsFake struct{ pseFakeMusic }
+
+func (*plexampLevelsFake) ServePlex(w http.ResponseWriter, r *http.Request, _ int64, p frontend.PSEMusicPlex) bool {
+	if r.URL.Path != "/library/streams/52000000000000042/levels" || !p.JSON {
+		return false
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return true
+}
+
+func TestPlexampLevelsRoute(t *testing.T) {
+	frontend.SetPSEMusic(&plexampLevelsFake{})
+	t.Cleanup(func() { frontend.SetPSEMusic(nil) })
+	f := newFixture()
+	defer f.srv.Close()
+	for path, want := range map[string]int{"/library/streams/52000000000000042/levels?subsample=3": 204, "/library/streams/42/levels": 404} {
+		if got := f.get(t, path, jsonAccept...).Code; got != want {
+			t.Errorf("%s: %d, want %d", path, got, want)
+		}
+	}
+}
+
+type plexPopularFake struct{ pseFakeMusic }
+
+const plexPopularPath = "/library/metadata/50000000000000042/popular"
+
+func (*plexPopularFake) ServePlex(w http.ResponseWriter, r *http.Request, _ int64, _ frontend.PSEMusicPlex) bool {
+	if r.URL.Path != plexPopularPath {
+		return false
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return true
+}
+
+func TestPSEMusicPopularRoute(t *testing.T) {
+	frontend.SetPSEMusic(&plexPopularFake{})
+	t.Cleanup(func() { frontend.SetPSEMusic(nil) })
+	f := newFixture()
+	defer f.srv.Close()
+	if got := f.get(t, plexPopularPath, jsonAccept...).Code; got != http.StatusNoContent {
+		t.Fatalf("route musicale : %d", got)
+	}
+}

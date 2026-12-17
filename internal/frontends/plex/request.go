@@ -10,12 +10,14 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 // Request is the parsed Plex request context: every X-Plex-* header (or its
 // query-string equivalent), paging, the output format and the remote address.
 type Request struct {
+	RowLocale       string
 	Token           string
 	ClientID        string // X-Plex-Client-Identifier
 	Product         string // X-Plex-Product
@@ -28,6 +30,7 @@ type Request struct {
 	Vendor          string // X-Plex-Device-Vendor
 	Language        string // X-Plex-Language
 
+	MixedNextUp  bool
 	Features     string // X-Plex-Features
 	ProfileName  string // X-Plex-Client-Profile-Name
 	ProfileExtra string // X-Plex-Client-Profile-Extra
@@ -45,10 +48,11 @@ type Request struct {
 	Format model.Format
 	// excludeMedia: the response leaves Media out (excludeElements=Media),
 	// so listing rows skip building it.
-	excludeMedia bool
-	RemoteIP     netip.Addr
-	Remote       bool // not on a private/loopback network
-	Secure       bool // TLS directly or https via a trusted proxy
+	excludeMedia               bool
+	hideUnwatchedEpisodeCounts bool
+	RemoteIP                   netip.Addr
+	Remote                     bool // not on a private/loopback network
+	Secure                     bool // TLS directly or https via a trusted proxy
 
 	User *frontend.User
 
@@ -62,6 +66,7 @@ type Request struct {
 	// VersionSlots for that title reads concrete search/probe state instead of
 	// falling back to cold placeholders.
 	playIntentVersionKey frontend.RatingKey
+	queueSourceFailed    bool // pre-roll preparation already found a source failure
 
 	// Capability is set when authentication used a stream grant or other
 	// session-scoped credential, not a user token. Only transcode
@@ -174,7 +179,9 @@ func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Reque
 		Model:           plexParam(r, "X-Plex-Model"),
 		Vendor:          plexParam(r, "X-Plex-Device-Vendor"),
 		Language:        requestLanguage(r),
+		RowLocale:       rowtext.Locale(plexParam(r, "X-Plex-Language"), plexParam(r, "X-Plex-Accept-Language"), r.Header.Get("Accept-Language")),
 
+		MixedNextUp:  frontend.MixedNextUp(r),
 		Features:     plexParam(r, "X-Plex-Features"),
 		ProfileExtra: plexParam(r, "X-Plex-Client-Profile-Extra"),
 		ProfileName:  profileParam(r, "X-Plex-Client-Profile-Name"),
@@ -205,6 +212,12 @@ func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Reque
 		}
 	}
 	pr.Platform = profileParam(r, "X-Plex-Platform")
+	if pr.Platform == "" && !strings.HasPrefix(strings.ToLower(r.UserAgent()), "mozilla/") {
+		switch platform := nativePlatform(r.UserAgent()); platform {
+		case "iOS", "iPadOS", "tvOS", "macOS":
+			pr.Platform = platform
+		}
+	}
 	pr.Device = profileParam(r, "X-Plex-Device")
 	pr.excludeMedia = excludesListMedia(r)
 	pr.Format = model.XML

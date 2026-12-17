@@ -56,11 +56,17 @@ jobs:
 
 
   go:
-    name: Go
+    name: Go (${{ matrix.lot }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # Lots en parallèle. internal/app est de loin le paquet le plus long : ses tests
+    # sont coupés en deux (un sur deux avec -run, tout le reste avec -skip).
+    strategy:
+      fail-fast: false
+      matrix:
+        lot: [controles, app-1, app-2, autres]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,28 +75,57 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Installer FFmpeg pour les tests de lecture et d’encodage
+        if: matrix.lot != 'controles'
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Tests de la synchronisation
+        if: matrix.lot == 'controles'
         run: python3 -m unittest discover -s .github/pse -p 'test_*.py'
       - name: Tests de la politique de fusion
+        if: matrix.lot == 'controles'
         run: node --test .github/pse/test_automerge.cjs
       - name: gofmt
+        if: matrix.lot == 'controles'
         run: |
           out=$(gofmt -l cmd internal sdk 2>/dev/null || true)
           test -z "$out" || { echo "$out"; echo "::error::fichiers non formatés"; exit 1; }
       - name: Build (CGO_ENABLED=0)
+        if: matrix.lot == 'controles'
         env:
           CGO_ENABLED: "0"
         run: go build ./...
       - name: Vet
+        if: matrix.lot == 'controles'
         run: go vet ./...
       - name: Tests des ajouts du fork et des paquets qu'ils touchent
+        if: matrix.lot != 'controles'
+        env:
+          LOT: ${{ matrix.lot }}
         run: |
           pkgs="$(go list ./internal/pse/... 2>/dev/null || true)"
           pkgs="$pkgs $(cat .github/pse/test-packages 2>/dev/null | grep -v '^#' || true)"
           # shellcheck disable=SC2086 # intentional package-list splitting
+          # shellcheck disable=SC2086 # one argument per package
+          pkgs="$(go list $pkgs)"
+          app="$(go list ./internal/app)"
+          select=()
+          if [ "$LOT" = autres ]; then
+            pkgs="$(echo "$pkgs" | grep -vFx "$app" || true)"
+          else
+            pkgs="$(echo "$pkgs" | grep -Fx "$app" || true)"
+            half="$(grep -hoE '^func Test[A-Za-z0-9_]*\(' internal/app/*_test.go | sed -E 's/^func //; s/\($//' | grep -vx TestMain | LC_ALL=C sort -u | awk 'NR % 2' | paste -sd'|')"
+            test -n "$half"
+            if [ "$LOT" = app-1 ]; then select=(-run "^($half)\$"); else select=(-skip "^($half)\$"); fi
+          fi
           if [ -n "$(echo $pkgs | tr -d ' ')" ]; then
             # shellcheck disable=SC2086 # one argument per package
-            go test -count=1 -timeout 25m $pkgs
+            go test -count=1 -timeout 25m "${select[@]}" $pkgs
           else
             echo "Aucun paquet du fork à tester."
           fi
@@ -108,7 +143,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm

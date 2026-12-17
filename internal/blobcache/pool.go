@@ -293,20 +293,28 @@ func (n *Namespace) lease(kind, id string, exclusive bool) (*os.File, error) {
 // ErrFileInUse indicates an active reader or writer protects the requested entry.
 var ErrFileInUse = errors.New("cache file in use")
 
+// ErrFileRetained indicates durable data that cannot be cleared as cache.
+var ErrFileRetained = errors.New("cache file retained")
+
 func (n *Namespace) remoteBusy(kind, id string) bool {
+	busy, err := n.remoteLeaseBusy(kind, id)
+	return busy || err != nil
+}
+
+func (n *Namespace) remoteLeaseBusy(kind, id string) (bool, error) {
 	if !n.cache.options.Shared {
-		return false
+		return false, nil
 	}
 	f, err := os.OpenFile(n.leasePath(kind, id), os.O_RDWR, 0)
 	if os.IsNotExist(err) {
-		return false
+		return false, nil
 	}
 	if err != nil {
-		return true
+		return false, err
 	}
 	defer f.Close()
-	idle, _ := tryFileLock(f, true)
-	return !idle
+	idle, err := tryFileLock(f, true)
+	return !idle, err
 }
 
 func (n *Namespace) refreshPartials() error {
@@ -481,6 +489,10 @@ func (c *Cache) EvictFile(key string, ref Ref) (int64, error) {
 	}
 	n := c.Namespace(key, Quota{})
 	n.mu.Lock()
+	if entry := n.blobs[h]; entry != nil && entry.Retained {
+		n.mu.Unlock()
+		return 0, ErrFileRetained
+	}
 	v, err := n.removeFileLocked(h)
 	n.mu.Unlock()
 	if err != nil {
@@ -764,7 +776,7 @@ func (n *Namespace) AddAliases(ref Ref, keys []string, displayName ...string) er
 	return n.saveIndex()
 }
 
-func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, size int64, expected, mime string, retained bool) (Ref, error) {
+func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, size int64, expected, mime string, retained bool, verify func(Stat) error) (Ref, error) {
 	var id [16]byte
 	rand.Read(id[:])
 	p, err := n.OpenPartial(ctx, fmt.Sprintf("put-%x", id))
@@ -795,6 +807,11 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 	}
 	if expected != "" && !strings.EqualFold(strings.TrimSpace(expected), stat.SHA256) {
 		return "", errors.New("blobcache: sha256 mismatch")
+	}
+	if verify != nil {
+		if err := verify(stat); err != nil {
+			return "", err
+		}
 	}
 	result, err := p.commit(ctx, key, mime, &stat, retained)
 	if err == nil && n.cache.debugOn(ctx) {

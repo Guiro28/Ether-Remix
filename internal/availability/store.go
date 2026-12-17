@@ -202,6 +202,7 @@ CREATE INDEX availability_title ON availability_releases(rating_key,verified_at)
 CREATE TABLE availability_budget(day TEXT NOT NULL, resource TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day,resource));
 `)
 }
+
 func (s *Service) spend(ctx context.Context, kind string, n, limit int64) error {
 	if n <= 0 {
 		return nil
@@ -229,6 +230,9 @@ func (s *Service) spend(ctx context.Context, kind string, n, limit int64) error 
 	}
 	return nil
 }
+
+// remember records an observed release candidate without opening
+// availability_gate. Only verified playable evidence opens the gate.
 func (s *Service) remember(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) error {
 	defer s.clearVisibility()
 	if r.Info.Title == "" && r.Name != "" {
@@ -248,7 +252,6 @@ func (s *Service) remember(ctx context.Context, f core.ReleaseFeed, t core.Title
  generation=excluded.generation`, r.ID, t.Key, f.ID, f.Generation, raw, t.Title, r.Name, r.Protocol, now, now, t.Popularity, policy, releasePolicyDigest(r))
 	if err == nil {
 		s.publishConsoleEvidence(ctx, t.Key, r, f.ID, policy, -1)
-		_ = s.maybeOpenGateFromRelease(ctx, f, t, r, s.now(), false)
 	}
 	return err
 }
@@ -366,6 +369,7 @@ func (s *Service) prune(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM availability_budget WHERE day<?`, budgetCutoff)
 	return err
 }
+
 func benign(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrBudgetExhausted)
 }
@@ -395,6 +399,7 @@ func (s *Service) markPolled(ctx context.Context, f core.ReleaseFeed) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE availability_feeds SET polled_at=? WHERE source_id=? AND generation=?`, s.now().Unix(), f.ID, f.Generation)
 	return err
 }
+
 func safeReason(err error) string {
 	switch {
 	case errors.Is(err, core.ErrBudgetExhausted):

@@ -138,3 +138,32 @@ func (i *instance) pseCatalog(w http.ResponseWriter, r *http.Request, credential
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body.Bytes())
 }
+
+// Combine native and Remix catalogues for this viewer only.
+func (i *instance) manifestCatalogs(r *http.Request, viewer *frontend.Viewer, credential string, views []frontend.View) []any {
+	types := map[string]bool{}
+	catalogs := []any{}
+	for _, view := range views {
+		types[stremioLibraryType(view)] = true
+	}
+	for _, typ := range []string{"movie", "series"} {
+		if !types[typ] {
+			continue
+		}
+		alias, name := "ether-movies", "Ether Movies"
+		if typ == "series" {
+			alias, name = "ether-series", "Ether Series"
+		}
+		catalogs = append(catalogs, map[string]any{"type": typ, "id": alias, "name": name, "extra": []any{map[string]any{"name": "search"}, map[string]any{"name": "skip"}, map[string]any{"name": "genre"}}})
+		for _, row := range []struct{ id, name string }{{"continue", "Continue Watching"}, {"recent", "Recently Released"}, {"recommendations", "Recommendations"}} {
+			catalogs = append(catalogs, map[string]any{"type": typ, "id": "ether-" + row.id, "name": row.name, "extra": []any{map[string]any{"name": "skip"}}})
+		}
+	}
+	// One catalog per published library whose presentation is a valid
+	// Stremio type (spec §6.4). The library's catalog id is ether-lib-<id>;
+	// plugin items are addressed as pk: ItemRefs.
+	catalogs = append(catalogs, libraryCatalogs(views)...)
+	catalogs = append(catalogs, i.collectionCatalogs(r, viewer, deviceFor(credential))...)
+	catalogs = append(catalogs, i.pseThemeCatalogs(r, viewer)...) // PSE-HOOK: catalogues des bibliothèques Remix — voir docs/pse/FORK.fr.md
+	return catalogs
+}

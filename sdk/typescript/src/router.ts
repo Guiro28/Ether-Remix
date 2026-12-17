@@ -25,6 +25,26 @@ import type {
   MaybePromise,
   MetaRequest,
   MetaResponse,
+  MetadataEpisodeOrdersRequest,
+  MetadataEpisodeOrdersResponse,
+  MetadataEpisodesRequest,
+  MetadataEpisodesResponse,
+  MetadataFindRequest,
+  MetadataFindResponse,
+  MetadataImagesRequest,
+  MetadataImagesResponse,
+  MetadataListsRequest,
+  MetadataListsResponse,
+  MetadataLookupRequest,
+  MetadataLookupResponse,
+  MetadataPersonRequest,
+  MetadataPersonResponse,
+  MetadataResolveRequest,
+  MetadataResolveResponse,
+  MetadataSearchRequest,
+  MetadataSearchResponse,
+  MetadataSeasonsRequest,
+  MetadataSeasonsResponse,
   NotifyRequest,
   NotifyResponse,
   OpenStreamRequest,
@@ -33,6 +53,7 @@ import type {
   ReleaseFilesResponse,
   FileCoverageRequest,
   FileCoverageResponse,
+  SearchPurpose,
   SourceSearchRequest,
   SourceSearchResponse,
   RankKeyFn,
@@ -65,6 +86,8 @@ import {
   createRemoteHostClient,
   HEADER_IDEMPOTENCY_KEY,
   HEADER_VIEWER_TOKEN,
+  HEADER_PAIRING_TOKEN,
+  HEADER_RESOLVE_TOKEN,
   isHostedRuntime,
   type EtherHost,
   type RemoteHostOptions,
@@ -95,6 +118,8 @@ export interface PluginContext<S = Record<string, unknown>> {
   readonly locale: string;
   readonly pickToken?: string;
   readonly requestId?: string;
+  readonly hostApiVersion?: number;
+  readonly searchPurpose?: SearchPurpose;
   readonly headers: Record<string, string | string[]>;
   readonly query: Record<string, string>;
   readonly ether: EtherHost;
@@ -105,6 +130,16 @@ export interface PluginContext<S = Record<string, unknown>> {
 export interface PluginRoutes<S = Record<string, unknown>> {
   catalog?: (req: CatalogRequest, ctx: PluginContext<S>) => MaybePromise<CatalogResponse>;
   meta?: (req: MetaRequest, ctx: PluginContext<S>) => MaybePromise<MetaResponse>;
+  metadataResolve?: (req: MetadataResolveRequest, ctx: PluginContext<S>) => MaybePromise<MetadataResolveResponse>;
+  metadataLookup?: (req: MetadataLookupRequest, ctx: PluginContext<S>) => MaybePromise<MetadataLookupResponse>;
+  metadataFind?: (req: MetadataFindRequest, ctx: PluginContext<S>) => MaybePromise<MetadataFindResponse>;
+  metadataSearch?: (req: MetadataSearchRequest, ctx: PluginContext<S>) => MaybePromise<MetadataSearchResponse>;
+  metadataSeasons?: (req: MetadataSeasonsRequest, ctx: PluginContext<S>) => MaybePromise<MetadataSeasonsResponse>;
+  metadataEpisodes?: (req: MetadataEpisodesRequest, ctx: PluginContext<S>) => MaybePromise<MetadataEpisodesResponse>;
+  metadataEpisodeOrders?: (req: MetadataEpisodeOrdersRequest, ctx: PluginContext<S>) => MaybePromise<MetadataEpisodeOrdersResponse>;
+  metadataImages?: (req: MetadataImagesRequest, ctx: PluginContext<S>) => MaybePromise<MetadataImagesResponse>;
+  metadataPerson?: (req: MetadataPersonRequest, ctx: PluginContext<S>) => MaybePromise<MetadataPersonResponse>;
+  metadataLists?: (req: MetadataListsRequest, ctx: PluginContext<S>) => MaybePromise<MetadataListsResponse>;
   stream?: (req: StreamRequest, ctx: PluginContext<S>) => MaybePromise<StreamResponse>;
   openStream?: (req: OpenStreamRequest, ctx: PluginContext<S>) => MaybePromise<OpenStreamResponse>;
   fileCoverage?: (req: FileCoverageRequest, ctx: PluginContext<S>) => MaybePromise<FileCoverageResponse>;
@@ -415,14 +450,19 @@ export function plugin<S = Record<string, unknown>>(
     const pickToken = getHeader(req.headers, "X-Ether-Pick");
     const requestId = getHeader(req.headers, "X-Ether-Request-ID");
     const viewerToken = getHeader(req.headers, HEADER_VIEWER_TOKEN);
+    const pairingToken = getHeader(req.headers, HEADER_PAIRING_TOKEN);
+    const resolveToken = getHeader(req.headers, HEADER_RESOLVE_TOKEN);
     const hostClient =
       def.host ??
       (isHostedRuntime()
         ? createHostedClient()
         : createRemoteHostClient(
-            viewerToken
-              ? { ...(def.remoteHostOptions ?? {}), viewerToken }
-              : def.remoteHostOptions,
+            {
+              ...def.remoteHostOptions,
+              ...(viewerToken ? { viewerToken } : {}),
+              ...(pairingToken ? { pairingToken } : {}),
+              ...(resolveToken ? { resolveToken } : {}),
+            },
           ));
     const makeContext = (settings: S): PluginContext<S> => ({
       manifest,
@@ -430,12 +470,15 @@ export function plugin<S = Record<string, unknown>>(
       locale,
       pickToken,
       requestId,
+      hostApiVersion: req.hostApiVersion,
+      searchPurpose: req.searchPurpose,
       headers: req.headers ?? {},
       query,
       ether: hostClient,
       i18n,
       t: (key, params) => i18n.t(key, params, locale),
     });
+    if (pairingToken) return makeContext({} as S);
     if (!hostClient.settings || req.path === "/ether/configure") return makeContext(currentSettings);
     const fallback = () => {
       if (!settingsFailureLogged) { console.warn("plugin settings lookup failed"); settingsFailureLogged = true; }
@@ -596,6 +639,62 @@ export function plugin<S = Record<string, unknown>>(
           ctx,
         ),
       );
+    }
+
+    if (method === "POST" && path.startsWith("/ether/metadata/")) {
+      const bodyObj = parseJsonBody(req.body);
+      switch (path) {
+        case "/ether/metadata/resolve":
+          if (!routes.metadataResolve) {
+            return errorResponse(404, "not_found", "Metadata resolve handler is not registered.");
+          }
+          return mapResult(routes.metadataResolve(bodyObj as unknown as MetadataResolveRequest, ctx));
+        case "/ether/metadata/lookup":
+          if (!routes.metadataLookup) {
+            return errorResponse(404, "not_found", "Metadata lookup handler is not registered.");
+          }
+          return mapResult(routes.metadataLookup(bodyObj as unknown as MetadataLookupRequest, ctx));
+        case "/ether/metadata/find":
+          if (!routes.metadataFind) {
+            return errorResponse(404, "not_found", "Metadata find handler is not registered.");
+          }
+          return mapResult(routes.metadataFind(bodyObj as unknown as MetadataFindRequest, ctx));
+        case "/ether/metadata/search":
+          if (!routes.metadataSearch) {
+            return errorResponse(404, "not_found", "Metadata search handler is not registered.");
+          }
+          return mapResult(routes.metadataSearch(bodyObj as unknown as MetadataSearchRequest, ctx));
+        case "/ether/metadata/seasons":
+          if (!routes.metadataSeasons) {
+            return errorResponse(404, "not_found", "Metadata seasons handler is not registered.");
+          }
+          return mapResult(routes.metadataSeasons(bodyObj as unknown as MetadataSeasonsRequest, ctx));
+        case "/ether/metadata/episodes":
+          if (!routes.metadataEpisodes) {
+            return errorResponse(404, "not_found", "Metadata episodes handler is not registered.");
+          }
+          return mapResult(routes.metadataEpisodes(bodyObj as unknown as MetadataEpisodesRequest, ctx));
+        case "/ether/metadata/episode-orders":
+          if (!routes.metadataEpisodeOrders) {
+            return errorResponse(404, "not_found", "Metadata episode orders handler is not registered.");
+          }
+          return mapResult(routes.metadataEpisodeOrders(bodyObj as unknown as MetadataEpisodeOrdersRequest, ctx));
+        case "/ether/metadata/images":
+          if (!routes.metadataImages) {
+            return errorResponse(404, "not_found", "Metadata images handler is not registered.");
+          }
+          return mapResult(routes.metadataImages(bodyObj as unknown as MetadataImagesRequest, ctx));
+        case "/ether/metadata/person":
+          if (!routes.metadataPerson) {
+            return errorResponse(404, "not_found", "Metadata person handler is not registered.");
+          }
+          return mapResult(routes.metadataPerson(bodyObj as unknown as MetadataPersonRequest, ctx));
+        case "/ether/metadata/lists":
+          if (!routes.metadataLists) {
+            return errorResponse(404, "not_found", "Metadata lists handler is not registered.");
+          }
+          return mapResult(routes.metadataLists(bodyObj as unknown as MetadataListsRequest, ctx));
+      }
     }
 
     if (method === "POST" && path === "/ether/debrid/hints") {
