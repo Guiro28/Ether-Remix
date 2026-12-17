@@ -1,8 +1,9 @@
 # Contributions à Ether-Remix
 
 - Rédiger les titres, descriptions et commentaires des pull requests en français.
+- Avant chaque PR, vérifier si les changements affectent l’utilisation, la configuration, l’installation ou la migration. Pour tout changement visible, y compris un correctif mineur, mettre à jour dans la même PR le README français (`README.md`, prioritaire), sa version anglaise (`README.en.md`) et les guides concernés, puis ajouter une entrée en français dans `CHANGELOG.md` sous la date du jour, de la plus récente à la plus ancienne. Décrire le résultat pour l’utilisateur et les éventuelles actions requises.
+- Vérifier la cohérence des deux langues et la présence dans Git des fichiers liés. Préciser dans la PR les documents mis à jour ou pourquoi aucune mise à jour ne s’applique (par exemple pour la CI seule).
 - Toute PR ajoutant une fonctionnalité ou corrigeant un problème important doit, avant publication :
-  - actualiser les README français (`README.md`, prioritaire) et anglais (`README.en.md`) ainsi que les guides concernés ; décrire les fonctionnalités de façon concise ;
   - ajouter une entrée datée dans `web/src/pse/RemixUpdates.tsx`, avec un identifiant inédit et `version: "current"` pour la nouvelle note ; figer la note précédente à sa version Docker réellement publiée. Une seule note doit porter `current`. Conserver les identifiants et versions historiques afin de préserver les repères de lecture ;
   - vérifier la version affichée en bas à gauche de la console. Les images officielles injectent automatiquement `<version Ether>-remix.<numéro de build>.<tentative>` via `.github/workflows/pse-docker.yml` ; conserver cette progression et ne pas figer une version dans l’interface ;
   - conserver les deux liens vers les dépôts GitHub Ether d’origine et Ether-Remix dans le pied de menu.
