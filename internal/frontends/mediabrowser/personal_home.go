@@ -1522,10 +1522,16 @@ func (i *instance) applyHomeSectionDefaults(r *http.Request, v *frontend.Viewer,
 				delete(prefs, key)
 			}
 		}
-		prefs["homesection0"] = "latestmedia"
-		prefs["homesection1"] = "smalllibrarytiles"
-		for index := 2; index < 10; index++ {
-			prefs["homesection"+strconv.Itoa(index)] = "none"
+		// PSE-HOOK: les applis qui affichent elles-mêmes Reprendre et À suivre
+		// (leurs rangées ne sont pas dans les vues) reçoivent ces sections à
+		// la place des rangées de l'Accueil — voir docs/pse/FORK.fr.md
+		sections := append(i.designerHomeSections(r, v), "smalllibrarytiles")
+		for index := range 10 {
+			value := "none"
+			if index < len(sections) {
+				value = sections[index]
+			}
+			prefs["homesection"+strconv.Itoa(index)] = value
 		}
 		return
 	}
@@ -1573,6 +1579,34 @@ func (i *instance) applyHomeSectionDefaults(r *http.Request, v *frontend.Viewer,
 		}
 		prefs["homesection"+strconv.Itoa(index)] = value
 	}
+}
+
+// designerHomeSections orders the native sections of a saved Home for the
+// client: one block for every Latest shelf, plus Resume and Next up where the
+// client draws them itself (personalViewShelves leaves their rows out of the
+// views), each at the place of the first row it stands for.
+func (i *instance) designerHomeSections(r *http.Request, v *frontend.Viewer) []string {
+	if !i.nativeHomeActivity(r) {
+		return []string{"latestmedia"}
+	}
+	shelves := i.personalShelvesWithWait(r, v, personalConfigurationWait)
+	if len(shelves) == 0 {
+		return []string{"resume", "nextup", "latestmedia"}
+	}
+	var sections []string
+	for _, shelf := range shelves {
+		section := "latestmedia"
+		switch shelf.row.Purpose {
+		case frontend.RowContinue:
+			section = "resume"
+		case frontend.RowNextUp:
+			section = "nextup"
+		}
+		if !slices.Contains(sections, section) {
+			sections = append(sections, section)
+		}
+	}
+	return sections
 }
 
 func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want frontend.MediaType) {

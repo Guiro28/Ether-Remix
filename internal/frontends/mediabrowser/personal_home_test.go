@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -623,7 +624,7 @@ func TestSavedDesignerHomeProjectsActivityInOrder(t *testing.T) {
 			return nil, nil
 		},
 	}, latest: map[string][]frontend.LatestItem{"1": {{Title: movie}}}}
-	host := frontend.Host{Experience: exp, ProfileRowPages: testDesignerHome{}, Identity: frontendtest.Identity{
+	host := frontend.Host{Experience: exp, ProfileRowPages: testDesignerHome{}, Preferences: frontendtest.Preferences{}, Identity: frontendtest.Identity{
 		ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil },
 	}}
 	userID, _ := ids.GUID(ids.User, viewer.ID)
@@ -678,6 +679,21 @@ func TestSavedDesignerHomeProjectsActivityInOrder(t *testing.T) {
 			get(latestPath+movieView, "Emby Web", &latest)
 			if len(latest) != 1 || latest[0].Name != movie.Title {
 				t.Errorf("library Latest = %v, want %s", latest, movie.Title)
+			}
+			// Clients that draw Resume themselves get it from the saved
+			// order, since its row is not among the views.
+			client := "Jellyfin Android TV"
+			if surface.Describe().ID == "emby" {
+				client = "Emby for Android TV"
+			}
+			var display struct{ CustomPrefs map[string]string }
+			get("/DisplayPreferences/usersettings?userId="+userID+"&client=emby", client, &display)
+			var homeSections []string
+			for n := range 4 {
+				homeSections = append(homeSections, display.CustomPrefs["homesection"+strconv.Itoa(n)])
+			}
+			if want := []string{"latestmedia", "resume", "smalllibrarytiles", "none"}; !slices.Equal(homeSections, want) {
+				t.Errorf("home sections = %v, want %v", homeSections, want)
 			}
 			if surface.Describe().ID == "emby" {
 				var sections struct {
