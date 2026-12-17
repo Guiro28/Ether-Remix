@@ -51,8 +51,8 @@ export const REMIX_UPDATES = [
         "Plexamp on Mac: the round artist photo shows up again.",
       ],
       [
-        "OpenDeezer (avec son ARL) peut lire en FLAC avec un abonnement Premium (réglage PSE_MUSIC_OPENDEEZER_FLAC, désactivé par défaut). Si le titre ou le compte n’a pas le FLAC, la lecture se fait en MP3.",
-        "OpenDeezer can play FLAC with a Premium subscription (setting PSE_MUSIC_OPENDEEZER_FLAC, off by default). If the track or the account has no FLAC, playback falls back to MP3.",
+        "Avec Deezer Premium et une ARL active, activez PSE_MUSIC_OPENDEEZER_FLAC (désactivé par défaut) pour demander le FLAC. Plexamp annonce alors le format défini par PSE_MUSIC_QUALITY, même si OpenDeezer revient au MP3 quand le FLAC est indisponible.",
+        "With Deezer Premium and an active ARL, enable PSE_MUSIC_OPENDEEZER_FLAC (off by default) to request FLAC. Plexamp then reports the format set by PSE_MUSIC_QUALITY, even when OpenDeezer falls back to MP3 because FLAC is unavailable.",
       ],
       [
         "Base StreamFusion Reborn : une série qui n’existe qu’en pack de la seule saison 1 est désormais indexée, comme l’annonce la documentation. Les packs multi-saisons ou partiels restent écartés, et chaque épisode lit le bon fichier du pack.",
@@ -175,8 +175,8 @@ export const REMIX_UPDATES = [
     title: ["Limite des collections", "Collection limits"],
     items: [
       [
-        "La limite et la rotation d’une collection s’appliquent après le filtre de Remix : une rangée limitée à 4 titres en affiche 4, et non un seul quand le filtre en écarte.",
-        "A collection’s limit and rotation now apply after Remix’s filter: a row limited to 4 titles shows 4, not just one when the filter drops some.",
+        "Remix filtre les titres avant d’appliquer la rotation et la limite de la collection. Une rangée limitée à quatre titres en affiche deux si seuls deux titres remplissent les critères.",
+        "Remix filters titles before applying collection rotation and limits. A row capped at four titles shows two if only two qualify.",
       ],
     ],
   },
