@@ -81,7 +81,7 @@ func (s *Servers) RunOnce(ctx context.Context) {
 	}
 	now := s.now().UnixNano()
 	rows, err := s.db.QueryContext(ctx, `SELECT server_id,account_id FROM plexwatch_pms_viewer
-		WHERE direction<>0 AND next_run<=? AND next_allowed<=? AND lease<=? ORDER BY next_run LIMIT ?`, now, now, now, pmsDuePerTick)
+		WHERE direction<>0 AND next_run<=? AND next_allowed<=? AND lease<=?`+s.pseSkipBlocked()+` ORDER BY next_run LIMIT ?`, now, now, now, pmsDuePerTick)
 	if err != nil {
 		return
 	}
@@ -113,6 +113,7 @@ func (s *Servers) SyncNow(ctx context.Context, id int64) (PMSServer, error) {
 	if err != nil {
 		return PMSServer{}, err
 	}
+	s.pseUnblockServer(id) // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 	rows, err := s.db.QueryContext(ctx, `SELECT account_id FROM plexwatch_pms_viewer WHERE server_id=? AND direction<>0 ORDER BY account_id`, id)
 	if err != nil {
 		return PMSServer{}, err
@@ -145,12 +146,16 @@ type pmsCachedItem struct {
 
 type pmsPair struct {
 	serverID, accountID, userID int64
-	owner                       bool
-	direction, interval         int
-	failures                    int
-	lease                       int64
-	client                      *pmsClient
-	serverToken, writeToken     string
+	// PSE-HOOK: jeton scellé tel que chargé par la passe — voir docs/pse/FORK.fr.md
+	sealedToken             string
+	machineID               string
+	verified                bool
+	owner                   bool
+	direction, interval     int
+	failures                int
+	lease                   int64
+	client                  *pmsClient
+	serverToken, writeToken string
 
 	// Step-aside scan state. A non-nil items map enables the lookup budget.
 	heldLookupsRemaining int
@@ -178,7 +183,7 @@ type pmsPair struct {
 }
 
 func (s *Servers) syncPair(ctx context.Context, serverID, accountID int64) error {
-	if !s.syncEnabled() {
+	if !s.syncEnabled() || s.pseIsBlocked(serverID) { // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 		return nil
 	}
 	now := s.now()
@@ -218,7 +223,7 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 	if err != nil {
 		return nil, err
 	}
-	p := &pmsPair{serverID: serverID, accountID: accountID, lease: lease}
+	p := &pmsPair{serverID: serverID, accountID: accountID, lease: lease, machineID: srv.machineID}
 	var owner int
 	var token string
 	err = s.db.QueryRowContext(ctx, `SELECT user_id,owner,token,direction,interval_min,failures,in_cursor,in_skip,
@@ -234,6 +239,7 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 		return nil, err
 	}
 	p.owner = owner != 0
+	p.sealedToken = token // PSE-HOOK: le contrôle du jeton porte sur celui-ci — voir docs/pse/FORK.fr.md
 	if p.client, err = s.clientFor(srv.baseURL); err != nil {
 		return p, err
 	}
@@ -246,7 +252,7 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 		p.writeToken = p.serverToken
 	}
 	if token != "" {
-		if p.writeToken, err = s.open(token, srv.machineID, "account", strconv.FormatInt(accountID, 10)); err != nil {
+		if p.writeToken, p.verified, err = s.pseOpenAccountToken(token, srv.machineID, accountID); err != nil { // PSE-HOOK: jetons des personnes via plex.tv — voir docs/pse/FORK.fr.md
 			return p, err
 		}
 	}
@@ -254,6 +260,21 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 }
 
 func (s *Servers) runPair(ctx context.Context, p *pmsPair) error {
+	// PSE-HOOK: ne jamais importer ni envoyer avec le jeton d'un autre compte — voir docs/pse/FORK.fr.md
+	if stop, err := s.pseGuardAccountToken(ctx, p); err != nil {
+		return err
+	} else if stop {
+		if p.direction&pmsReceive != 0 && p.inBackfill == pmsBackfillIdle {
+			if err := s.pull(ctx, p); err != nil {
+				return err
+			}
+			p.pulled = true
+		}
+		return errPMSAccountToken
+	}
+	if stop, err := s.pseResolveShareToken(ctx, p); stop || err != nil { // PSE-HOOK: jetons des personnes via plex.tv — voir docs/pse/FORK.fr.md
+		return err
+	}
 	if p.direction&pmsReceive != 0 {
 		if err := s.pull(ctx, p); err != nil {
 			return err
@@ -311,10 +332,14 @@ func (s *Servers) finishPair(ctx context.Context, p *pmsPair, err error) error {
 		default:
 			problem = "error"
 		}
+		problem, delay = pseClassify(ctx, p, err, problem, delay) // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 		if isStatus && st.RetryAfter > delay {
 			delay = min(st.RetryAfter, 24*time.Hour)
 		}
 		nextAllowed = now.Add(delay).UnixNano()
+		if problem == "blocked" { // PSE-HOOK: la pause de blocage est tenue par serveur — voir docs/pse/FORK.fr.md
+			nextAllowed = 0
+		}
 	} else {
 		var curIn, curOut int
 		_ = s.db.QueryRowContext(ctx, `SELECT in_backfill,out_backfill FROM plexwatch_pms_viewer WHERE server_id=? AND account_id=? AND lease=?`,
@@ -339,10 +364,14 @@ func (s *Servers) finishPair(ctx context.Context, p *pmsPair, err error) error {
 	if p.pushed {
 		pushed = now.Unix()
 	}
-	if _, e := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET lease=0,problem=?,failures=?,next_allowed=?,next_run=?,
+	// PSE-HOOK: un blocage n'efface pas une attente 429 — voir docs/pse/FORK.fr.md
+	if _, e := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET lease=0,problem=?,failures=?,next_allowed=CASE WHEN ?='blocked' THEN next_allowed ELSE ? END,next_run=?,
 		last_import=CASE WHEN ?>0 THEN ? ELSE last_import END, last_send=CASE WHEN ?>0 THEN ? ELSE last_send END
 		WHERE server_id=? AND account_id=? AND lease=?`,
-		problem, failures, nextAllowed, next, pulled, pulled, pushed, pushed, p.serverID, p.accountID, p.lease); e != nil {
+		problem, failures, problem, nextAllowed, next, pulled, pulled, pushed, pushed, p.serverID, p.accountID, p.lease); e != nil {
+		return e
+	}
+	if e := s.pseBlockServer(ctx, p.serverID, problem, now.Add(delay).UnixNano()); e != nil { // PSE-HOOK: adresse d'Ether refusée par le serveur — voir docs/pse/FORK.fr.md
 		return e
 	}
 	if isStatus && st.Status == http.StatusTooManyRequests {

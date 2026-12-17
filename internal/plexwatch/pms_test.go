@@ -22,6 +22,7 @@ import (
 // with Guid arrays, per-account watch state, and a view history that
 // /:/scrobble appends to, as a real server's does.
 type fakePMS struct {
+	blocked         bool // PSE-HOOK: 403 à tout appel, comme un bannissement — voir docs/pse/FORK.fr.md
 	mu              sync.Mutex
 	machine         string
 	clock           func() time.Time
@@ -37,6 +38,8 @@ type fakePMS struct {
 	libraryLimitFor int
 	// metadataReads counts /library/metadata requests.
 	metadataReads int
+	// PSE-HOOK: point d'observation des requêtes pour les tests — voir docs/pse/FORK.fr.md
+	onRequest func(path string)
 }
 
 func newFakePMS(machine string, clock func() time.Time) *fakePMS {
@@ -96,6 +99,13 @@ func (f *fakePMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, r.URL.Path)
+	if f.onRequest != nil {
+		f.onRequest(r.URL.Path)
+	}
+	if f.blocked { // PSE-HOOK: bannissement simulé — voir docs/pse/FORK.fr.md
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if r.URL.Query().Get("X-Plex-Token") != "" {
 		http.Error(w, "token in URL", http.StatusBadRequest)
 		return
@@ -200,7 +210,12 @@ func (f *fakePMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		acct, _ := strconv.ParseInt(q.Get("accountID"), 10, 64)
 		var rows []fakeView
 		for _, h := range f.history {
-			if int64(h.md.ViewedAt) > after && int64(h.md.AccountID) == acct {
+			// PSE-HOOK: sans accountID, un jeton non propriétaire ne voit que ses lectures — voir docs/pse/FORK.fr.md
+			match := int64(h.md.AccountID) == acct
+			if !q.Has("accountID") {
+				match = account == 1 || int64(h.md.AccountID) == account
+			}
+			if int64(h.md.ViewedAt) > after && match {
 				rows = append(rows, h)
 			}
 		}

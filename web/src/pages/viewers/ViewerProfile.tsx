@@ -1,3 +1,5 @@
+// PSE-HOOK: modèles de disposition préréglés sur le profil — voir docs/pse/FORK.fr.md
+import { LayoutTemplates } from "../../pse/LayoutTemplates";
 import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { useSlots, PluginActionMenu } from "../../viewspec/slots/Slots";
 import { PluginView } from "../../viewspec/PluginView";
@@ -20,6 +22,7 @@ import { t } from "../../i18n";
 import SignInMethods from "../me/SignInMethods";
 import { FavoritesMirror } from "../me/FavoritesMirror";
 import { ConnectApps } from "../me/ConnectApps";
+import { NuvioAppRow } from "../../pse/NuvioAppRow"; // PSE-HOOK: ligne Nuvio dans Connecter des applications — voir docs/pse/FORK.fr.md
 import { FavoriteEpisodeAlerts } from "../me/FavoriteEpisodeAlerts";
 import { NotInterested, type NotInterestedEntry } from "../me/NotInterested";
 import { getToken } from "../../lib/api";
@@ -219,7 +222,8 @@ export default function ViewerProfile() {
       titleIcon={<ConsoleAvatar src={v.thumb} name={name} size={40} />}
       subtitle={
         <>
-          <ViewerDisplayName viewer={v} onChange={() => void viewer.reload()} /> {v.username} · {t("Active {time}", { time: relativeTime(v.lastActive) })}
+          <ViewerDisplayName viewer={v} onChange={() => void viewer.reload()} /> {v.username} ·{" "}
+          {t("Active {time}", { time: relativeTime(v.lastActive) })}
         </>
       }
       titleBadges={
@@ -246,6 +250,7 @@ export default function ViewerProfile() {
       status={<ExperienceLink viewer={v} />}
       actions={
         <>
+          <LayoutTemplates profile={{ id: v.id, name }} />
           <PluginActionMenu
             slot="actionMenu.viewer"
             recordId={String(id)}
@@ -349,7 +354,12 @@ export default function ViewerProfile() {
               }
               beforeDevices={
                 serverAccess ? (
-                  <ConnectApps base={`/viewers/${id}`} token={getToken()} manageLogins />
+                  <ConnectApps // PSE-HOOK: ligne Nuvio — voir docs/pse/FORK.fr.md
+                    base={`/viewers/${id}`} // PSE-HOOK: ligne Nuvio — voir docs/pse/FORK.fr.md
+                    token={getToken()} // PSE-HOOK: ligne Nuvio — voir docs/pse/FORK.fr.md
+                    manageLogins // PSE-HOOK: ligne Nuvio — voir docs/pse/FORK.fr.md
+                    extraRows={<NuvioAppRow viewerId={id} />} // PSE-HOOK: ligne Nuvio — voir docs/pse/FORK.fr.md
+                  /> // PSE-HOOK: ligne Nuvio — voir docs/pse/FORK.fr.md
                 ) : null
               }
             />

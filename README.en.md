@@ -40,6 +40,14 @@ Ether-Remix brings remote sources and local files together in an on-demand media
 
 [Read the changelog](CHANGELOG.md)
 
+Themed libraries only open titles of their own type and keep their Collections tab limited to their rows.
+
+Collection cards respect private local folders, and library access is read fresh after a revocation.
+
+Remix filters for playable titles available in French before applying collection rotation and limits. A row capped at four titles shows two if only two qualify.
+
+Collection migrations now accept a database coming from official Ether or an older Remix, and create the rebuild queue a new installation was missing. Hidden collections stay hidden.
+
 Recommendation rows imported from Ether 0.3.32 are adapted automatically to unblock Jukebox creation. Trend lists have a per-source timeout and a failed source is not retried during the same rebuild.
 
 The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mirror. Use HTTPS for remote access. [Migration guide and automatic repairs](docs/pse/DOCKER-MIGRATION.en.md).
@@ -78,12 +86,14 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 - **Themed collections**: genres, studios, services, anime, documentaries or personal selections; genre categories in Plex.
 - **Quick setup**: JukeBox lists, Xperience imports and Stremio catalogues; adjustable collection refresh intervals.
 - **RSS catalogues**: multiple deduplicated feeds, tests before saving, Movies/Shows libraries and recommendation rows.
-- **Your presentation**: ordered rows, reusable layout templates, navigation cards, artwork packs and custom posters.
+- **Your presentation**: ordered rows, shareable per-profile layout templates, navigation cards, artwork packs and custom posters.
 
 ### <img src="docs/assets/icons/vinyl.svg" width="24" height="24" alt=""> Listen, explore and create playlists
 
 - **Your music together**: the Deezer catalogue, local files and iBroadcast accounts, depending on configured sources.
-- **Plexamp** sees remote tracks as MP3 when only OpenDeezer or Audius is enabled. The waveform stays flat. [Compatibility and limits](docs/pse/MUSIC-FLOWS.en.md#plexamp).
+- **Plexamp** reports remote tracks as MP3 by default when the only active sources are OpenDeezer, Audius or both. With an OpenDeezer ARL and a Deezer Premium subscription, enable `PSE_MUSIC_OPENDEEZER_FLAC` to request FLAC. The reported format then follows `PSE_MUSIC_QUALITY`, even when OpenDeezer falls back to MP3 because FLAC is unavailable. The waveform stays flat. [Compatibility and limits](docs/pse/MUSIC-FLOWS.en.md#plexamp).
+- An artist page shows similar artists, popular tracks and, for Deezer artists, an enriched profile based on available data (biography, genres, country, background image, in the catalogue language).
+- Series that only exist as a season 1 pack in the StreamFusion Reborn database are indexed; a crash when loading a plugin list is fixed.
 - **Discovery**: genres, country charts, new releases and similar artists; optional AudioMuse and Digarr recommendations.
 - **Personal playlists**: Deezer, Spotify, ListenBrainz and CSV/XSPF imports; scheduled syncs and mixes per viewer.
 - **Subsonic access**: named credentials per viewer, individual revocation and Naviamp-compatible portraits. [Settings and compatibility](docs/pse/SUBSONIC-RADIO-SONIC.en.md).
@@ -113,8 +123,8 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 
 - **Per-viewer access**: permitted libraries, private or shared sources, parental controls and stream limits.
 - **Resume across apps**: history and Continue Watching, including new episodes of followed shows.
-- **Restricted profiles** can resume titles in custom libraries without access to the main sections. Publish each library to the apps in use, including Vela and Stremio for Nuvio. Filters and age limits still apply.
-- **External tracking**: Plex history and watched movie/episode imports, including marks without playback history; Scrob sync and per-viewer Nuvio linking.
+- **Restricted profiles** can resume titles in custom libraries without access to the main sections. Publish each library to the apps in use, including Vela and Stremio for Nuvio. Collection rows are limited to the titles of those libraries. Filters and age limits still apply.
+- **External tracking**: add a Plex server with "Sign in with Plex"; Plex history and watched movie/episode imports, including marks without playback history, with no token to paste: each person’s access comes from plex.tv shares or a "Sign in with Plex" link; Scrob sync and per-viewer Nuvio linking.
 - **Video and music activity**: current sessions, history, trends and errors; source and debrid service shown when known. Older sessions without provenance remain marked as unknown.
 
 ### <img src="docs/assets/icons/adjustments-horizontal.svg" width="24" height="24" alt=""> Manage everything from the WebUI
@@ -145,7 +155,7 @@ The old `ghcr.io/aerya/ether-remix:latest` image remains maintained through a mi
 <details>
 <summary><strong>Customisation, sharing and local files</strong></summary>
 
-- Compose home and library recommendation rows, then save and reapply layout templates.
+- Compose home and library recommendation rows, then save layout templates: preview before applying, per-profile application, undo, export and import. A template can carry a whole setup (libraries to create, collections, adult and kids home screens); a "Famille" template is included, and [anyone can propose theirs](internal/pse/layouts/gallery/README.md).
 - Remix library permissions apply to Plex, Stremio and Jellyfin. Jellyfin also supports exclusions from latest additions.
 - A separately published folder requires its own access grant. Otherwise its matched movies and episodes can appear in the viewer’s permitted libraries.
 - Local folders and iBroadcast accounts are private by default, with optional sharing. Lightweight lists load details when opening a title or starting playback.
@@ -190,7 +200,7 @@ Torrent, XDCC, FTP/SFTP, aMule and slskd connectors are off by default. **Priori
 <summary><strong>Source routing and diagnostics</strong></summary>
 
 - **Per-source networking**: RSS and PRE can use the global route, a direct connection, an HTTP/HTTPS/SOCKS5 proxy or MediaFlow, without direct fallback on failure. [RSS](docs/pse/RSS.en.md) · [PRE](docs/pse/PRE.en.md).
-- **AllDebrid protection** is on by default. Remix waits for playback to unlock links, including Alkodiques, combines concurrent unlocks and spaces calls per account. [Counters and limits](docs/alldebrid-mediaflow.md#alldebrid-protection).
+- **AllDebrid protection** is on by default. Remix waits for playback (including the Plex playback decision) to unlock links, including Alkodiques, combines concurrent unlocks and spaces calls per account. [Counters and limits](docs/alldebrid-mediaflow.md#alldebrid-protection).
 - **AllDebrid**: check the account route, then test the account and actual playback. Diagnostics distinguish the general probe, the API-domain measurement and `NO_SERVER` refusals; an IP measurement does not prove the address used by an earlier request. [Network guide](docs/alldebrid-mediaflow.md).
 - **Ether engine**: compatibility and synchronization rules are collected in the [fork guide (FR)](docs/pse/FORK.fr.md).
 
@@ -209,7 +219,7 @@ Torrent, XDCC, FTP/SFTP, aMule and slskd connectors are off by default. **Priori
 | **Silo** | Desktop, mobile and TV clients. |
 | **Vela** | The server installs the signed web client compatible with the Ether version integrated into Remix. |
 | **Stremio** | Personal HTTPS addon, with catalogues or files only; version and quality choices. |
-| **Nuvio** | Per-viewer linking, Stremio link installation, two-way resume and history synchronization. |
+| **Nuvio** | Per-viewer linking (**Connect apps** row, side panel in two steps: sign-in then profile), Stremio link installation, two-way resume and history synchronization. |
 | **WebDAV** | Infuse, VLC, Kodi and rclone. |
 | **IPTV / local network** | M3U, XMLTV, Xtream and DLNA, depending on enabled access. |
 | **Subsonic** | Naviamp, Symfonium, Feishin, Supersonic, DSub and other compatible music clients. |

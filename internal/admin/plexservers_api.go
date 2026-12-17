@@ -37,6 +37,7 @@ func (h *Handler) plexServerRoutes(api func(string, http.HandlerFunc)) {
 	if h.deps.PlexServers == nil {
 		return
 	}
+	h.pseplexLoginRoutes(api) // PSE-HOOK: Se connecter avec Plex — voir docs/pse/FORK.fr.md
 	api("GET /api/plex-servers", h.handlePlexServers)
 	api("GET /api/plex-servers/step-aside/explain", h.handlePlexServerStepAsideExplain)
 	api("POST /api/plex-servers", h.handlePlexServerAdd)
@@ -72,6 +73,17 @@ func (h *Handler) handleViewerPlexServers(w http.ResponseWriter, r *http.Request
 
 func (h *Handler) plexServerError(w http.ResponseWriter, err error) {
 	switch {
+	// PSE-HOOK: erreurs de blocage et de connexion Plex — voir docs/pse/FORK.fr.md
+	case errors.Is(err, plexwatch.ErrPMSBlocked):
+		writeError(w, http.StatusBadGateway, "blocked", "the Plex Media Server refuses connections from Ether's address")
+	case errors.Is(err, plexwatch.ErrPMSWrongAccount):
+		writeError(w, http.StatusBadRequest, "wrong_account", "that Plex sign-in is another account")
+	case errors.Is(err, plexwatch.ErrPMSNoAccess):
+		writeError(w, http.StatusBadRequest, "no_access", "that Plex account has no access to this server")
+	case errors.Is(err, plexwatch.ErrPMSAddressNotPublished):
+		writeError(w, http.StatusBadRequest, "address_not_published", "plex.tv does not publish that address for this server")
+	case errors.Is(err, plexwatch.ErrPMSLoginExpired):
+		writeError(w, http.StatusBadRequest, "login_expired", "that Plex sign-in expired")
 	case errors.Is(err, plexwatch.ErrPMSToken):
 		writeError(w, http.StatusBadRequest, "token", "the Plex Media Server refused this token")
 	case errors.Is(err, plexwatch.ErrPMSNotOwner):
@@ -122,12 +134,18 @@ type plexServerBody struct {
 	Name  string `json:"name"`
 	URL   string `json:"url"`
 	Token string `json:"token"`
+	// PSE-HOOK: Se connecter avec Plex pour ajouter un serveur — voir docs/pse/FORK.fr.md
+	Login     string `json:"login"`
+	MachineID string `json:"machineId"`
 }
 
 func (h *Handler) handlePlexServerAdd(w http.ResponseWriter, r *http.Request) {
 	var body plexServerBody
 	if err := decodeJSON(r, &body); err != nil {
 		h.plexServerError(w, err)
+		return
+	}
+	if h.pseSaveFromLogin(w, r, 0, body) { // PSE-HOOK: Se connecter avec Plex pour ajouter un serveur — voir docs/pse/FORK.fr.md
 		return
 	}
 	srv, err := h.deps.PlexServers.Add(r.Context(), body.Name, body.URL, body.Token)
@@ -147,6 +165,9 @@ func (h *Handler) handlePlexServerUpdate(w http.ResponseWriter, r *http.Request)
 	var body plexServerBody
 	if err := decodeJSON(r, &body); err != nil {
 		h.plexServerError(w, err)
+		return
+	}
+	if h.pseSaveFromLogin(w, r, id, body) { // PSE-HOOK: Se connecter avec Plex pour ajouter un serveur — voir docs/pse/FORK.fr.md
 		return
 	}
 	srv, err := h.deps.PlexServers.Update(r.Context(), id, body.Name, body.URL, body.Token)

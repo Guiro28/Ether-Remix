@@ -18,6 +18,8 @@ node_modules/
 *.md
 /docs/benchmarks/
 !/README.md
+!/CLAUDE.md
+!/internal/pse/layouts/gallery/README.md
 !/CONTRIBUTING.md
 !/CHANGELOG.md
 !/UPGRADING.md
